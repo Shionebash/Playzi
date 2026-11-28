@@ -1020,6 +1020,18 @@ pub async fn dispatch_api_request(
             let st = runtime.player.stop().map_err(|e| e.to_string())?;
             serde_json::to_value(st).map_err(|e| e.to_string())
         }
+        ("POST", "/api/player/log") => {
+            let event = body
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or("event");
+            let details = body
+                .get("details")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            runtime.player.log_web_player("ui", event, details);
+            Ok(json!({ "ok": true }))
+        }
         ("GET", "/api/player/info") => {
             let url = query.get("url").cloned().unwrap_or_default();
             let quality = query.get("quality").map(String::as_str);

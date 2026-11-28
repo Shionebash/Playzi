@@ -337,6 +337,19 @@ function streamDashProxyUrl(videoPageUrl, quality = "best") {
   return `/api/player/manifest.mpd?url=${encodeURIComponent(videoPageUrl)}&quality=${encodeURIComponent(quality || "best")}`;
 }
 
+function _logWebPlayer(event, details = {}) {
+  if (!IS_TAURI) return;
+  try {
+    const text = typeof details === "string"
+      ? details
+      : Object.entries(details)
+          .filter(([, v]) => v !== undefined && v !== null && v !== "")
+          .map(([k, v]) => `${k}=${String(v).replace(/\s+/g, " ")}`)
+          .join(" ");
+    api.post("/api/player/log", { event: String(event || "event"), details: text }).catch(() => {});
+  } catch (_) {}
+}
+
 function thumbAttrs(url, eager = false) {
   const rawUrl = upgradeThumbUrl(url, false);
   const origUrl = normalizeThumbUrl(url);
@@ -3369,6 +3382,11 @@ function _armMusicStallWatchdog(getCurrentTime, isPaused) {
     const recoverKey = `audio|${curUrl}`;
     if (curUrl && isUrl(curUrl) && state.player._autoRecoverKey !== recoverKey) {
       state.player._autoRecoverKey = recoverKey;
+      _logWebPlayer("audio_stall_recover", {
+        url: curUrl,
+        t: nowTime.toFixed(2),
+        anchor: anchor !== null ? anchor.toFixed(2) : "",
+      });
       toast("Reconectando stream de audio...");
       loadWebPlayerItem(state.player.index, {
         forceRefresh: true,
@@ -4335,9 +4353,17 @@ async function _loadMusicItem(item, loadId, opts = {}) {
         const err = state.player.audioVjs?.error();
         const curUrl = state.player.current?.url || "";
         const recoverKey = `audio|${curUrl}`;
-        if (curUrl && !state.player.loading && state.player._autoRecoverKey !== recoverKey) {
+        const resumeTime = Number(state.player.audioVjs?.currentTime() || 0);
+        const willRecover = Boolean(curUrl && !state.player.loading && state.player._autoRecoverKey !== recoverKey);
+        _logWebPlayer("audio_vjs_error", {
+          url: curUrl,
+          code: err?.code ?? "",
+          msg: err?.message || "",
+          t: Number.isFinite(resumeTime) ? resumeTime.toFixed(2) : "",
+          willRecover,
+        });
+        if (willRecover) {
           state.player._autoRecoverKey = recoverKey;
-          const resumeTime = Number(state.player.audioVjs?.currentTime() || 0);
           toast("Reconectando stream de audio...");
           loadWebPlayerItem(state.player.index, {
             forceRefresh: true,
@@ -4647,6 +4673,13 @@ async function _loadVideoItem(item, loadId, opts = {}) {
   if (IS_TAURI) {
     // Load rich details (description, dates, chapters, captions, storyboards, comments) in parallel
     _loadVideoDetails(item, loadId);
+    _logWebPlayer("video_load_start", {
+      url: item.url,
+      q: rawQuality,
+      refresh: Boolean(opts?.forceRefresh),
+      autoRecovery: Boolean(opts?.isAutoRecovery),
+      resumeTime: opts?.resumeTime ? Number(opts.resumeTime).toFixed(2) : 0,
+    });
     const t0 = performance.now();
     const info = await api.get(`/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}${refreshParam}`);
     const infoMs = Math.round(performance.now() - t0);
@@ -4703,9 +4736,21 @@ async function _loadVideoItem(item, loadId, opts = {}) {
         clearInitBufferTimer();
         if (state.player._loadingId !== loadId) return;
         if (state.player.loading) {
+          const totalMs = Math.round(performance.now() - t0);
+          const mode = isDashPair ? "dash" : (isHls ? "hls" : "direct");
           console.info(
-            `[playzi-perf] info=${infoMs}ms total=${Math.round(performance.now() - t0)}ms mode=${isDashPair ? "dash" : (isHls ? "hls" : "direct")} q=${info.video?.height || "?"}p refresh=${Boolean(opts?.forceRefresh)}`
+            `[playzi-perf] info=${infoMs}ms total=${totalMs}ms mode=${mode} q=${info.video?.height || "?"}p refresh=${Boolean(opts?.forceRefresh)}`
           );
+          _logWebPlayer("video_load_ready", {
+            url: item.url,
+            mode,
+            q: `${info.video?.height || "?"}p`,
+            vItag: info.video?.formatId || "",
+            aItag: info.audio?.formatId || "",
+            infoMs,
+            totalMs,
+            refresh: Boolean(opts?.forceRefresh),
+          });
           _stopLoadingStatus();
           _updateWatchMeta();
         }
@@ -4714,7 +4759,14 @@ async function _loadVideoItem(item, loadId, opts = {}) {
         initBufferTimer = null;
         if (state.player._loadingId !== loadId || !state.player.loading || player.isDisposed()) return;
         const recoverKey = `video|${item.url}|${state.player.activeQuality || "best"}`;
-        if (state.player._autoRecoverKey !== recoverKey) {
+        const willRecover = state.player._autoRecoverKey !== recoverKey;
+        _logWebPlayer("video_init_buffer_timeout", {
+          url: item.url,
+          q: state.player.activeQuality || "best",
+          mode: isDashPair ? "dash" : (isHls ? "hls" : "direct"),
+          willRecover,
+        });
+        if (willRecover) {
           state.player._autoRecoverKey = recoverKey;
           toast("Reconectando stream...");
           loadWebPlayerItem(state.player.index, {
@@ -4818,20 +4870,42 @@ async function ensureVideoPlayer() {
   });
   state.player.vjs = player;
   let volumeReady = false;
+  const _forwardBufferSecs = () => {
+    try {
+      const ct = Number(player.currentTime() || 0);
+      const buf = player.buffered();
+      if (!buf || !buf.length) return 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        if (buf.start(i) <= ct + 0.25 && buf.end(i) >= ct) {
+          return Math.max(0, buf.end(i) - ct);
+        }
+      }
+    } catch (_) {}
+    return 0;
+  };
   player.on("error", () => {
     const err = player.error();
     const rawMsg = String(err?.message || "");
     const isVhsPlaylistErr = /no available working or supported playlists|playback cannot continue/i.test(rawMsg);
     const curUrl = state.player.current?.url || "";
     const recoverKey = `video|${curUrl}|${state.player.activeQuality || "best"}`;
-    if (
+    const resumeTime = Number(player.currentTime() || 0);
+    const willRecover = Boolean(
       IS_TAURI &&
       curUrl &&
       (isVhsPlaylistErr || err?.code === 2 || err?.code === 3 || err?.code === 4) &&
       state.player._autoRecoverKey !== recoverKey
-    ) {
+    );
+    _logWebPlayer("video_vjs_error", {
+      url: curUrl,
+      code: err?.code ?? "",
+      msg: rawMsg,
+      t: Number.isFinite(resumeTime) ? resumeTime.toFixed(2) : "",
+      bufAhead: _forwardBufferSecs().toFixed(2),
+      willRecover,
+    });
+    if (willRecover) {
       state.player._autoRecoverKey = recoverKey;
-      const resumeTime = Number(player.currentTime() || 0);
       toast("Reconectando stream...");
       loadWebPlayerItem(state.player.index, {
         forceRefresh: true,
@@ -4878,19 +4952,7 @@ async function ensureVideoPlayer() {
       }
     }, 15000);
   };
-  const _hasForwardBuffer = (minSecs = 2.0) => {
-    try {
-      const ct = Number(player.currentTime() || 0);
-      const buf = player.buffered();
-      if (!buf || !buf.length) return false;
-      for (let i = 0; i < buf.length; i += 1) {
-        if (buf.start(i) <= ct + 0.25 && buf.end(i) - ct >= minSecs) {
-          return true;
-        }
-      }
-    } catch (_) {}
-    return false;
-  };
+  const _hasForwardBuffer = (minSecs = 2.0) => _forwardBufferSecs() >= minSecs;
   const _clearVideoStallWatchdog = () => {
     if (_videoStallWatchdog) {
       clearTimeout(_videoStallWatchdog);
@@ -4915,6 +4977,13 @@ async function ensureVideoPlayer() {
       // Try one lightweight seek nudge before tearing down and reloading the whole player.
       if (!_videoStallNudged && nowTime > 0.5) {
         _videoStallNudged = true;
+        _logWebPlayer("video_stall_nudge", {
+          url: state.player.current?.url || "",
+          t: nowTime.toFixed(2),
+          bufAhead: _forwardBufferSecs().toFixed(2),
+          readyState: player.readyState(),
+          networkState: player.networkState(),
+        });
         try {
           player.currentTime(nowTime + 0.05);
           player.play().catch(() => {});
@@ -4924,7 +4993,16 @@ async function ensureVideoPlayer() {
       }
       const curUrl = state.player.current?.url || "";
       const recoverKey = `video|${curUrl}|${state.player.activeQuality || "best"}`;
-      if (curUrl && state.player._autoRecoverKey !== recoverKey) {
+      const willRecover = Boolean(curUrl && state.player._autoRecoverKey !== recoverKey);
+      _logWebPlayer("video_stall_recover", {
+        url: curUrl,
+        t: nowTime.toFixed(2),
+        bufAhead: _forwardBufferSecs().toFixed(2),
+        readyState: player.readyState(),
+        networkState: player.networkState(),
+        willRecover,
+      });
+      if (willRecover) {
         state.player._autoRecoverKey = recoverKey;
         _videoStallNudged = false;
         toast("Reconectando stream...");
@@ -4940,6 +5018,15 @@ async function ensureVideoPlayer() {
     if (state.player.loading || player.isDisposed() || player.paused()) return;
     // WebView2/MSE frequently fires `stalled` during normal DASH pacing while buffer is healthy.
     if (isStalledEvent && _hasForwardBuffer(2.0)) return;
+    if (!_videoStallWatchdog) {
+      _logWebPlayer(isStalledEvent ? "video_stalled" : "video_waiting", {
+        url: state.player.current?.url || "",
+        t: Number(player.currentTime() || 0).toFixed(2),
+        bufAhead: _forwardBufferSecs().toFixed(2),
+        readyState: player.readyState(),
+        networkState: player.networkState(),
+      });
+    }
     _clearStablePlayTimer();
     if (_bufferPillTimer) clearTimeout(_bufferPillTimer);
     _bufferPillTimer = setTimeout(() => {

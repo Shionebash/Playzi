@@ -209,6 +209,16 @@ pub fn run() {
                         }
                         Err(err) => {
                             eprintln!("[playzi-stream] manifest.mpd error: {err}");
+                            player.log_web_player(
+                                "proxy",
+                                "manifest_error",
+                                &format!(
+                                    "url={} q={} err={}",
+                                    target_url,
+                                    quality.as_deref().unwrap_or("best"),
+                                    err
+                                ),
+                            );
                             let resp = tauri::http::Response::builder()
                                 .status(502)
                                 .header("Access-Control-Allow-Origin", allowed_webview_origin())
@@ -243,6 +253,16 @@ pub fn run() {
                     let watch_url = format!("https://www.youtube.com/watch?v={vid}");
                     let mut entry = player.resolve_yt_stream_entry(&vid, &itag);
                     if entry.is_none() {
+                        player.log_web_player(
+                            "proxy",
+                            "yt_stream_cache_miss",
+                            &format!(
+                                "vid={} itag={} range={}",
+                                vid,
+                                itag,
+                                range_header.as_deref().unwrap_or("-")
+                            ),
+                        );
                         // Prefer upgrading directly via yt-dlp on mid-playback cache miss/expiry
                         // instead of re-injecting an unverified InnerTube IOS URL.
                         let _ = player.ensure_yt_stream_upgraded(&vid, &watch_url).await;
@@ -253,6 +273,16 @@ pub fn run() {
                         }
                     }
                     let Some(entry) = entry else {
+                        player.log_web_player(
+                            "proxy",
+                            "yt_stream_404",
+                            &format!(
+                                "vid={} itag={} range={}",
+                                vid,
+                                itag,
+                                range_header.as_deref().unwrap_or("-")
+                            ),
+                        );
                         let resp = tauri::http::Response::builder()
                             .status(404)
                             .header("Access-Control-Allow-Origin", allowed_webview_origin())
@@ -280,19 +310,75 @@ pub fn run() {
 
                     if let Ok(ref proxied) = proxied_res
                         && matches!(proxied.status, 403 | 410)
-                        && entry.can_refresh_on_403()
                     {
-                        if player.ensure_yt_stream_upgraded(&vid, &watch_url).await.is_ok()
-                            && let Some(upgraded_entry) = player.resolve_yt_stream_entry(&vid, &itag)
-                            && upgraded_entry.url != entry.url
-                        {
-                            proxied_res = playzi_core::player::fetch_proxied_stream(
-                                &client,
-                                &upgraded_entry.url,
-                                effective_range,
-                                &proxy_prefix,
-                            )
-                            .await;
+                        let can_refresh = entry.can_refresh_on_403();
+                        player.log_web_player(
+                            "proxy",
+                            "yt_stream_403",
+                            &format!(
+                                "vid={} itag={} status={} range={} upgraded={} verified={} can_refresh={}",
+                                vid,
+                                itag,
+                                proxied.status,
+                                effective_range.unwrap_or("-"),
+                                entry.upgraded,
+                                entry.verified,
+                                can_refresh
+                            ),
+                        );
+                        if can_refresh {
+                            match player.ensure_yt_stream_upgraded(&vid, &watch_url).await {
+                                Ok(()) => match player.resolve_yt_stream_entry(&vid, &itag) {
+                                    Some(upgraded_entry) if upgraded_entry.url != entry.url => {
+                                        proxied_res = playzi_core::player::fetch_proxied_stream(
+                                            &client,
+                                            &upgraded_entry.url,
+                                            effective_range,
+                                            &proxy_prefix,
+                                        )
+                                        .await;
+                                        let retry_outcome = match &proxied_res {
+                                            Ok(r) => format!("status={}", r.status),
+                                            Err(e) => format!("err={e}"),
+                                        };
+                                        player.log_web_player(
+                                            "proxy",
+                                            "yt_stream_403_retry",
+                                            &format!(
+                                                "vid={} itag={} range={} {}",
+                                                vid,
+                                                itag,
+                                                effective_range.unwrap_or("-"),
+                                                retry_outcome
+                                            ),
+                                        );
+                                    }
+                                    Some(_) => {
+                                        player.log_web_player(
+                                            "proxy",
+                                            "yt_stream_403_no_new_url",
+                                            &format!("vid={} itag={} reason=same_url", vid, itag),
+                                        );
+                                    }
+                                    None => {
+                                        player.log_web_player(
+                                            "proxy",
+                                            "yt_stream_403_no_new_url",
+                                            &format!(
+                                                "vid={} itag={} reason=itag_missing_after_upgrade",
+                                                vid, itag
+                                            ),
+                                        );
+                                    }
+                                },
+                                Err(err) => {
+                                    player.log_web_player(
+                                        "proxy",
+                                        "yt_stream_403_upgrade_err",
+                                        &format!("vid={} itag={} err={}", vid, itag, err),
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -302,6 +388,19 @@ pub fn run() {
                                 eprintln!(
                                     "[playzi-stream] yt-stream HTTP {} for {} itag={}",
                                     proxied.status, vid, itag
+                                );
+                                player.log_web_player(
+                                    "proxy",
+                                    "yt_stream_http_err",
+                                    &format!(
+                                        "vid={} itag={} status={} range={} upgraded={} verified={}",
+                                        vid,
+                                        itag,
+                                        proxied.status,
+                                        effective_range.unwrap_or("-"),
+                                        entry.upgraded,
+                                        entry.verified
+                                    ),
                                 );
                             }
                             let mut builder = tauri::http::Response::builder()
@@ -330,6 +429,17 @@ pub fn run() {
                         }
                         Err(err) => {
                             eprintln!("[playzi-stream] yt-stream proxy error: {err}");
+                            player.log_web_player(
+                                "proxy",
+                                "yt_stream_proxy_err",
+                                &format!(
+                                    "vid={} itag={} range={} err={}",
+                                    vid,
+                                    itag,
+                                    effective_range.unwrap_or("-"),
+                                    err
+                                ),
+                            );
                             let resp = tauri::http::Response::builder()
                                 .status(502)
                                 .header("Access-Control-Allow-Origin", allowed_webview_origin())
@@ -375,6 +485,16 @@ pub fn run() {
                                 "[playzi-stream] upstream HTTP {} from {}",
                                 proxied.status, host
                             );
+                            player.log_web_player(
+                                "proxy",
+                                "direct_http_err",
+                                &format!(
+                                    "host={} status={} range={}",
+                                    host,
+                                    proxied.status,
+                                    range_header.as_deref().unwrap_or("-")
+                                ),
+                            );
                         }
                         let mut builder = tauri::http::Response::builder()
                             .status(proxied.status)
@@ -402,6 +522,15 @@ pub fn run() {
                     }
                     Err(err) => {
                         eprintln!("[playzi-stream] proxy error: {err}");
+                        player.log_web_player(
+                            "proxy",
+                            "direct_proxy_err",
+                            &format!(
+                                "range={} err={}",
+                                range_header.as_deref().unwrap_or("-"),
+                                err
+                            ),
+                        );
                         let resp = tauri::http::Response::builder()
                             .status(502)
                             .header("Access-Control-Allow-Origin", allowed_webview_origin())

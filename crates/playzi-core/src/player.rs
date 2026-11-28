@@ -439,6 +439,13 @@ impl PlayerManager {
         guard.clone()
     }
 
+    /// Appends a single timestamped diagnostic line to `data/web-player.log` (auto-rotated at 1 MiB).
+    pub fn log_web_player(&self, source: &str, event: &str, details: &str) {
+        let cfg = self.config.snapshot();
+        let log_path = cfg.data_dir.join("web-player.log");
+        append_web_player_log(&log_path, source, event, details);
+    }
+
     pub fn capabilities(&self) -> PlayerCapabilities {
         let cfg = self.config.snapshot();
         let mpv_path = resolve_player_binary(PlayerBackend::Mpv, &cfg.mpv_path, &cfg.root);
@@ -822,6 +829,16 @@ impl PlayerManager {
             CoreError::External("No audio stream available for DASH manifest".into())
         })?;
         if audio_only {
+            self.log_web_player(
+                "resolver",
+                "dash_manifest",
+                &format!(
+                    "vid={} mode=audio a_itag={} a_len={:?}",
+                    video_id.as_deref().unwrap_or("-"),
+                    audio.format_id,
+                    audio.content_length
+                ),
+            );
             return build_dash_audio_mpd_manifest_for_video(
                 info.duration,
                 audio,
@@ -832,6 +849,20 @@ impl PlayerManager {
         let video = info.video.as_ref().ok_or_else(|| {
             CoreError::External("No video stream available for DASH manifest".into())
         })?;
+        self.log_web_player(
+            "resolver",
+            "dash_manifest",
+            &format!(
+                "vid={} mode=video q={} v_itag={} {}p v_len={:?} a_itag={} a_len={:?}",
+                video_id.as_deref().unwrap_or("-"),
+                quality.unwrap_or("best"),
+                video.format_id,
+                video.height.unwrap_or(0),
+                video.content_length,
+                audio.format_id,
+                audio.content_length
+            ),
+        );
         build_dash_mpd_manifest_for_video(
             info.duration,
             video,
@@ -907,6 +938,8 @@ impl PlayerManager {
         // Skip fast path on explicit force_refresh (auto-recovery after playback error) so
         // recovery transparently switches to yt-dlp HLS, or during an active IP bot-check
         // cooldown when cookies are available for yt-dlp.
+        let t0 = Instant::now();
+        let vid_for_log = extract_video_id(url).unwrap_or_else(|| "-".to_string());
         let skip_ios_for_bot_check =
             self.is_bot_check_active() && self.resolve_cookie_file().is_some();
         if !force_refresh && !skip_ios_for_bot_check && is_youtube_url(url) {
@@ -921,13 +954,36 @@ impl PlayerManager {
                                 }
                             }
                         }
+                        self.log_web_player(
+                            "resolver",
+                            "resolve_ok",
+                            &format!(
+                                "tier=innertube_ios vid={} ms={} formats={} refresh={}",
+                                vid,
+                                t0.elapsed().as_millis(),
+                                fast_raw.formats.len(),
+                                force_refresh
+                            ),
+                        );
                         self.put_cached_raw(cache_key.to_string(), fast_raw.clone());
                         return Ok(fast_raw);
                     }
                     Err(err) => {
-                        if is_bot_check_error(&err.to_string()) {
+                        let bot = is_bot_check_error(&err.to_string());
+                        if bot {
                             self.mark_bot_check_active();
                         }
+                        self.log_web_player(
+                            "resolver",
+                            "tier_fallback",
+                            &format!(
+                                "tier=innertube_ios vid={} ms={} bot_check={} err={}",
+                                vid,
+                                t0.elapsed().as_millis(),
+                                bot,
+                                err
+                            ),
+                        );
                     }
                 }
             }
@@ -939,39 +995,70 @@ impl PlayerManager {
         if !force_refresh && is_youtube_url(url) {
             if let Some(vid) = extract_video_id(url) {
                 let cookie_file = self.resolve_cookie_file();
-                if let Ok(mut worker_raw) = self
+                let t_worker = Instant::now();
+                match self
                     .yt_worker
                     .resolve_video(&vid, url, cookie_file.as_deref())
                     .await
                 {
-                    if worker_raw.loudness_db.is_none() {
-                        if let Ok(lcache) = self.loudness_cache.lock() {
-                            if let Some(Some(db)) = lcache.get(&vid) {
-                                worker_raw.loudness_db = Some(*db);
+                    Ok(mut worker_raw) => {
+                        if worker_raw.loudness_db.is_none() {
+                            if let Ok(lcache) = self.loudness_cache.lock() {
+                                if let Some(Some(db)) = lcache.get(&vid) {
+                                    worker_raw.loudness_db = Some(*db);
+                                }
                             }
                         }
+                        self.register_stream_urls(&vid, &worker_raw.formats, false);
+                        let audio_probe = select_best_audio(&worker_raw.formats)
+                            .map(|a| (a.url, a.content_length));
+                        let video_probe = worker_raw
+                            .formats
+                            .iter()
+                            .filter(|f| {
+                                !f.vcodec.is_empty() && f.vcodec != "none" && is_dash_format(f)
+                            })
+                            .max_by_key(|f| {
+                                (f.height.unwrap_or(0), f.tbr.unwrap_or(0.0) as u64)
+                            })
+                            .map(|v| (v.url.clone(), v.content_length));
+                        self.spawn_ios_tail_verify_and_upgrade(
+                            vid.clone(),
+                            url.to_string(),
+                            audio_probe,
+                            video_probe,
+                        );
+                        self.log_web_player(
+                            "resolver",
+                            "resolve_ok",
+                            &format!(
+                                "tier=yt_worker vid={} ms={} formats={} refresh={}",
+                                vid,
+                                t_worker.elapsed().as_millis(),
+                                worker_raw.formats.len(),
+                                force_refresh
+                            ),
+                        );
+                        self.put_cached_raw(cache_key.to_string(), worker_raw.clone());
+                        return Ok(worker_raw);
                     }
-                    self.register_stream_urls(&vid, &worker_raw.formats, false);
-                    let audio_probe =
-                        select_best_audio(&worker_raw.formats).map(|a| (a.url, a.content_length));
-                    let video_probe = worker_raw
-                        .formats
-                        .iter()
-                        .filter(|f| !f.vcodec.is_empty() && f.vcodec != "none" && is_dash_format(f))
-                        .max_by_key(|f| (f.height.unwrap_or(0), f.tbr.unwrap_or(0.0) as u64))
-                        .map(|v| (v.url.clone(), v.content_length));
-                    self.spawn_ios_tail_verify_and_upgrade(
-                        vid.clone(),
-                        url.to_string(),
-                        audio_probe,
-                        video_probe,
-                    );
-                    self.put_cached_raw(cache_key.to_string(), worker_raw.clone());
-                    return Ok(worker_raw);
+                    Err(err) => {
+                        self.log_web_player(
+                            "resolver",
+                            "tier_fallback",
+                            &format!(
+                                "tier=yt_worker vid={} ms={} err={}",
+                                vid,
+                                t_worker.elapsed().as_millis(),
+                                err
+                            ),
+                        );
+                    }
                 }
             }
         }
 
+        let t_ytdlp = Instant::now();
         let cached_loudness = extract_video_id(url).and_then(|vid| {
             self.loudness_cache
                 .lock()
@@ -986,7 +1073,23 @@ impl PlayerManager {
                 self.fetch_loudness_db(url),
             )
         };
-        let raw = raw_res?;
+        let raw = match raw_res {
+            Ok(raw) => raw,
+            Err(err) => {
+                self.log_web_player(
+                    "resolver",
+                    "resolve_err",
+                    &format!(
+                        "tier=yt_dlp vid={} ms={} refresh={} err={}",
+                        vid_for_log,
+                        t_ytdlp.elapsed().as_millis(),
+                        force_refresh,
+                        err
+                    ),
+                );
+                return Err(err);
+            }
+        };
         let mut cached = parse_ytdlp_raw_video(&raw, url);
         if cached.loudness_db.is_none() {
             cached.loudness_db = fetched_loudness;
@@ -994,6 +1097,18 @@ impl PlayerManager {
         if let Some(vid) = extract_video_id(url) {
             self.register_stream_urls(&vid, &cached.formats, true);
         }
+        self.log_web_player(
+            "resolver",
+            "resolve_ok",
+            &format!(
+                "tier=yt_dlp vid={} ms={} total_ms={} formats={} refresh={}",
+                vid_for_log,
+                t_ytdlp.elapsed().as_millis(),
+                t0.elapsed().as_millis(),
+                cached.formats.len(),
+                force_refresh
+            ),
+        );
         self.put_cached_raw(cache_key.to_string(), cached.clone());
         Ok(cached)
     }
@@ -1102,6 +1217,14 @@ impl PlayerManager {
                 }
             };
             let (audio_ok, video_ok) = tokio::join!(audio_fut, video_fut);
+            mgr.log_web_player(
+                "upgrade",
+                "tail_probe",
+                &format!(
+                    "vid={} audio_ok={} video_ok={}",
+                    video_id, audio_ok, video_ok
+                ),
+            );
             if audio_ok && video_ok {
                 mgr.mark_stream_urls_verified(&video_id);
             } else {
@@ -1147,6 +1270,7 @@ impl PlayerManager {
             };
         }
 
+        let t0 = Instant::now();
         let upgrade_res = async {
             let raw = self.run_ytdlp_json(original_url, false, None).await?;
             let mut cached = parse_ytdlp_raw_video(&raw, original_url);
@@ -1158,10 +1282,40 @@ impl PlayerManager {
                 }
             }
             self.register_stream_urls(video_id, &cached.formats, true);
+            let itags: Vec<&str> = cached
+                .formats
+                .iter()
+                .filter(|f| !f.format_id.is_empty() && !is_hls_url(&f.url))
+                .map(|f| f.format_id.as_str())
+                .take(16)
+                .collect();
+            self.log_web_player(
+                "upgrade",
+                "ytdlp_upgrade_ok",
+                &format!(
+                    "vid={} ms={} non_hls_itags=[{}]",
+                    video_id,
+                    t0.elapsed().as_millis(),
+                    itags.join(",")
+                ),
+            );
             self.put_cached_raw(format!("yt:{video_id}"), cached);
             Ok::<(), CoreError>(())
         }
         .await;
+
+        if let Err(ref err) = upgrade_res {
+            self.log_web_player(
+                "upgrade",
+                "ytdlp_upgrade_err",
+                &format!(
+                    "vid={} ms={} err={}",
+                    video_id,
+                    t0.elapsed().as_millis(),
+                    err
+                ),
+            );
+        }
 
         let tx_opt = self
             .upgrade_in_flight
@@ -1193,6 +1347,7 @@ impl PlayerManager {
                 }
             }
         }
+        let mut skipped_len_mismatch: Vec<String> = Vec::new();
         for fmt in formats {
             if fmt.format_id.is_empty() || is_hls_url(&fmt.url) {
                 continue;
@@ -1211,6 +1366,10 @@ impl PlayerManager {
                     && old_len != new_len
                 {
                     // Guard DASH sidx byte-offset integrity: only swap byte-identical files.
+                    skipped_len_mismatch.push(format!(
+                        "{}:{}!={}",
+                        fmt.format_id, old_len, new_len
+                    ));
                     continue;
                 }
             }
@@ -1224,6 +1383,18 @@ impl PlayerManager {
                     expires_at: extract_url_expire(&fmt.url),
                     updated_at: now,
                 },
+            );
+        }
+        drop(map);
+        if !skipped_len_mismatch.is_empty() {
+            self.log_web_player(
+                "upgrade",
+                "register_len_mismatch",
+                &format!(
+                    "vid={} skipped=[{}]",
+                    video_id,
+                    skipped_len_mismatch.join(",")
+                ),
             );
         }
     }
@@ -1795,6 +1966,51 @@ fn append_player_log(log_path: &Path, msg: &str) {
     {
         use std::io::Write;
         let _ = file.write_all(msg.as_bytes());
+    }
+}
+
+fn append_web_player_log(log_path: &Path, source: &str, event: &str, details: &str) {
+    static WEB_PLAYER_LOG_LOCK: Mutex<()> = Mutex::new(());
+    const MAX_WEB_LOG_BYTES: u64 = 1024 * 1024;
+
+    let _guard = match WEB_PLAYER_LOG_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(log_path)
+        && meta.len() >= MAX_WEB_LOG_BYTES
+    {
+        let prev_path = log_path.with_extension("log.prev");
+        let _ = std::fs::remove_file(&prev_path);
+        let _ = std::fs::rename(log_path, &prev_path);
+    }
+    let clean_source: String = source
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .take(32)
+        .collect();
+    let clean_event: String = event
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .take(64)
+        .collect();
+    let clean_details: String = details
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .take(1024)
+        .collect();
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let line = format!("[{ts}] [{clean_source}] {clean_event} {clean_details}\n");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
