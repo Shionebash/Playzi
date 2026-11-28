@@ -241,9 +241,18 @@ pub(crate) struct CachedRawVideo {
 
 impl CachedRawVideo {
     pub(crate) fn project(&self, quality: &str, audio_only: bool) -> ResolvedStreamInfo {
+        self.project_with_audio_lang(quality, audio_only, None)
+    }
+
+    pub(crate) fn project_with_audio_lang(
+        &self,
+        quality: &str,
+        audio_only: bool,
+        audio_lang: Option<&str>,
+    ) -> ResolvedStreamInfo {
         let max_h = quality_to_height(quality);
-        let selected_hls_audio = select_best_hls_audio(&self.formats);
-        let selected_audio = select_best_audio(&self.formats);
+        let selected_hls_audio = select_best_hls_audio_for_lang(&self.formats, audio_lang);
+        let selected_audio = select_best_audio_for_lang(&self.formats, audio_lang);
         let has_dash_audio = selected_audio.as_ref().is_some_and(is_dash_format);
         let available_qualities = if audio_only {
             Vec::new()
@@ -253,11 +262,12 @@ impl CachedRawVideo {
         let selected_video = if audio_only {
             None
         } else {
-            select_best_video(
+            select_best_video_for_lang(
                 &self.formats,
                 max_h,
                 selected_hls_audio.is_some(),
                 has_dash_audio,
+                audio_lang,
             )
         };
         let audio_tracks = extract_audio_tracks(&self.formats);
@@ -804,14 +814,28 @@ impl PlayerManager {
         audio_only: bool,
         force_refresh: bool,
     ) -> Result<ResolvedStreamInfo> {
+        self.resolve_stream_with_options(url, quality, audio_only, force_refresh, None)
+            .await
+    }
+
+    /// Resolves direct video/audio streams with optional cache bypass and audio language selection.
+    pub async fn resolve_stream_with_options(
+        &self,
+        url: &str,
+        quality: Option<&str>,
+        audio_only: bool,
+        force_refresh: bool,
+        audio_lang: Option<&str>,
+    ) -> Result<ResolvedStreamInfo> {
         let trimmed = url.trim();
         validate_http_url(trimmed)?;
         let cfg = self.config.snapshot();
         let qual = quality
             .filter(|q| !q.trim().is_empty())
             .unwrap_or(&cfg.playback_quality);
+        let norm_lang = audio_lang.map(str::trim).filter(|s| !s.is_empty());
         let raw = self.resolve_raw_video(trimmed, force_refresh).await?;
-        Ok(raw.project(qual, audio_only))
+        Ok(raw.project_with_audio_lang(qual, audio_only, norm_lang))
     }
 
     /// Generates an in-memory DASH `.mpd` manifest for a video URL using the cached or resolved formats.
@@ -822,8 +846,22 @@ impl PlayerManager {
         quality: Option<&str>,
         proxy_prefix: &str,
     ) -> Result<String> {
+        self.resolve_dash_manifest_with_lang(url, quality, proxy_prefix, None)
+            .await
+    }
+
+    /// Generates an in-memory DASH `.mpd` manifest with an optional preferred `audio_lang`.
+    pub async fn resolve_dash_manifest_with_lang(
+        &self,
+        url: &str,
+        quality: Option<&str>,
+        proxy_prefix: &str,
+        audio_lang: Option<&str>,
+    ) -> Result<String> {
         let audio_only = quality.is_some_and(|q| q.eq_ignore_ascii_case("audio"));
-        let info = self.resolve_stream(url, quality, audio_only).await?;
+        let info = self
+            .resolve_stream_with_options(url, quality, audio_only, false, audio_lang)
+            .await?;
         let video_id = extract_video_id(url);
         let audio = info.audio.as_ref().ok_or_else(|| {
             CoreError::External("No audio stream available for DASH manifest".into())
@@ -833,8 +871,9 @@ impl PlayerManager {
                 "resolver",
                 "dash_manifest",
                 &format!(
-                    "vid={} mode=audio a_itag={} a_len={:?}",
+                    "vid={} mode=audio lang={} a_itag={} a_len={:?}",
                     video_id.as_deref().unwrap_or("-"),
+                    audio_lang.unwrap_or("default"),
                     audio.format_id,
                     audio.content_length
                 ),
@@ -853,9 +892,10 @@ impl PlayerManager {
             "resolver",
             "dash_manifest",
             &format!(
-                "vid={} mode=video q={} v_itag={} {}p v_len={:?} a_itag={} a_len={:?}",
+                "vid={} mode=video q={} lang={} v_itag={} {}p v_len={:?} a_itag={} a_len={:?}",
                 video_id.as_deref().unwrap_or("-"),
                 quality.unwrap_or("best"),
+                audio_lang.unwrap_or("default"),
                 video.format_id,
                 video.height.unwrap_or(0),
                 video.content_length,
@@ -1348,10 +1388,21 @@ impl PlayerManager {
             }
         }
         let mut skipped_len_mismatch: Vec<String> = Vec::new();
+        let mut aliased_upgrades: Vec<String> = Vec::new();
+        // Track highest audio_track_priority seen per format_id in this batch so multi-audio
+        // InnerTube responses that share one format_id never let a dubbed track clobber the original.
+        let mut batch_audio_prio: HashMap<String, u8> = HashMap::new();
         for fmt in formats {
             if fmt.format_id.is_empty() || is_hls_url(&fmt.url) {
                 continue;
             }
+            let prio = audio_track_priority(fmt);
+            if let Some(&prev_prio) = batch_audio_prio.get(&fmt.format_id)
+                && prio < prev_prio
+            {
+                continue;
+            }
+            batch_audio_prio.insert(fmt.format_id.clone(), prio);
             let key = (video_id.to_string(), fmt.format_id.clone());
             if let Some(existing) = map.get(&key) {
                 let existing_fresh = !existing.is_expired();
@@ -1385,7 +1436,84 @@ impl PlayerManager {
                 },
             );
         }
+
+        // For multi-audio videos, InnerTube/yt-worker register base itags (e.g. "140" or "140-es")
+        // while yt-dlp names them "140-0", "140-1", "140-2", "140-3". Bridge any remaining
+        // un-upgraded entry for this video to its byte-identical yt-dlp counterpart.
+        if upgraded {
+            let pending_keys: Vec<(String, Option<u64>)> = map
+                .iter()
+                .filter(|((vid, _), e)| vid == video_id && !e.upgraded)
+                .map(|((_, id), e)| (id.clone(), e.content_length))
+                .collect();
+            for (existing_id, existing_len) in pending_keys {
+                let base_itag = existing_id.split('-').next().unwrap_or(&existing_id);
+                let lang_hint = existing_id
+                    .strip_prefix(&format!("{base_itag}-"))
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("drc"));
+                let is_existing_drc = existing_id.to_ascii_lowercase().ends_with("-drc");
+                let candidates: Vec<&StreamFormat> = formats
+                    .iter()
+                    .filter(|f| {
+                        !f.format_id.is_empty()
+                            && !is_hls_url(&f.url)
+                            && is_drc_format(f) == is_existing_drc
+                            && (f.format_id == base_itag
+                                || f.format_id.starts_with(&format!("{base_itag}-")))
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let matched = existing_len
+                    .and_then(|len| {
+                        candidates
+                            .iter()
+                            .copied()
+                            .find(|f| f.content_length == Some(len))
+                    })
+                    .or_else(|| {
+                        lang_hint.and_then(|hint| {
+                            candidates
+                                .iter()
+                                .copied()
+                                .find(|f| format_matches_audio_lang(f, hint))
+                        })
+                    })
+                    .or_else(|| {
+                        if existing_len.is_none() {
+                            candidates
+                                .iter()
+                                .copied()
+                                .max_by(|a, b| compare_audio_preference(a, b))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(fmt) = matched {
+                    map.insert(
+                        (video_id.to_string(), existing_id.clone()),
+                        UpstreamStreamEntry {
+                            url: fmt.url.clone(),
+                            content_length: fmt.content_length.or(existing_len),
+                            upgraded: true,
+                            verified: true,
+                            expires_at: extract_url_expire(&fmt.url),
+                            updated_at: now,
+                        },
+                    );
+                    aliased_upgrades.push(format!("{existing_id}->{}", fmt.format_id));
+                }
+            }
+        }
         drop(map);
+        if !aliased_upgrades.is_empty() {
+            self.log_web_player(
+                "upgrade",
+                "ytdlp_upgrade_aliased",
+                &format!("vid={} mapped=[{}]", video_id, aliased_upgrades.join(",")),
+            );
+        }
         if !skipped_len_mismatch.is_empty() {
             self.log_web_player(
                 "upgrade",
@@ -2358,11 +2486,6 @@ fn parse_innertube_format(v: &Value) -> Option<StreamFormat> {
     let (mime_type, ext, vcodec, acodec) = parse_innertube_mime(raw_mime);
     let itag = v.get("itag").and_then(Value::as_u64).unwrap_or(0);
     let is_drc = v.get("isDrc").and_then(Value::as_bool).unwrap_or(false);
-    let format_id = if is_drc {
-        format!("{itag}-drc")
-    } else {
-        itag.to_string()
-    };
 
     let bitrate_kbps = v
         .get("averageBitrate")
@@ -2372,16 +2495,43 @@ fn parse_innertube_format(v: &Value) -> Option<StreamFormat> {
     let is_audio_only = vcodec == "none" && acodec != "none";
 
     let audio_track = v.get("audioTrack");
+    let audio_is_default = audio_track
+        .and_then(|t| t.get("audioIsDefault"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let language = audio_track
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
         .map(|s| s.split('.').next().unwrap_or(s).to_string())
         .filter(|s| !s.is_empty());
-    let language_name = audio_track
+    let mut language_name = audio_track
         .and_then(|t| t.get("displayName"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if audio_is_default {
+        match &mut language_name {
+            Some(name)
+                if !name.to_ascii_lowercase().contains("original")
+                    && !name.to_ascii_lowercase().contains("default") =>
+            {
+                name.push_str(" (default)");
+            }
+            None => {
+                language_name = Some("original (default)".to_string());
+            }
+            _ => {}
+        }
+    }
+    let format_id = if is_drc {
+        format!("{itag}-drc")
+    } else if !audio_is_default
+        && let Some(lang) = language.as_deref()
+    {
+        format!("{itag}-{lang}")
+    } else {
+        itag.to_string()
+    };
 
     let asr = v.get("audioSampleRate").and_then(|n| {
         n.as_u64()
@@ -2780,7 +2930,86 @@ fn is_drc_format(f: &StreamFormat) -> bool {
     f.format_id.to_ascii_lowercase().ends_with("-drc")
 }
 
+fn is_original_audio_track(f: &StreamFormat) -> bool {
+    f.language_name.as_deref().is_some_and(|n| {
+        let lc = n.to_ascii_lowercase();
+        lc.contains("original") || lc.contains("default")
+    })
+}
+
+fn format_id_numeric_suffix(format_id: &str) -> Option<u32> {
+    let (_, suffix) = format_id.rsplit_once('-')?;
+    suffix.parse::<u32>().ok()
+}
+
+/// Ranks audio tracks so original/default tracks always beat dubbed tracks (`-1`, `-2`, `-3`).
+fn audio_track_priority(f: &StreamFormat) -> u8 {
+    if let Some(name) = f.language_name.as_deref() {
+        let lc = name.to_ascii_lowercase();
+        if lc.contains("original") {
+            return 4;
+        }
+        if lc.contains("default") {
+            return 3;
+        }
+    }
+    if f.language.is_none() {
+        return 2;
+    }
+    match format_id_numeric_suffix(&f.format_id) {
+        None | Some(0) => 1,
+        Some(_) => 0,
+    }
+}
+
+fn format_matches_audio_lang(f: &StreamFormat, target_lang: &str) -> bool {
+    let target = target_lang.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    if target == "default" {
+        return is_original_audio_track(f) || f.language.is_none();
+    }
+    let Some(lang) = f.language.as_deref() else {
+        return false;
+    };
+    let lang_lc = lang.trim().to_ascii_lowercase();
+    if lang_lc == target {
+        return true;
+    }
+    let target_base = target.split(['-', '_']).next().unwrap_or(&target);
+    let lang_base = lang_lc.split(['-', '_']).next().unwrap_or(&lang_lc);
+    !target_base.is_empty() && target_base == lang_base
+}
+
+fn compare_audio_preference(a: &StreamFormat, b: &StreamFormat) -> std::cmp::Ordering {
+    let sa = a.abr.or(a.tbr).unwrap_or(0.0);
+    let sb = b.abr.or(b.tbr).unwrap_or(0.0);
+    audio_track_priority(a)
+        .cmp(&audio_track_priority(b))
+        .then_with(|| sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| {
+            // Prefer lower track index (e.g. 140-0 over 140-3) on bitrate tie.
+            let suf_a = format_id_numeric_suffix(&a.format_id).unwrap_or(0);
+            let suf_b = format_id_numeric_suffix(&b.format_id).unwrap_or(0);
+            suf_b.cmp(&suf_a)
+        })
+        .then_with(|| {
+            let ia = a.format_id.parse::<u32>().unwrap_or(0);
+            let ib = b.format_id.parse::<u32>().unwrap_or(0);
+            ia.cmp(&ib)
+        })
+}
+
+#[cfg(test)]
 fn select_best_hls_audio(formats: &[StreamFormat]) -> Option<StreamFormat> {
+    select_best_hls_audio_for_lang(formats, None)
+}
+
+fn select_best_hls_audio_for_lang(
+    formats: &[StreamFormat],
+    audio_lang: Option<&str>,
+) -> Option<StreamFormat> {
     let all_hls: Vec<&StreamFormat> = formats
         .iter()
         .filter(|f| {
@@ -2794,19 +3023,23 @@ fn select_best_hls_audio(formats: &[StreamFormat]) -> Option<StreamFormat> {
         .copied()
         .filter(|f| !is_drc_format(f))
         .collect();
-    let pool = if !non_drc.is_empty() { non_drc } else { all_hls };
+    let base_pool = if !non_drc.is_empty() { non_drc } else { all_hls };
+    let pool = if let Some(lang) = audio_lang {
+        let matched: Vec<&StreamFormat> = base_pool
+            .iter()
+            .copied()
+            .filter(|f| format_matches_audio_lang(f, lang))
+            .collect();
+        if !matched.is_empty() {
+            matched
+        } else {
+            base_pool
+        }
+    } else {
+        base_pool
+    };
     pool.into_iter()
-        .max_by(|a, b| {
-            let sa = a.abr.or(a.tbr).unwrap_or(0.0);
-            let sb = b.abr.or(b.tbr).unwrap_or(0.0);
-            sa.partial_cmp(&sb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    let ia = a.format_id.parse::<u32>().unwrap_or(0);
-                    let ib = b.format_id.parse::<u32>().unwrap_or(0);
-                    ia.cmp(&ib)
-                })
-        })
+        .max_by(|a, b| compare_audio_preference(a, b))
         .cloned()
 }
 
@@ -2929,11 +3162,22 @@ fn extract_available_qualities(
     heights.into_iter().map(|h| format!("{h}p")).collect()
 }
 
+#[cfg(test)]
 fn select_best_video(
     formats: &[StreamFormat],
     max_height: Option<u32>,
     has_hls_audio: bool,
     has_dash_audio: bool,
+) -> Option<StreamFormat> {
+    select_best_video_for_lang(formats, max_height, has_hls_audio, has_dash_audio, None)
+}
+
+fn select_best_video_for_lang(
+    formats: &[StreamFormat],
+    max_height: Option<u32>,
+    has_hls_audio: bool,
+    has_dash_audio: bool,
+    audio_lang: Option<&str>,
 ) -> Option<StreamFormat> {
     let mut candidates = collect_playable_videos(formats, has_hls_audio, has_dash_audio);
     if let Some(limit) = max_height {
@@ -2946,6 +3190,20 @@ fn select_best_video(
             candidates = within;
         }
     }
+    if let Some(lang) = audio_lang {
+        let lang_matched: Vec<&StreamFormat> = candidates
+            .iter()
+            .copied()
+            .filter(|f| {
+                !f.acodec.is_empty()
+                    && f.acodec != "none"
+                    && format_matches_audio_lang(f, lang)
+            })
+            .collect();
+        if !lang_matched.is_empty() {
+            candidates = lang_matched;
+        }
+    }
     candidates
         .into_iter()
         .max_by(|a, b| {
@@ -2953,6 +3211,21 @@ fn select_best_video(
             let hb = b.height.unwrap_or(0);
             ha.cmp(&hb)
                 .then_with(|| video_compat_tier(a).cmp(&video_compat_tier(b)))
+                .then_with(|| {
+                    // For muxed formats carrying embedded audio (e.g. HLS 96-0..96-3),
+                    // prefer the original/default language track over dubbed variants.
+                    let pa = if !a.acodec.is_empty() && a.acodec != "none" {
+                        audio_track_priority(a)
+                    } else {
+                        2
+                    };
+                    let pb = if !b.acodec.is_empty() && b.acodec != "none" {
+                        audio_track_priority(b)
+                    } else {
+                        2
+                    };
+                    pa.cmp(&pb)
+                })
                 .then_with(|| {
                     a.fps
                         .unwrap_or(0.0)
@@ -2965,14 +3238,26 @@ fn select_best_video(
                         .partial_cmp(&b.tbr.unwrap_or(0.0))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| {
+                    let suf_a = format_id_numeric_suffix(&a.format_id).unwrap_or(0);
+                    let suf_b = format_id_numeric_suffix(&b.format_id).unwrap_or(0);
+                    suf_b.cmp(&suf_a)
+                })
         })
         .cloned()
 }
 
 fn select_best_audio(formats: &[StreamFormat]) -> Option<StreamFormat> {
+    select_best_audio_for_lang(formats, None)
+}
+
+fn select_best_audio_for_lang(
+    formats: &[StreamFormat],
+    audio_lang: Option<&str>,
+) -> Option<StreamFormat> {
     // 1. Prefer audio-only HLS (e.g. itag 234/233) first: YouTube's HLS audio manifests
     // consistently return HTTP 200 without DASH 403 throttling on direct range probes.
-    if let Some(hls_aud) = select_best_hls_audio(formats) {
+    if let Some(hls_aud) = select_best_hls_audio_for_lang(formats, audio_lang) {
         return Some(hls_aud);
     }
     let audio_only: Vec<&StreamFormat> = formats
@@ -3014,19 +3299,29 @@ fn select_best_audio(formats: &[StreamFormat]) -> Option<StreamFormat> {
         .copied()
         .filter(|f| is_dash_format(f))
         .collect();
-    let final_pool = if !dash_mp4.is_empty() {
+    let base_pool = if !dash_mp4.is_empty() {
         dash_mp4
     } else {
         non_drc_pool
     };
+    let final_pool = if let Some(lang) = audio_lang {
+        let matched: Vec<&StreamFormat> = base_pool
+            .iter()
+            .copied()
+            .filter(|f| format_matches_audio_lang(f, lang))
+            .collect();
+        if !matched.is_empty() {
+            matched
+        } else {
+            base_pool
+        }
+    } else {
+        base_pool
+    };
 
     final_pool
         .into_iter()
-        .max_by(|a, b| {
-            let sa = a.abr.or(a.tbr).unwrap_or(0.0);
-            let sb = b.abr.or(b.tbr).unwrap_or(0.0);
-            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .max_by(|a, b| compare_audio_preference(a, b))
         .cloned()
 }
 
@@ -3730,15 +4025,22 @@ fn extract_audio_tracks(formats: &[StreamFormat]) -> Vec<AudioTrack> {
         if !f.vcodec.is_empty() && f.vcodec != "none" {
             continue;
         }
+        if is_drc_format(f) {
+            continue;
+        }
         let lang = f.language.clone().unwrap_or_else(|| "default".into());
         let label = f
             .language_name
             .clone()
             .unwrap_or_else(|| lang.clone());
+        let is_default = lang == "default" || is_original_audio_track(f);
         let bitrate = f.abr.or(f.tbr).unwrap_or(0.0);
         let replace = match best_by_lang.get(&lang) {
             None => true,
-            Some(existing) => bitrate > existing.abr.unwrap_or(0.0),
+            Some(existing) => {
+                (is_default && !existing.is_default)
+                    || (is_default == existing.is_default && bitrate > existing.abr.unwrap_or(0.0))
+            }
         };
         if replace {
             best_by_lang.insert(
@@ -3749,13 +4051,17 @@ fn extract_audio_tracks(formats: &[StreamFormat]) -> Vec<AudioTrack> {
                     format_id: f.format_id.clone(),
                     abr: f.abr.or(f.tbr),
                     acodec: f.acodec.clone(),
-                    is_default: lang == "default",
+                    is_default,
                 },
             );
         }
     }
     let mut tracks: Vec<AudioTrack> = best_by_lang.into_values().collect();
-    tracks.sort_by(|a, b| a.lang.cmp(&b.lang));
+    tracks.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.lang.cmp(&b.lang))
+    });
     tracks
 }
 
@@ -5149,5 +5455,129 @@ mod tests {
         assert!(mgr.resolve_yt_stream_entry("abcDEF12345", "140").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn register_stream_urls_upgrades_multi_audio_base_itag_by_content_length() {
+        let tmp = std::env::temp_dir().join(format!("playzi-multi-audio-{}", Uuid::new_v4()));
+        let cfg = ConfigStore::load_from_root(&tmp);
+        let state = StateStore::new(tmp.join("state.json"));
+        let mgr = PlayerManager::new(state, cfg);
+        let future_exp = now_unix_secs() + 3600;
+
+        let ios_140 = StreamFormat {
+            format_id: "140".into(),
+            url: format!("https://rr1.googlevideo.com/videoplayback?itag=140&c=IOS&expire={future_exp}"),
+            ext: "m4a".into(),
+            vcodec: "none".into(),
+            acodec: "mp4a.40.2".into(),
+            width: None,
+            height: None,
+            fps: None,
+            tbr: Some(128.0),
+            abr: Some(128.0),
+            language: Some("en".into()),
+            language_name: Some("English original".into()),
+            mime_type: Some("audio/mp4".into()),
+            init_range: Some("0-631".into()),
+            index_range: Some("632-1090".into()),
+            asr: Some(44100),
+            audio_channels: Some(2),
+            content_length: Some(11_822_424),
+            http_headers: HashMap::new(),
+        };
+        mgr.register_stream_urls("Ru3wrd08m6E", &[ios_140], false);
+
+        let ytdlp_formats = vec![
+            StreamFormat {
+                format_id: "140-0".into(),
+                url: format!("https://rr2.googlevideo.com/videoplayback?itag=140&c=TVHTML5&lang=en&expire={future_exp}"),
+                ext: "m4a".into(),
+                vcodec: "none".into(),
+                acodec: "mp4a.40.2".into(),
+                width: None,
+                height: None,
+                fps: None,
+                tbr: Some(128.0),
+                abr: Some(128.0),
+                language: Some("en".into()),
+                language_name: Some("medium, English original (default)".into()),
+                mime_type: Some("audio/mp4".into()),
+                init_range: Some("0-631".into()),
+                index_range: Some("632-1090".into()),
+                asr: Some(44100),
+                audio_channels: Some(2),
+                content_length: Some(11_822_424),
+                http_headers: HashMap::new(),
+            },
+            StreamFormat {
+                format_id: "140-3".into(),
+                url: format!("https://rr2.googlevideo.com/videoplayback?itag=140&c=TVHTML5&lang=es&expire={future_exp}"),
+                ext: "m4a".into(),
+                vcodec: "none".into(),
+                acodec: "mp4a.40.2".into(),
+                width: None,
+                height: None,
+                fps: None,
+                tbr: Some(128.0),
+                abr: Some(128.0),
+                language: Some("es".into()),
+                language_name: Some("medium, Spanish".into()),
+                mime_type: Some("audio/mp4".into()),
+                init_range: Some("0-631".into()),
+                index_range: Some("632-1090".into()),
+                asr: Some(44100),
+                audio_channels: Some(2),
+                content_length: Some(11_900_000),
+                http_headers: HashMap::new(),
+            },
+        ];
+        mgr.register_stream_urls("Ru3wrd08m6E", &ytdlp_formats, true);
+
+        let upgraded = mgr.resolve_yt_stream_entry("Ru3wrd08m6E", "140").unwrap();
+        assert!(upgraded.upgraded);
+        assert!(upgraded.url.contains("c=TVHTML5&lang=en"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn select_best_audio_prefers_original_over_dubbed_and_respects_audio_lang() {
+        let mk_audio = |id: &str, lang: &str, note: &str| StreamFormat {
+            format_id: id.into(),
+            url: format!("https://rr1.googlevideo.com/videoplayback?id={id}"),
+            ext: "m4a".into(),
+            vcodec: "none".into(),
+            acodec: "mp4a.40.2".into(),
+            width: None,
+            height: None,
+            fps: None,
+            tbr: Some(128.0),
+            abr: Some(128.0),
+            language: Some(lang.into()),
+            language_name: Some(note.into()),
+            mime_type: Some("audio/mp4".into()),
+            init_range: Some("0-631".into()),
+            index_range: Some("632-1090".into()),
+            asr: Some(44100),
+            audio_channels: Some(2),
+            content_length: Some(4_000_000),
+            http_headers: HashMap::new(),
+        };
+        let formats = vec![
+            mk_audio("140-0", "en", "medium, English original (default)"),
+            mk_audio("140-1", "fr", "medium, French"),
+            mk_audio("140-3", "es", "medium, Spanish"),
+        ];
+
+        let default_pick = select_best_audio_for_lang(&formats, None).unwrap();
+        assert_eq!(default_pick.format_id, "140-0");
+
+        let es_pick = select_best_audio_for_lang(&formats, Some("es")).unwrap();
+        assert_eq!(es_pick.format_id, "140-3");
+
+        let tracks = extract_audio_tracks(&formats);
+        assert_eq!(tracks[0].lang, "en");
+        assert!(tracks[0].is_default);
     }
 }

@@ -1035,13 +1035,17 @@ pub async fn dispatch_api_request(
         ("GET", "/api/player/info") => {
             let url = query.get("url").cloned().unwrap_or_default();
             let quality = query.get("quality").map(String::as_str);
+            let audio_lang = query
+                .get("audio_lang")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty());
             let force_refresh = matches!(
                 query.get("refresh").map(String::as_str),
                 Some("1" | "true")
             );
             let info = runtime
                 .player
-                .resolve_stream_with_refresh(&url, quality, false, force_refresh)
+                .resolve_stream_with_options(&url, quality, false, force_refresh, audio_lang)
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(info).map_err(|e| e.to_string())

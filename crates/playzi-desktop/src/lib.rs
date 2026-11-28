@@ -176,6 +176,11 @@ pub fn run() {
                         .query_pairs()
                         .find(|(k, _)| k == "quality")
                         .map(|(_, v)| v.into_owned());
+                    let audio_lang = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "audio_lang")
+                        .map(|(_, v)| v.into_owned())
+                        .filter(|s| !s.trim().is_empty());
                     if target_url.is_empty() {
                         let resp = tauri::http::Response::builder()
                             .status(400)
@@ -186,7 +191,12 @@ pub fn run() {
                         return;
                     }
                     match player
-                        .resolve_dash_manifest(&target_url, quality.as_deref(), &proxy_prefix)
+                        .resolve_dash_manifest_with_lang(
+                            &target_url,
+                            quality.as_deref(),
+                            &proxy_prefix,
+                            audio_lang.as_deref(),
+                        )
                         .await
                     {
                         Ok(mpd_xml) => {

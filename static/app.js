@@ -323,7 +323,7 @@ function streamMasterProxyUrl(videoUrl, audioUrl, meta = null) {
   return videoUrl;
 }
 
-function streamDashProxyUrl(videoPageUrl, quality = "best") {
+function streamDashProxyUrl(videoPageUrl, quality = "best", audioLang = null) {
   if (!videoPageUrl) return "";
   if (IS_TAURI) {
     const base = (location.protocol === "http:" && location.hostname.endsWith("localhost"))
@@ -332,9 +332,11 @@ function streamDashProxyUrl(videoPageUrl, quality = "best") {
     const params = new URLSearchParams();
     params.set("url", videoPageUrl);
     if (quality) params.set("quality", String(quality));
+    if (audioLang) params.set("audio_lang", String(audioLang));
     return `${base}manifest.mpd?${params.toString()}`;
   }
-  return `/api/player/manifest.mpd?url=${encodeURIComponent(videoPageUrl)}&quality=${encodeURIComponent(quality || "best")}`;
+  const langParam = audioLang ? `&audio_lang=${encodeURIComponent(audioLang)}` : "";
+  return `/api/player/manifest.mpd?url=${encodeURIComponent(videoPageUrl)}&quality=${encodeURIComponent(quality || "best")}${langParam}`;
 }
 
 function _logWebPlayer(event, details = {}) {
@@ -4659,14 +4661,19 @@ function _drainQueuePrefetch() {
 }
 
 async function _loadVideoItem(item, loadId, opts = {}) {
-  state.player.audioTracks = null;
-  state.player.audioLang = null;
+  if (!opts?.keepAudioLang && !opts?.isAutoRecovery) {
+    state.player.audioTracks = null;
+    state.player.audioLang = null;
+  }
   state.player.availableQualities = null;
   state.player.currentHeight = null;
   const rawQuality = state.config?.playbackQuality || "best";
   state.player.activeQuality = rawQuality;
   const quality = encodeURIComponent(rawQuality);
   const refreshParam = opts?.forceRefresh ? "&refresh=1" : "";
+  const audioLangParam = state.player.audioLang
+    ? `&audio_lang=${encodeURIComponent(state.player.audioLang)}`
+    : "";
 
   // Desktop integrated mode: play inside Playzi via Video.js + local playzi-stream:// HLS proxy.
   // External players (VLC / mpv) remain available via the "Abrir externo" button and local files.
@@ -4676,12 +4683,13 @@ async function _loadVideoItem(item, loadId, opts = {}) {
     _logWebPlayer("video_load_start", {
       url: item.url,
       q: rawQuality,
+      audioLang: state.player.audioLang || "default",
       refresh: Boolean(opts?.forceRefresh),
       autoRecovery: Boolean(opts?.isAutoRecovery),
       resumeTime: opts?.resumeTime ? Number(opts.resumeTime).toFixed(2) : 0,
     });
     const t0 = performance.now();
-    const info = await api.get(`/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}${refreshParam}`);
+    const info = await api.get(`/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}${refreshParam}${audioLangParam}`);
     const infoMs = Math.round(performance.now() - t0);
     if (state.player._loadingId !== loadId) return;
     state.player.current = { ...item, ...(info.item || {}) };
@@ -4689,6 +4697,9 @@ async function _loadVideoItem(item, loadId, opts = {}) {
     state.player.availableQualities = Array.isArray(info.availableQualities) && info.availableQualities.length
       ? info.availableQualities
       : null;
+    if (Array.isArray(info.audioTracks) && info.audioTracks.length) {
+      state.player.audioTracks = info.audioTracks;
+    }
     state.player.currentHeight = info.video?.height || null;
     _setLoadingStage("Iniciando reproductor...");
     const rawSrc = info.streamUrl || info.video?.url || "";
@@ -4699,6 +4710,15 @@ async function _loadVideoItem(item, loadId, opts = {}) {
       _clearPlayerSubtitles(player);
       const qualityBtn = player.controlBar?.getChild("QualityButton");
       if (qualityBtn) qualityBtn.update();
+      const audioBtn = player.controlBar?.getChild("AudioLangButton");
+      if (audioBtn) {
+        if (Array.isArray(state.player.audioTracks) && state.player.audioTracks.length > 1) {
+          audioBtn.show();
+          audioBtn.update();
+        } else {
+          audioBtn.update();
+        }
+      }
       if (state.player.details) _applyVideoDetailsToPlayer(state.player.details);
       const isHls = rawSrc.includes(".m3u8") || rawSrc.includes("hls_playlist") || rawSrc.includes("/manifest/hls");
       const videoHasAudio = Boolean(info.video?.acodec && info.video.acodec !== "none");
@@ -4707,7 +4727,7 @@ async function _loadVideoItem(item, loadId, opts = {}) {
         && info.video?.ext !== "webm" && info.audio?.ext !== "webm"
         && Boolean(info.video?.initRange && info.video?.indexRange && info.audio?.initRange && info.audio?.indexRange);
       const proxiedSrc = isDashPair
-        ? streamDashProxyUrl(item.url, rawQuality)
+        ? streamDashProxyUrl(item.url, rawQuality, state.player.audioLang)
         : (isHls && !videoHasAudio && hlsAudioUrl)
           ? streamMasterProxyUrl(rawSrc, hlsAudioUrl, {
               vcodec: info.video?.vcodec || "",
@@ -5148,9 +5168,10 @@ function _registerAudioMenu(player) {
     constructor(p, opts) {
       super(p, { ...opts, selectable: !!opts.track, multiSelectable: false });
       if (opts.track) {
+        const isDef = Boolean(opts.track.isDefault ?? opts.track.default);
         const active = state.player.audioLang
           ? state.player.audioLang === opts.track.lang
-          : opts.track.default;
+          : isDef;
         this.selected(active);
       }
     }
@@ -5158,11 +5179,28 @@ function _registerAudioMenu(player) {
       const track = this.options_.track;
       const p = this.player();
       if (!track || !p || p.isDisposed()) return;
+      const label = track.label || track.name || track.lang;
+      const isDef = Boolean(track.isDefault ?? track.default);
       state.player.audioLang = track.lang;
-      const curTime = p.currentTime();
+      const curTime = Number(p.currentTime() || 0);
+      toast(`Cambiando audio a ${label}...`);
+      const btn = p.controlBar.getChild("AudioLangButton");
+      if (btn) btn.items.forEach((it) => it.options_.track && it.selected(it.options_.track.lang === track.lang));
+      if (IS_TAURI) {
+        _logWebPlayer("video_audio_lang_switch", {
+          url: state.player.current?.url || "",
+          lang: track.lang,
+          label,
+          t: Number.isFinite(curTime) ? curTime.toFixed(2) : 0,
+        });
+        loadWebPlayerItem(state.player.index, {
+          resumeTime: Number.isFinite(curTime) && curTime > 1 ? curTime : 0,
+          keepAudioLang: true,
+        });
+        return;
+      }
       let src = p.currentSrc().replace(/&audio_lang=[^&]*/, "");
-      if (!track.default) src += `&audio_lang=${encodeURIComponent(track.lang)}`;
-      toast(`Cambiando audio a ${track.name}...`);
+      if (!isDef) src += `&audio_lang=${encodeURIComponent(track.lang)}`;
       p.src({ type: "application/dash+xml", src });
       p.one("canplay", () => {
         _applyingPartySync = true;
@@ -5170,8 +5208,6 @@ function _registerAudioMenu(player) {
         p.play().catch(() => {});
         setTimeout(() => { _applyingPartySync = false; }, 250);
       });
-      const btn = p.controlBar.getChild("AudioLangButton");
-      if (btn) btn.items.forEach((it) => it.options_.track && it.selected(it.options_.track.lang === track.lang));
     }
   }
 
@@ -5181,7 +5217,7 @@ function _registerAudioMenu(player) {
       const p = this.player();
       const tracks = state.player.audioTracks;
       if (tracks === null) return [new AudioTrackMenuItem(p, { label: "Cargando idiomas..." })];
-      return tracks.map((t) => new AudioTrackMenuItem(p, { label: t.name, track: t }));
+      return tracks.map((t) => new AudioTrackMenuItem(p, { label: t.label || t.name || t.lang, track: t }));
     }
     handleClick() {
       super.handleClick?.();
