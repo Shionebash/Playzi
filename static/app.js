@@ -4393,9 +4393,24 @@ async function _loadMusicItem(item, loadId, opts = {}) {
     const logMusicPerf = () => {
       if (musicPerfLogged || state.player._loadingId !== loadId) return;
       musicPerfLogged = true;
+      const totalMs = Math.round(performance.now() - t0);
+      const mode = isDashAudio ? "dash" : "hls";
+      const graph = _mediaAudioGraphs.get(_getAudioEl());
+      const normGain = _getLoudnessGainFactor(undefined, Boolean(graph));
       console.info(
-        `[playzi-perf] music info=${infoMs}ms total=${Math.round(performance.now() - t0)}ms mode=${isDashAudio ? "dash" : "hls"} refresh=${Boolean(opts?.forceRefresh)}`
+        `[playzi-perf] music info=${infoMs}ms total=${totalMs}ms mode=${mode} refresh=${Boolean(opts?.forceRefresh)}`
       );
+      _logWebPlayer("audio_load_ready", {
+        url: item.url,
+        mode,
+        aItag: info.audio?.formatId || "",
+        infoMs,
+        totalMs,
+        loudnessDb: state.player.currentLoudnessDb ?? "null",
+        normGain: Number.isFinite(normGain) ? normGain.toFixed(3) : "1.000",
+        audioGraph: graph ? graph.ctx.state : "fallback",
+        refresh: Boolean(opts?.forceRefresh),
+      });
     };
     state.player.audioVjs.one("canplay", logMusicPerf);
     state.player.audioVjs.one("playing", logMusicPerf);
@@ -4634,12 +4649,12 @@ function _drainQueuePrefetch() {
     let req;
     if (IS_TAURI) {
       const endpoint = isAudio
-        ? `/api/player/audio?url=${encodeURIComponent(item.url)}`
-        : `/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}`;
+        ? `/api/player/audio?url=${encodeURIComponent(item.url)}&prefetch=1`
+        : `/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}&prefetch=1`;
       req = api.get(endpoint);
     } else {
       const endpoint = isAudio
-        ? `/api/player/audio?url=${encodeURIComponent(item.url)}`
+        ? `/api/player/audio?url=${encodeURIComponent(item.url)}&prefetch=1`
         : item.manifestUrl
           ? item.manifestUrl
           : `/api/player/manifest.mpd?url=${encodeURIComponent(item.url)}&quality=${quality}`;
@@ -4761,6 +4776,9 @@ async function _loadVideoItem(item, loadId, opts = {}) {
           console.info(
             `[playzi-perf] info=${infoMs}ms total=${totalMs}ms mode=${mode} q=${info.video?.height || "?"}p refresh=${Boolean(opts?.forceRefresh)}`
           );
+          const mediaEl = _getVideoMediaEl(player);
+          const graph = mediaEl ? _mediaAudioGraphs.get(mediaEl) : null;
+          const normGain = _getLoudnessGainFactor(undefined, Boolean(graph));
           _logWebPlayer("video_load_ready", {
             url: item.url,
             mode,
@@ -4769,6 +4787,9 @@ async function _loadVideoItem(item, loadId, opts = {}) {
             aItag: info.audio?.formatId || "",
             infoMs,
             totalMs,
+            loudnessDb: state.player.currentLoudnessDb ?? "null",
+            normGain: Number.isFinite(normGain) ? normGain.toFixed(3) : "1.000",
+            audioGraph: graph ? graph.ctx.state : "fallback",
             refresh: Boolean(opts?.forceRefresh),
           });
           _stopLoadingStatus();
@@ -6217,8 +6238,8 @@ function prefetchPlayback(url, forceAudio = false) {
   const quality = encodeURIComponent(state.config?.playbackQuality || "best");
   if (IS_TAURI) {
     const endpoint = isAudio
-      ? `/api/player/audio?url=${encodeURIComponent(url)}`
-      : `/api/player/info?url=${encodeURIComponent(url)}&quality=${quality}`;
+      ? `/api/player/audio?url=${encodeURIComponent(url)}&prefetch=1`
+      : `/api/player/info?url=${encodeURIComponent(url)}&quality=${quality}&prefetch=1`;
     api.get(endpoint)
       .catch(() => {
         _prefetchedUrls.delete(url);

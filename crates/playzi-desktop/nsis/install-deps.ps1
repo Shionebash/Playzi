@@ -22,6 +22,18 @@ $LogDir = Join-Path $env:LOCALAPPDATA "Playzi"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogFile = Join-Path $LogDir "deps-install.log"
 
+$DepsMutex = $null
+$DepsMutexOwned = $false
+try {
+    $DepsMutex = New-Object System.Threading.Mutex($false, "Global\PlayziDepsInstallMutex")
+    $DepsMutexOwned = $DepsMutex.WaitOne(0)
+    if (-not $DepsMutexOwned) {
+        $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        try { Add-Content -LiteralPath $LogFile -Value "[$ts] Otra instancia de verificacion de requisitos ya esta en ejecucion; omitiendo." -Encoding UTF8 } catch {}
+        exit 0
+    }
+} catch {}
+
 function Write-Log([string]$Message) {
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     Write-Output $Message
@@ -213,7 +225,7 @@ function Install-YtDlp {
 }
 
 function Install-Ffmpeg {
-    $zipPath = Join-Path $env:TEMP "playzi-ffmpeg-essentials.zip"
+    $zipPath = Join-Path $env:TEMP ("playzi-ffmpeg-essentials-$PID-" + [guid]::NewGuid().ToString("N") + ".zip")
     $extractDir = Join-Path $env:TEMP ("playzi-ffmpeg-" + [guid]::NewGuid().ToString("N"))
     $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
     Write-Log "Descargando ffmpeg (essentials)..."
@@ -444,4 +456,10 @@ if ($doInstallVlc -and (-not $existingVlc)) {
 }
 
 Write-Log "Verificacion de requisitos finalizada."
+if ($DepsMutex -and $DepsMutexOwned) {
+    try { $DepsMutex.ReleaseMutex() } catch {}
+}
+if ($DepsMutex) {
+    try { $DepsMutex.Dispose() } catch {}
+}
 exit 0

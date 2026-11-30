@@ -329,8 +329,10 @@ pub struct UpstreamStreamEntry {
     pub content_length: Option<u64>,
     pub upgraded: bool,
     pub verified: bool,
+    pub len_mismatch: bool,
     pub expires_at: Option<i64>,
     pub updated_at: Instant,
+    pub last_accessed: Instant,
 }
 
 impl UpstreamStreamEntry {
@@ -342,6 +344,9 @@ impl UpstreamStreamEntry {
     }
 
     pub fn can_refresh_on_403(&self) -> bool {
+        if self.len_mismatch {
+            return false;
+        }
         if !self.upgraded {
             return true;
         }
@@ -827,6 +832,28 @@ impl PlayerManager {
         force_refresh: bool,
         audio_lang: Option<&str>,
     ) -> Result<ResolvedStreamInfo> {
+        self.resolve_stream_with_prefetch(
+            url,
+            quality,
+            audio_only,
+            force_refresh,
+            audio_lang,
+            false,
+        )
+        .await
+    }
+
+    /// Resolves direct video/audio streams, optionally marking the request as a background prefetch
+    /// (which warms the fast InnerTube cache without spawning heavy `yt-dlp` upgrade subprocesses).
+    pub async fn resolve_stream_with_prefetch(
+        &self,
+        url: &str,
+        quality: Option<&str>,
+        audio_only: bool,
+        force_refresh: bool,
+        audio_lang: Option<&str>,
+        is_prefetch: bool,
+    ) -> Result<ResolvedStreamInfo> {
         let trimmed = url.trim();
         validate_http_url(trimmed)?;
         let cfg = self.config.snapshot();
@@ -834,7 +861,9 @@ impl PlayerManager {
             .filter(|q| !q.trim().is_empty())
             .unwrap_or(&cfg.playback_quality);
         let norm_lang = audio_lang.map(str::trim).filter(|s| !s.is_empty());
-        let raw = self.resolve_raw_video(trimmed, force_refresh).await?;
+        let raw = self
+            .resolve_raw_video(trimmed, force_refresh, is_prefetch)
+            .await?;
         Ok(raw.project_with_audio_lang(qual, audio_only, norm_lang))
     }
 
@@ -912,8 +941,15 @@ impl PlayerManager {
         )
     }
 
-    async fn resolve_raw_video(&self, url: &str, force_refresh: bool) -> Result<CachedRawVideo> {
-        let cache_key = extract_video_id(url)
+    async fn resolve_raw_video(
+        &self,
+        url: &str,
+        force_refresh: bool,
+        is_prefetch: bool,
+    ) -> Result<CachedRawVideo> {
+        let vid_opt = extract_video_id(url);
+        let cache_key = vid_opt
+            .as_ref()
             .map(|id| format!("yt:{id}"))
             .unwrap_or_else(|| url.to_string());
 
@@ -922,6 +958,12 @@ impl PlayerManager {
                 cache.remove(&cache_key);
             }
         } else if let Some(cached) = self.get_cached_raw(&cache_key) {
+            if !is_prefetch
+                && is_youtube_url(url)
+                && let Some(ref vid) = vid_opt
+            {
+                self.maybe_spawn_bg_upgrade_for_video(vid, url);
+            }
             return Ok(cached);
         }
 
@@ -940,18 +982,26 @@ impl PlayerManager {
 
         if let Some(mut rx) = rx_opt {
             return match rx.recv().await {
-                Ok(Ok(raw)) => Ok(raw),
+                Ok(Ok(raw)) => {
+                    if !is_prefetch
+                        && is_youtube_url(url)
+                        && let Some(ref vid) = vid_opt
+                    {
+                        self.maybe_spawn_bg_upgrade_for_video(vid, url);
+                    }
+                    Ok(raw)
+                }
                 Ok(Err(msg)) => Err(CoreError::External(msg)),
                 Err(_) => {
                     // Sender dropped unexpectedly; fall back to fresh resolution.
-                    self.fetch_raw_video_uncached(url, &cache_key, force_refresh)
+                    self.fetch_raw_video_uncached(url, &cache_key, force_refresh, is_prefetch)
                         .await
                 }
             };
         }
 
         let result = self
-            .fetch_raw_video_uncached(url, &cache_key, force_refresh)
+            .fetch_raw_video_uncached(url, &cache_key, force_refresh, is_prefetch)
             .await;
 
         if !force_refresh {
@@ -973,6 +1023,7 @@ impl PlayerManager {
         url: &str,
         cache_key: &str,
         force_refresh: bool,
+        is_prefetch: bool,
     ) -> Result<CachedRawVideo> {
         // Fast path: direct InnerTube IOS /youtubei/v1/player (~240-350ms warm vs ~5.8s yt-dlp).
         // Skip fast path on explicit force_refresh (auto-recovery after playback error) so
@@ -984,25 +1035,30 @@ impl PlayerManager {
             self.is_bot_check_active() && self.resolve_cookie_file().is_some();
         if !force_refresh && !skip_ios_for_bot_check && is_youtube_url(url) {
             if let Some(vid) = extract_video_id(url) {
-                match self.resolve_via_innertube_ios(&vid, url).await {
+                match self
+                    .resolve_via_innertube_ios(&vid, url, is_prefetch)
+                    .await
+                {
                     Ok(mut fast_raw) => {
-                        if fast_raw.loudness_db.is_none() {
-                            // Reuse cached loudness if already known, without blocking playback on HTML scraping.
-                            if let Ok(lcache) = self.loudness_cache.lock() {
-                                if let Some(Some(db)) = lcache.get(&vid) {
-                                    fast_raw.loudness_db = Some(*db);
-                                }
+                        if let Some(db) = fast_raw.loudness_db {
+                            if let Ok(mut lcache) = self.loudness_cache.lock() {
+                                lcache.insert(vid.clone(), Some(db));
                             }
+                        } else if let Ok(lcache) = self.loudness_cache.lock()
+                            && let Some(Some(db)) = lcache.get(&vid)
+                        {
+                            fast_raw.loudness_db = Some(*db);
                         }
                         self.log_web_player(
                             "resolver",
                             "resolve_ok",
                             &format!(
-                                "tier=innertube_ios vid={} ms={} formats={} refresh={}",
+                                "tier=innertube_ios vid={} ms={} formats={} refresh={} prefetch={}",
                                 vid,
                                 t0.elapsed().as_millis(),
                                 fast_raw.formats.len(),
-                                force_refresh
+                                force_refresh,
+                                is_prefetch
                             ),
                         );
                         self.put_cached_raw(cache_key.to_string(), fast_raw.clone());
@@ -1042,41 +1098,29 @@ impl PlayerManager {
                     .await
                 {
                     Ok(mut worker_raw) => {
-                        if worker_raw.loudness_db.is_none() {
-                            if let Ok(lcache) = self.loudness_cache.lock() {
-                                if let Some(Some(db)) = lcache.get(&vid) {
-                                    worker_raw.loudness_db = Some(*db);
-                                }
+                        if let Some(db) = worker_raw.loudness_db {
+                            if let Ok(mut lcache) = self.loudness_cache.lock() {
+                                lcache.insert(vid.clone(), Some(db));
                             }
+                        } else if let Ok(lcache) = self.loudness_cache.lock()
+                            && let Some(Some(db)) = lcache.get(&vid)
+                        {
+                            worker_raw.loudness_db = Some(*db);
                         }
                         self.register_stream_urls(&vid, &worker_raw.formats, false);
-                        let audio_probe = select_best_audio(&worker_raw.formats)
-                            .map(|a| (a.url, a.content_length));
-                        let video_probe = worker_raw
-                            .formats
-                            .iter()
-                            .filter(|f| {
-                                !f.vcodec.is_empty() && f.vcodec != "none" && is_dash_format(f)
-                            })
-                            .max_by_key(|f| {
-                                (f.height.unwrap_or(0), f.tbr.unwrap_or(0.0) as u64)
-                            })
-                            .map(|v| (v.url.clone(), v.content_length));
-                        self.spawn_ios_tail_verify_and_upgrade(
-                            vid.clone(),
-                            url.to_string(),
-                            audio_probe,
-                            video_probe,
-                        );
+                        if !is_prefetch {
+                            self.spawn_bg_ytdlp_upgrade(vid.clone(), url.to_string());
+                        }
                         self.log_web_player(
                             "resolver",
                             "resolve_ok",
                             &format!(
-                                "tier=yt_worker vid={} ms={} formats={} refresh={}",
+                                "tier=yt_worker vid={} ms={} formats={} refresh={} prefetch={}",
                                 vid,
                                 t_worker.elapsed().as_millis(),
                                 worker_raw.formats.len(),
-                                force_refresh
+                                force_refresh,
+                                is_prefetch
                             ),
                         );
                         self.put_cached_raw(cache_key.to_string(), worker_raw.clone());
@@ -1157,6 +1201,7 @@ impl PlayerManager {
         &self,
         video_id: &str,
         original_url: &str,
+        is_prefetch: bool,
     ) -> Result<CachedRawVideo> {
         let yt_hl = std::env::var("PLAYZI_YT_LANG")
             .ok()
@@ -1211,77 +1256,59 @@ impl PlayerManager {
 
         let raw = parse_innertube_player_json(&data, video_id, original_url)?;
 
-        // Register IOS adaptive formats immediately so playback starts in ~350-450ms via
+        // Register IOS adaptive formats immediately so playback starts in ~250-450ms via
         // stable /yt-stream?v=<vid>&itag=<itag> proxy URLs. YouTube enforces GVS PO tokens
-        // past ~60s on many music/copyrighted IOS streams; verify the tail in the background
-        // and silently swap (vid, itag) to identical-byte TVHTML5 URLs before the 60s cutoff.
+        // past ~60s on IOS streams; when this is an active playback (not a background prefetch),
+        // silently swap (vid, itag) to identical-byte yt-dlp URLs before the 60s cutoff.
         self.register_stream_urls(video_id, &raw.formats, false);
 
-        let audio_probe = select_best_audio(&raw.formats).map(|a| (a.url, a.content_length));
-        let video_probe = raw
-            .formats
-            .iter()
-            .filter(|f| !f.vcodec.is_empty() && f.vcodec != "none" && is_dash_format(f))
-            .max_by_key(|f| (f.height.unwrap_or(0), f.tbr.unwrap_or(0.0) as u64))
-            .map(|v| (v.url.clone(), v.content_length));
-
-        self.spawn_ios_tail_verify_and_upgrade(
-            video_id.to_string(),
-            original_url.to_string(),
-            audio_probe,
-            video_probe,
-        );
+        if !is_prefetch {
+            self.spawn_bg_ytdlp_upgrade(video_id.to_string(), original_url.to_string());
+        }
 
         Ok(raw)
     }
 
-    fn spawn_ios_tail_verify_and_upgrade(
-        &self,
-        video_id: String,
-        original_url: String,
-        audio_probe: Option<(String, Option<u64>)>,
-        video_probe: Option<(String, Option<u64>)>,
-    ) {
+    fn spawn_bg_ytdlp_upgrade(&self, video_id: String, original_url: String) {
         let mgr = self.clone();
         tokio::spawn(async move {
-            let audio_fut = async {
-                match &audio_probe {
-                    Some((u, cl)) => mgr.probe_innertube_stream_tail(u, *cl).await,
-                    None => true,
-                }
-            };
-            let video_fut = async {
-                match &video_probe {
-                    Some((u, cl)) => mgr.probe_innertube_stream_tail(u, *cl).await,
-                    None => true,
-                }
-            };
-            let (audio_ok, video_ok) = tokio::join!(audio_fut, video_fut);
-            mgr.log_web_player(
-                "upgrade",
-                "tail_probe",
-                &format!(
-                    "vid={} audio_ok={} video_ok={}",
-                    video_id, audio_ok, video_ok
-                ),
-            );
-            if audio_ok && video_ok {
-                mgr.mark_stream_urls_verified(&video_id);
-            } else {
-                let _permit = mgr.bg_upgrade_sem.clone().acquire_owned().await.ok();
-                let _ = mgr.ensure_yt_stream_upgraded(&video_id, &original_url).await;
-            }
+            let _permit = mgr.bg_upgrade_sem.clone().acquire_owned().await.ok();
+            let _ = mgr.ensure_yt_stream_upgraded(&video_id, &original_url).await;
         });
+    }
+
+    /// Triggers a background `yt-dlp` upgrade if a previously prefetched video is now being played
+    /// and still has un-upgraded stream entries.
+    fn maybe_spawn_bg_upgrade_for_video(&self, video_id: &str, original_url: &str) {
+        let needs_upgrade = {
+            let map = self.stream_urls.lock().expect("stream_urls lock");
+            map.iter().any(|((vid, _), e)| {
+                vid == video_id && !e.upgraded && !e.len_mismatch && !e.is_expired()
+            })
+        };
+        if !needs_upgrade {
+            return;
+        }
+        let already_in_flight = self
+            .upgrade_in_flight
+            .lock()
+            .expect("upgrade_in_flight lock")
+            .contains_key(video_id);
+        if !already_in_flight {
+            self.spawn_bg_ytdlp_upgrade(video_id.to_string(), original_url.to_string());
+        }
     }
 
     pub fn resolve_yt_stream_entry(&self, video_id: &str, itag: &str) -> Option<UpstreamStreamEntry> {
         let mut map = self.stream_urls.lock().expect("stream_urls lock");
         let key = (video_id.to_string(), itag.to_string());
-        let entry = map.get(&key)?;
-        if entry.is_expired() {
+        let expired = map.get(&key)?.is_expired();
+        if expired {
             map.remove(&key);
             return None;
         }
+        let entry = map.get_mut(&key)?;
+        entry.last_accessed = Instant::now();
         Some(entry.clone())
     }
 
@@ -1318,6 +1345,13 @@ impl PlayerManager {
                 if let Ok(lcache) = self.loudness_cache.lock() {
                     if let Some(Some(db)) = lcache.get(video_id) {
                         cached.loudness_db = Some(*db);
+                    }
+                }
+            }
+            if cached.loudness_db.is_none() {
+                if let Ok(rcache) = self.raw_cache.lock() {
+                    if let Some(prev) = rcache.get(&format!("yt:{video_id}")) {
+                        cached.loudness_db = prev.loudness_db;
                     }
                 }
             }
@@ -1375,13 +1409,15 @@ impl PlayerManager {
         }
         let now = Instant::now();
         let mut map = self.stream_urls.lock().expect("stream_urls lock");
-        if map.len() >= 1024 {
+        if map.len() >= 2048 {
             map.retain(|_, v| !v.is_expired());
-            if map.len() >= 1024 {
-                let mut entries: Vec<((String, String), Instant)> =
-                    map.iter().map(|(k, v)| (k.clone(), v.updated_at)).collect();
+            if map.len() >= 2048 {
+                let mut entries: Vec<((String, String), Instant)> = map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.last_accessed))
+                    .collect();
                 entries.sort_by_key(|(_, ts)| *ts);
-                let remove_count = entries.len().saturating_sub(768);
+                let remove_count = entries.len().saturating_sub(1536);
                 for (k, _) in entries.into_iter().take(remove_count) {
                     map.remove(&k);
                 }
@@ -1393,7 +1429,12 @@ impl PlayerManager {
         // InnerTube responses that share one format_id never let a dubbed track clobber the original.
         let mut batch_audio_prio: HashMap<String, u8> = HashMap::new();
         for fmt in formats {
-            if fmt.format_id.is_empty() || is_hls_url(&fmt.url) {
+            if fmt.format_id.is_empty()
+                || is_hls_url(&fmt.url)
+                || fmt.format_id.starts_with("sb")
+                || ((fmt.vcodec.is_empty() || fmt.vcodec == "none")
+                    && (fmt.acodec.is_empty() || fmt.acodec == "none"))
+            {
                 continue;
             }
             let prio = audio_track_priority(fmt);
@@ -1404,7 +1445,7 @@ impl PlayerManager {
             }
             batch_audio_prio.insert(fmt.format_id.clone(), prio);
             let key = (video_id.to_string(), fmt.format_id.clone());
-            if let Some(existing) = map.get(&key) {
+            if let Some(existing) = map.get_mut(&key) {
                 let existing_fresh = !existing.is_expired();
                 if !upgraded && existing.upgraded && existing_fresh {
                     // Never downgrade a fresh upgraded entry back to unverified IOS.
@@ -1416,7 +1457,9 @@ impl PlayerManager {
                         (existing.content_length, fmt.content_length)
                     && old_len != new_len
                 {
-                    // Guard DASH sidx byte-offset integrity: only swap byte-identical files.
+                    // Guard DASH sidx byte-offset integrity: mark mismatch so 403 handler
+                    // does not re-spawn yt-dlp in a loop against the same incompatible manifest.
+                    existing.len_mismatch = true;
                     skipped_len_mismatch.push(format!(
                         "{}:{}!={}",
                         fmt.format_id, old_len, new_len
@@ -1431,15 +1474,17 @@ impl PlayerManager {
                     content_length: fmt.content_length,
                     upgraded,
                     verified: upgraded,
+                    len_mismatch: false,
                     expires_at: extract_url_expire(&fmt.url),
                     updated_at: now,
+                    last_accessed: now,
                 },
             );
         }
 
         // For multi-audio videos, InnerTube/yt-worker register base itags (e.g. "140" or "140-es")
         // while yt-dlp names them "140-0", "140-1", "140-2", "140-3". Bridge any remaining
-        // un-upgraded entry for this video to its byte-identical yt-dlp counterpart.
+        // un-upgraded entry for this video to its yt-dlp counterpart.
         if upgraded {
             let pending_keys: Vec<(String, Option<u64>)> = map
                 .iter()
@@ -1465,31 +1510,41 @@ impl PlayerManager {
                 if candidates.is_empty() {
                     continue;
                 }
-                let matched = existing_len
-                    .and_then(|len| {
-                        candidates
-                            .iter()
-                            .copied()
-                            .find(|f| f.content_length == Some(len))
-                    })
-                    .or_else(|| {
-                        lang_hint.and_then(|hint| {
-                            candidates
+                let matched = if let Some(hint) = lang_hint {
+                    // Prioritize language match over content_length so CBR tracks (e.g. itag 140)
+                    // with identical byte lengths across languages do not all collapse to 140-0.
+                    let lang_matches: Vec<&StreamFormat> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|f| format_matches_audio_lang(f, hint))
+                        .collect();
+                    existing_len
+                        .and_then(|len| {
+                            lang_matches
                                 .iter()
                                 .copied()
-                                .find(|f| format_matches_audio_lang(f, hint))
+                                .find(|f| f.content_length == Some(len))
                         })
-                    })
-                    .or_else(|| {
-                        if existing_len.is_none() {
+                        .or_else(|| lang_matches.first().copied())
+                } else {
+                    existing_len
+                        .and_then(|len| {
                             candidates
                                 .iter()
                                 .copied()
-                                .max_by(|a, b| compare_audio_preference(a, b))
-                        } else {
-                            None
-                        }
-                    });
+                                .find(|f| f.content_length == Some(len))
+                        })
+                        .or_else(|| {
+                            if existing_len.is_none() {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .max_by(|a, b| compare_audio_preference(a, b))
+                            } else {
+                                None
+                            }
+                        })
+                };
                 if let Some(fmt) = matched {
                     map.insert(
                         (video_id.to_string(), existing_id.clone()),
@@ -1498,8 +1553,10 @@ impl PlayerManager {
                             content_length: fmt.content_length.or(existing_len),
                             upgraded: true,
                             verified: true,
+                            len_mismatch: false,
                             expires_at: extract_url_expire(&fmt.url),
                             updated_at: now,
+                            last_accessed: now,
                         },
                     );
                     aliased_upgrades.push(format!("{existing_id}->{}", fmt.format_id));
@@ -1527,33 +1584,13 @@ impl PlayerManager {
         }
     }
 
+    #[cfg(test)]
     fn mark_stream_urls_verified(&self, video_id: &str) {
         let mut map = self.stream_urls.lock().expect("stream_urls lock");
         for ((vid, _), entry) in map.iter_mut() {
             if vid == video_id {
                 entry.verified = true;
             }
-        }
-    }
-
-    async fn probe_innertube_stream_tail(&self, url: &str, content_length: Option<u64>) -> bool {
-        let range = compute_ios_tail_probe_range(content_length);
-        let ua = if url.contains("c=IOS") {
-            IOS_INNERTUBE_USER_AGENT
-        } else {
-            DEFAULT_USER_AGENT
-        };
-        let resp = self
-            .innertube_client
-            .get(url)
-            .header("User-Agent", ua)
-            .header("Range", range)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
-        match resp {
-            Ok(r) => matches!(r.status().as_u16(), 200 | 206),
-            Err(_) => false,
         }
     }
 
@@ -1592,8 +1629,19 @@ impl PlayerManager {
         url: &str,
         force_refresh: bool,
     ) -> Result<Value> {
+        self.resolve_audio_with_options(url, force_refresh, false)
+            .await
+    }
+
+    /// Resolves audio-only stream payload with optional cache bypass and prefetch mode.
+    pub async fn resolve_audio_with_options(
+        &self,
+        url: &str,
+        force_refresh: bool,
+        is_prefetch: bool,
+    ) -> Result<Value> {
         let info = self
-            .resolve_stream_with_refresh(url, Some("audio"), true, force_refresh)
+            .resolve_stream_with_prefetch(url, Some("audio"), true, force_refresh, None, is_prefetch)
             .await?;
         let audio = info
             .audio
@@ -2577,6 +2625,7 @@ fn parse_innertube_format(v: &Value) -> Option<StreamFormat> {
     })
 }
 
+#[cfg(test)]
 fn compute_ios_tail_probe_range(content_length: Option<u64>) -> String {
     match content_length {
         Some(len) if len > 2048 => format!("bytes={}-{}", len - 1024, len - 1),
@@ -2758,11 +2807,10 @@ pub fn parse_loudness_db_from_html(html: &str) -> Option<f64> {
         None
     }
 
-    extract_json_f64(html, "\"loudnessDb\"").or_else(|| {
-        extract_json_f64(html, "\"perceptualLoudnessDb\"")
-            .map(|p| p + 14.0)
-            .filter(|v| v.is_finite() && (-60.0..=30.0).contains(v))
-    })
+    extract_json_f64(html, "\"perceptualLoudnessDb\"")
+        .map(|p| p + 14.0)
+        .filter(|v| v.is_finite() && (-60.0..=30.0).contains(v))
+        .or_else(|| extract_json_f64(html, "\"loudnessDb\""))
 }
 
 /// Parses `yt-dlp --flat-playlist --dump-single-json` output into normalized `PlaylistItem`s.
@@ -3247,6 +3295,7 @@ fn select_best_video_for_lang(
         .cloned()
 }
 
+#[cfg(test)]
 fn select_best_audio(formats: &[StreamFormat]) -> Option<StreamFormat> {
     select_best_audio_for_lang(formats, None)
 }
@@ -5579,5 +5628,132 @@ mod tests {
         let tracks = extract_audio_tracks(&formats);
         assert_eq!(tracks[0].lang, "en");
         assert!(tracks[0].is_default);
+    }
+
+    #[test]
+    fn register_len_mismatch_disables_403_refresh_loop_and_skips_storyboards() {
+        let tmp = std::env::temp_dir().join(format!("playzi_mismatch_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = ConfigStore::load_from_root(&tmp);
+        let st = StateStore::new(cfg.snapshot().state_file.clone());
+        let mgr = PlayerManager::new(st, cfg);
+
+        let sb = StreamFormat {
+            format_id: "sb0".into(),
+            url: "https://i.ytimg.com/sb/abc/storyboard.jpg".into(),
+            ext: "mhtml".into(),
+            vcodec: "none".into(),
+            acodec: "none".into(),
+            width: None,
+            height: None,
+            fps: None,
+            tbr: None,
+            abr: None,
+            language: None,
+            language_name: None,
+            mime_type: None,
+            init_range: None,
+            index_range: None,
+            asr: None,
+            audio_channels: None,
+            content_length: None,
+            http_headers: HashMap::new(),
+        };
+        let ios_v = StreamFormat {
+            format_id: "401".into(),
+            url: "https://rr1.googlevideo.com/videoplayback?itag=401&c=IOS".into(),
+            ext: "mp4".into(),
+            vcodec: "av01.0.12M.08".into(),
+            acodec: "none".into(),
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some(60.0),
+            tbr: Some(15000.0),
+            abr: None,
+            language: None,
+            language_name: None,
+            mime_type: Some("video/mp4".into()),
+            init_range: Some("0-740".into()),
+            index_range: Some("741-1480".into()),
+            asr: None,
+            audio_channels: None,
+            content_length: Some(483_090_342),
+            http_headers: HashMap::new(),
+        };
+        mgr.register_stream_urls("ZRtdQ81jPUQ", &[sb, ios_v.clone()], false);
+        assert!(mgr.resolve_yt_stream_entry("ZRtdQ81jPUQ", "sb0").is_none());
+
+        let ytdlp_v = StreamFormat {
+            url: "https://rr1.googlevideo.com/videoplayback?itag=401&c=TVHTML5".into(),
+            content_length: Some(482_941_611),
+            ..ios_v
+        };
+        mgr.register_stream_urls("ZRtdQ81jPUQ", &[ytdlp_v], true);
+        let entry = mgr.resolve_yt_stream_entry("ZRtdQ81jPUQ", "401").unwrap();
+        assert!(entry.len_mismatch);
+        assert!(!entry.can_refresh_on_403());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn register_stream_urls_aliases_cbr_140_multi_lang_by_language_not_first_same_len() {
+        let tmp = std::env::temp_dir().join(format!("playzi_lang140_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = ConfigStore::load_from_root(&tmp);
+        let st = StateStore::new(cfg.snapshot().state_file.clone());
+        let mgr = PlayerManager::new(st, cfg);
+
+        let mk = |id: &str, url: &str, lang: Option<&str>| StreamFormat {
+            format_id: id.into(),
+            url: url.into(),
+            ext: "m4a".into(),
+            vcodec: "none".into(),
+            acodec: "mp4a.40.2".into(),
+            width: None,
+            height: None,
+            fps: None,
+            tbr: Some(128.0),
+            abr: Some(128.0),
+            language: lang.map(str::to_string),
+            language_name: None,
+            mime_type: Some("audio/mp4".into()),
+            init_range: Some("0-631".into()),
+            index_range: Some("632-1090".into()),
+            asr: Some(44100),
+            audio_channels: Some(2),
+            content_length: Some(4_000_000),
+            http_headers: HashMap::new(),
+        };
+
+        let ios_formats = vec![
+            mk("140-en-US", "https://rr1.googlevideo.com/ios?l=en", Some("en-US")),
+            mk("140-pt-BR", "https://rr1.googlevideo.com/ios?l=pt", Some("pt-BR")),
+            mk("140-ar", "https://rr1.googlevideo.com/ios?l=ar", Some("ar")),
+        ];
+        mgr.register_stream_urls("JOvZDAp-2UQ", &ios_formats, false);
+
+        let ytdlp_formats = vec![
+            mk("140-0", "https://rr1.googlevideo.com/tv?i=0&l=en", Some("en-US")),
+            mk("140-1", "https://rr1.googlevideo.com/tv?i=1&l=pt", Some("pt-BR")),
+            mk("140-2", "https://rr1.googlevideo.com/tv?i=2&l=ar", Some("ar")),
+        ];
+        mgr.register_stream_urls("JOvZDAp-2UQ", &ytdlp_formats, true);
+
+        let en = mgr.resolve_yt_stream_entry("JOvZDAp-2UQ", "140-en-US").unwrap();
+        let pt = mgr.resolve_yt_stream_entry("JOvZDAp-2UQ", "140-pt-BR").unwrap();
+        let ar = mgr.resolve_yt_stream_entry("JOvZDAp-2UQ", "140-ar").unwrap();
+        assert!(en.url.contains("i=0&l=en"));
+        assert!(pt.url.contains("i=1&l=pt"));
+        assert!(ar.url.contains("i=2&l=ar"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_loudness_db_from_html_prefers_perceptual_over_shifted_loudness() {
+        let shifted = r#"{"audioConfig":{"loudnessDb":-1.29,"perceptualLoudnessDb":-8.29}}"#;
+        let ldb = parse_loudness_db_from_html(shifted).expect("should parse shifted HTML");
+        assert!((ldb - 5.71).abs() < 1e-5);
     }
 }

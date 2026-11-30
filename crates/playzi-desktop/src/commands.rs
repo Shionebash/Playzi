@@ -1043,9 +1043,20 @@ pub async fn dispatch_api_request(
                 query.get("refresh").map(String::as_str),
                 Some("1" | "true")
             );
+            let is_prefetch = matches!(
+                query.get("prefetch").map(String::as_str),
+                Some("1" | "true")
+            );
             let info = runtime
                 .player
-                .resolve_stream_with_options(&url, quality, false, force_refresh, audio_lang)
+                .resolve_stream_with_prefetch(
+                    &url,
+                    quality,
+                    false,
+                    force_refresh,
+                    audio_lang,
+                    is_prefetch,
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(info).map_err(|e| e.to_string())
@@ -1056,9 +1067,13 @@ pub async fn dispatch_api_request(
                 query.get("refresh").map(String::as_str),
                 Some("1" | "true")
             );
+            let is_prefetch = matches!(
+                query.get("prefetch").map(String::as_str),
+                Some("1" | "true")
+            );
             runtime
                 .player
-                .resolve_audio_with_refresh(&url, force_refresh)
+                .resolve_audio_with_options(&url, force_refresh, is_prefetch)
                 .await
                 .map_err(|e| e.to_string())
         }

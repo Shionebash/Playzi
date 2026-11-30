@@ -310,6 +310,7 @@ pub fn run() {
                         .filter(|r| !r.trim().is_empty())
                         .or(Some("bytes=0-65535"));
 
+                    let mut effective_entry = entry.clone();
                     let mut proxied_res = playzi_core::player::fetch_proxied_stream(
                         &client,
                         &entry.url,
@@ -326,13 +327,14 @@ pub fn run() {
                             "proxy",
                             "yt_stream_403",
                             &format!(
-                                "vid={} itag={} status={} range={} upgraded={} verified={} can_refresh={}",
+                                "vid={} itag={} status={} range={} upgraded={} verified={} len_mismatch={} can_refresh={}",
                                 vid,
                                 itag,
                                 proxied.status,
                                 effective_range.unwrap_or("-"),
                                 entry.upgraded,
                                 entry.verified,
+                                entry.len_mismatch,
                                 can_refresh
                             ),
                         );
@@ -340,6 +342,7 @@ pub fn run() {
                             match player.ensure_yt_stream_upgraded(&vid, &watch_url).await {
                                 Ok(()) => match player.resolve_yt_stream_entry(&vid, &itag) {
                                     Some(upgraded_entry) if upgraded_entry.url != entry.url => {
+                                        effective_entry = upgraded_entry.clone();
                                         proxied_res = playzi_core::player::fetch_proxied_stream(
                                             &client,
                                             &upgraded_entry.url,
@@ -403,13 +406,14 @@ pub fn run() {
                                     "proxy",
                                     "yt_stream_http_err",
                                     &format!(
-                                        "vid={} itag={} status={} range={} upgraded={} verified={}",
+                                        "vid={} itag={} status={} range={} upgraded={} verified={} len_mismatch={}",
                                         vid,
                                         itag,
                                         proxied.status,
                                         effective_range.unwrap_or("-"),
-                                        entry.upgraded,
-                                        entry.verified
+                                        effective_entry.upgraded,
+                                        effective_entry.verified,
+                                        effective_entry.len_mismatch
                                     ),
                                 );
                             }
