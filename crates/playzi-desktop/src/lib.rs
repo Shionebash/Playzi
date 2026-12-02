@@ -66,9 +66,10 @@ pub fn run() {
                 }
             });
         })
-        .register_asynchronous_uri_scheme_protocol("playzi-stream", move |_ctx, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("playzi-stream", move |ctx, request, responder| {
             let client = stream_client.clone();
             let player = player_for_proto.clone();
+            let app_handle = ctx.app_handle().clone();
             let method = request.method().clone();
             let req_uri = request.uri().to_string();
             let range_header = request
@@ -311,11 +312,12 @@ pub fn run() {
                         .or(Some("bytes=0-65535"));
 
                     let mut effective_entry = entry.clone();
-                    let mut proxied_res = playzi_core::player::fetch_proxied_stream(
+                    let mut proxied_res = playzi_core::player::fetch_proxied_stream_with_ua(
                         &client,
                         &entry.url,
                         effective_range,
                         &proxy_prefix,
+                        entry.user_agent.as_deref(),
                     )
                     .await;
 
@@ -343,11 +345,12 @@ pub fn run() {
                                 Ok(()) => match player.resolve_yt_stream_entry(&vid, &itag) {
                                     Some(upgraded_entry) if upgraded_entry.url != entry.url => {
                                         effective_entry = upgraded_entry.clone();
-                                        proxied_res = playzi_core::player::fetch_proxied_stream(
+                                        proxied_res = playzi_core::player::fetch_proxied_stream_with_ua(
                                             &client,
                                             &upgraded_entry.url,
                                             effective_range,
                                             &proxy_prefix,
+                                            upgraded_entry.user_agent.as_deref(),
                                         )
                                         .await;
                                         let retry_outcome = match &proxied_res {
@@ -392,6 +395,34 @@ pub fn run() {
                                     );
                                 }
                             }
+                        } else if entry.upgraded && !entry.len_mismatch && proxied.status == 403 {
+                            // Freshly upgraded yt-dlp URLs can hit a transient edge 403 right after
+                            // swap; one short retry prevents VHS from dropping the segment and
+                            // stalling ~40s later when the initial buffer drains.
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            proxied_res = playzi_core::player::fetch_proxied_stream_with_ua(
+                                &client,
+                                &entry.url,
+                                effective_range,
+                                &proxy_prefix,
+                                entry.user_agent.as_deref(),
+                            )
+                            .await;
+                            let retry_outcome = match &proxied_res {
+                                Ok(r) => format!("status={}", r.status),
+                                Err(e) => format!("err={e}"),
+                            };
+                            player.log_web_player(
+                                "proxy",
+                                "yt_stream_403_transient_retry",
+                                &format!(
+                                    "vid={} itag={} range={} {}",
+                                    vid,
+                                    itag,
+                                    effective_range.unwrap_or("-"),
+                                    retry_outcome
+                                ),
+                            );
                         }
                     }
 
@@ -416,6 +447,14 @@ pub fn run() {
                                         effective_entry.len_mismatch
                                     ),
                                 );
+                                if matches!(proxied.status, 403 | 410)
+                                    && effective_entry.len_mismatch
+                                {
+                                    let _ = app_handle.emit(
+                                        "playzi://stream-len-mismatch",
+                                        serde_json::json!({ "vid": vid, "itag": itag }),
+                                    );
+                                }
                             }
                             let mut builder = tauri::http::Response::builder()
                                 .status(proxied.status)

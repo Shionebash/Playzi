@@ -237,6 +237,7 @@ pub(crate) struct CachedRawVideo {
     pub(crate) loudness_db: Option<f64>,
     pub(crate) expires_at: Option<i64>,
     pub(crate) cached_at: Instant,
+    pub(crate) from_ytdlp: bool,
 }
 
 impl CachedRawVideo {
@@ -327,6 +328,7 @@ type UpgradeInFlightMap = HashMap<String, broadcast::Sender<std::result::Result<
 pub struct UpstreamStreamEntry {
     pub url: String,
     pub content_length: Option<u64>,
+    pub user_agent: Option<String>,
     pub upgraded: bool,
     pub verified: bool,
     pub len_mismatch: bool,
@@ -954,15 +956,41 @@ impl PlayerManager {
             .unwrap_or_else(|| url.to_string());
 
         if force_refresh {
+            if let Some(ref vid) = vid_opt {
+                let had_len_mismatch = self.has_len_mismatch_for_video(vid);
+                if had_len_mismatch
+                    && let Some(cached) = self.get_cached_raw(&cache_key)
+                    && cached.from_ytdlp
+                    && cached.cached_at.elapsed() < Duration::from_secs(300)
+                {
+                    self.clear_stream_urls_for_video(vid);
+                    self.register_stream_urls(vid, &cached.formats, true);
+                    self.log_web_player(
+                        "resolver",
+                        "resolve_ok",
+                        &format!(
+                            "tier=yt_dlp_cached_recovery vid={} ms=0 formats={} refresh=true",
+                            vid,
+                            cached.formats.len()
+                        ),
+                    );
+                    return Ok(cached);
+                }
+                self.clear_stream_urls_for_video(vid);
+            }
             if let Ok(mut cache) = self.raw_cache.lock() {
                 cache.remove(&cache_key);
             }
         } else if let Some(cached) = self.get_cached_raw(&cache_key) {
-            if !is_prefetch
-                && is_youtube_url(url)
+            if is_youtube_url(url)
                 && let Some(ref vid) = vid_opt
             {
-                self.maybe_spawn_bg_upgrade_for_video(vid, url);
+                // Rehydrate evicted/expired stream_urls from still-valid raw_cache without
+                // downgrading existing upgraded or len_mismatch entries.
+                self.register_stream_urls(vid, &cached.formats, cached.from_ytdlp);
+                if !is_prefetch {
+                    self.maybe_spawn_bg_upgrade_for_video(vid, url);
+                }
             }
             return Ok(cached);
         }
@@ -983,11 +1011,13 @@ impl PlayerManager {
         if let Some(mut rx) = rx_opt {
             return match rx.recv().await {
                 Ok(Ok(raw)) => {
-                    if !is_prefetch
-                        && is_youtube_url(url)
+                    if is_youtube_url(url)
                         && let Some(ref vid) = vid_opt
                     {
-                        self.maybe_spawn_bg_upgrade_for_video(vid, url);
+                        self.register_stream_urls(vid, &raw.formats, raw.from_ytdlp);
+                        if !is_prefetch {
+                            self.maybe_spawn_bg_upgrade_for_video(vid, url);
+                        }
                     }
                     Ok(raw)
                 }
@@ -1299,6 +1329,17 @@ impl PlayerManager {
         }
     }
 
+    fn clear_stream_urls_for_video(&self, video_id: &str) {
+        let mut map = self.stream_urls.lock().expect("stream_urls lock");
+        map.retain(|(vid, _), _| vid != video_id);
+    }
+
+    fn has_len_mismatch_for_video(&self, video_id: &str) -> bool {
+        let map = self.stream_urls.lock().expect("stream_urls lock");
+        map.iter()
+            .any(|((vid, _), entry)| vid == video_id && entry.len_mismatch && !entry.is_expired())
+    }
+
     pub fn resolve_yt_stream_entry(&self, video_id: &str, itag: &str) -> Option<UpstreamStreamEntry> {
         let mut map = self.stream_urls.lock().expect("stream_urls lock");
         let key = (video_id.to_string(), itag.to_string());
@@ -1447,8 +1488,10 @@ impl PlayerManager {
             let key = (video_id.to_string(), fmt.format_id.clone());
             if let Some(existing) = map.get_mut(&key) {
                 let existing_fresh = !existing.is_expired();
-                if !upgraded && existing.upgraded && existing_fresh {
-                    // Never downgrade a fresh upgraded entry back to unverified IOS.
+                if !upgraded && existing_fresh {
+                    // Never downgrade or clobber a fresh entry (upgraded, verified, or len_mismatch)
+                    // when rehydrating from raw_cache.
+                    existing.last_accessed = now;
                     continue;
                 }
                 if upgraded
@@ -1472,6 +1515,7 @@ impl PlayerManager {
                 UpstreamStreamEntry {
                     url: fmt.url.clone(),
                     content_length: fmt.content_length,
+                    user_agent: extract_user_agent_header(&fmt.http_headers),
                     upgraded,
                     verified: upgraded,
                     len_mismatch: false,
@@ -1551,6 +1595,7 @@ impl PlayerManager {
                         UpstreamStreamEntry {
                             url: fmt.url.clone(),
                             content_length: fmt.content_length.or(existing_len),
+                            user_agent: extract_user_agent_header(&fmt.http_headers),
                             upgraded: true,
                             verified: true,
                             len_mismatch: false,
@@ -2455,6 +2500,7 @@ fn parse_ytdlp_raw_video(raw: &Value, original_url: &str) -> CachedRawVideo {
         loudness_db,
         expires_at,
         cached_at: Instant::now(),
+        from_ytdlp: true,
     }
 }
 
@@ -2773,6 +2819,7 @@ fn parse_innertube_player_json(
         loudness_db,
         expires_at,
         cached_at: Instant::now(),
+        from_ytdlp: false,
     })
 }
 
@@ -3895,12 +3942,31 @@ fn is_allowed_stream_proxy_host(parsed: &Url) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+fn extract_user_agent_header(headers: &HashMap<String, String>) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Fetches an upstream media URL or HLS playlist for the `playzi-stream://` custom protocol.
 pub async fn fetch_proxied_stream(
     client: &reqwest::Client,
     raw_url: &str,
     range_header: Option<&str>,
     proxy_prefix: &str,
+) -> Result<ProxiedStreamResponse> {
+    fetch_proxied_stream_with_ua(client, raw_url, range_header, proxy_prefix, None).await
+}
+
+/// Fetches an upstream media URL or HLS playlist with an optional upstream `User-Agent` override.
+pub async fn fetch_proxied_stream_with_ua(
+    client: &reqwest::Client,
+    raw_url: &str,
+    range_header: Option<&str>,
+    proxy_prefix: &str,
+    user_agent: Option<&str>,
 ) -> Result<ProxiedStreamResponse> {
     let parsed = validate_http_url(raw_url)?;
     if !is_allowed_stream_proxy_host(&parsed) {
@@ -3920,6 +3986,8 @@ pub async fn fetch_proxied_stream(
         let mut req = client.get(parsed.clone()).header("Accept", "*/*");
         if is_ios_videoplayback {
             req = req.header("User-Agent", IOS_INNERTUBE_USER_AGENT);
+        } else if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("User-Agent", ua);
         }
         if let Some(range) = range_header.filter(|r| !r.trim().is_empty()) {
             req = req.header("Range", range);
@@ -5755,5 +5823,183 @@ mod tests {
         let shifted = r#"{"audioConfig":{"loudnessDb":-1.29,"perceptualLoudnessDb":-8.29}}"#;
         let ldb = parse_loudness_db_from_html(shifted).expect("should parse shifted HTML");
         assert!((ldb - 5.71).abs() < 1e-5);
+    }
+
+    #[test]
+    fn register_stream_urls_preserves_http_user_agent() {
+        let tmp = std::env::temp_dir().join(format!("playzi_ua_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = ConfigStore::load_from_root(&tmp);
+        let st = StateStore::new(cfg.snapshot().state_file.clone());
+        let mgr = PlayerManager::new(st, cfg);
+
+        let mut headers = HashMap::new();
+        headers.insert("user-agent".into(), "Mozilla/5.0 Safari/605.1.15".into());
+        let fmt = StreamFormat {
+            format_id: "137".into(),
+            url: "https://rr1.googlevideo.com/videoplayback?itag=137&c=WEB_SAFARI".into(),
+            ext: "mp4".into(),
+            vcodec: "avc1.640028".into(),
+            acodec: "none".into(),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+            tbr: Some(4000.0),
+            abr: None,
+            language: None,
+            language_name: None,
+            mime_type: Some("video/mp4".into()),
+            init_range: Some("0-740".into()),
+            index_range: Some("741-1480".into()),
+            asr: None,
+            audio_channels: None,
+            content_length: Some(10_000_000),
+            http_headers: headers,
+        };
+        mgr.register_stream_urls("mWxP-sQmNMU", &[fmt], true);
+        let entry = mgr.resolve_yt_stream_entry("mWxP-sQmNMU", "137").unwrap();
+        assert_eq!(
+            entry.user_agent.as_deref(),
+            Some("Mozilla/5.0 Safari/605.1.15")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn raw_cache_hit_rehydrates_evicted_stream_urls_without_downgrading() {
+        let tmp = std::env::temp_dir().join(format!("playzi_rehydrate_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = ConfigStore::load_from_root(&tmp);
+        let st = StateStore::new(cfg.snapshot().state_file.clone());
+        let mgr = PlayerManager::new(st, cfg);
+
+        let vid = "YcxhmHEykPg";
+        let url = format!("https://www.youtube.com/watch?v={vid}");
+        let ios_fmt = StreamFormat {
+            format_id: "400".into(),
+            url: "https://rr1.googlevideo.com/videoplayback?itag=400&c=IOS".into(),
+            ext: "mp4".into(),
+            vcodec: "av01.0.12M.08".into(),
+            acodec: "none".into(),
+            width: Some(2560),
+            height: Some(1440),
+            fps: Some(60.0),
+            tbr: Some(9000.0),
+            abr: None,
+            language: None,
+            language_name: None,
+            mime_type: Some("video/mp4".into()),
+            init_range: Some("0-740".into()),
+            index_range: Some("741-1480".into()),
+            asr: None,
+            audio_channels: None,
+            content_length: Some(96_408_896),
+            http_headers: HashMap::new(),
+        };
+        mgr.put_cached_raw(
+            format!("yt:{vid}"),
+            CachedRawVideo {
+                item: json!({ "id": vid, "title": "Test", "url": url }),
+                duration: 200.0,
+                formats: vec![ios_fmt.clone()],
+                direct_url: None,
+                loudness_db: None,
+                expires_at: None,
+                cached_at: Instant::now(),
+                from_ytdlp: false,
+            },
+        );
+
+        // Simulate stream_urls eviction while raw_cache still holds the video.
+        assert!(mgr.resolve_yt_stream_entry(vid, "400").is_none());
+        let _ = mgr.resolve_raw_video(&url, false, true).await.unwrap();
+        let rehydrated = mgr.resolve_yt_stream_entry(vid, "400").unwrap();
+        assert!(!rehydrated.upgraded);
+
+        // Upgrade in-place to mismatched length -> len_mismatch=true; subsequent raw_cache hit
+        // must NOT clobber len_mismatch back to false.
+        let mismatched = StreamFormat {
+            url: "https://rr1.googlevideo.com/videoplayback?itag=400&c=TVHTML5".into(),
+            content_length: Some(96_000_000),
+            ..ios_fmt
+        };
+        mgr.register_stream_urls(vid, &[mismatched], true);
+        assert!(mgr.resolve_yt_stream_entry(vid, "400").unwrap().len_mismatch);
+
+        let _ = mgr.resolve_raw_video(&url, false, true).await.unwrap();
+        let after_hit = mgr.resolve_yt_stream_entry(vid, "400").unwrap();
+        assert!(after_hit.len_mismatch);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn force_refresh_clears_len_mismatch_and_reuses_fresh_ytdlp_cache() {
+        let tmp = std::env::temp_dir().join(format!("playzi_recovery_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = ConfigStore::load_from_root(&tmp);
+        let st = StateStore::new(cfg.snapshot().state_file.clone());
+        let mgr = PlayerManager::new(st, cfg);
+
+        let vid = "ZRtdQ81jPUQ";
+        let url = format!("https://www.youtube.com/watch?v={vid}");
+        let ios_v = StreamFormat {
+            format_id: "401".into(),
+            url: "https://rr1.googlevideo.com/videoplayback?itag=401&c=IOS".into(),
+            ext: "mp4".into(),
+            vcodec: "av01.0.12M.08".into(),
+            acodec: "none".into(),
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some(60.0),
+            tbr: Some(15000.0),
+            abr: None,
+            language: None,
+            language_name: None,
+            mime_type: Some("video/mp4".into()),
+            init_range: Some("0-740".into()),
+            index_range: Some("741-1480".into()),
+            asr: None,
+            audio_channels: None,
+            content_length: Some(483_090_342),
+            http_headers: HashMap::new(),
+        };
+        let ytdlp_v = StreamFormat {
+            url: "https://rr1.googlevideo.com/videoplayback?itag=401&c=WEB_SAFARI".into(),
+            content_length: Some(482_941_611),
+            ..ios_v.clone()
+        };
+
+        // Initial IOS registration + background yt-dlp upgrade with mismatched content_length.
+        mgr.register_stream_urls(vid, &[ios_v], false);
+        mgr.register_stream_urls(vid, &[ytdlp_v.clone()], true);
+        assert!(mgr.resolve_yt_stream_entry(vid, "401").unwrap().len_mismatch);
+
+        // Background upgrade also populated raw_cache with from_ytdlp=true.
+        mgr.put_cached_raw(
+            format!("yt:{vid}"),
+            CachedRawVideo {
+                item: json!({ "id": vid, "title": "Test", "url": url }),
+                duration: 210.0,
+                formats: vec![ytdlp_v],
+                direct_url: None,
+                loudness_db: None,
+                expires_at: None,
+                cached_at: Instant::now(),
+                from_ytdlp: true,
+            },
+        );
+
+        // force_refresh recovery must clear old IOS len_mismatch and reuse fresh yt-dlp formats.
+        let recovered = mgr.resolve_raw_video(&url, true, false).await.unwrap();
+        assert!(recovered.from_ytdlp);
+        let entry = mgr.resolve_yt_stream_entry(vid, "401").unwrap();
+        assert!(entry.upgraded);
+        assert!(!entry.len_mismatch);
+        assert!(entry.url.contains("c=WEB_SAFARI"));
+        assert_eq!(entry.content_length, Some(482_941_611));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

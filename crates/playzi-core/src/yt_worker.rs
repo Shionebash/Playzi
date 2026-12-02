@@ -339,6 +339,7 @@ pub(crate) fn parse_worker_response(
         loudness_db,
         expires_at,
         cached_at: Instant::now(),
+        from_ytdlp: false,
     })
 }
 

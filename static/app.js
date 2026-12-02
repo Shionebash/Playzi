@@ -4315,6 +4315,7 @@ async function loadWebPlayerItem(index, opts = {}) {
     _partyMediaLoadingLock = true;
     _lockPartySync(1500);
   }
+  state.player._lenMismatchVid = "";
   if (!opts?.isAutoRecovery) {
     state.player._autoRecoverKey = "";
   }
@@ -5092,6 +5093,11 @@ async function ensureVideoPlayer() {
     }
     _videoStallAnchorTime = null;
   };
+  const _isCurrentLenMismatch = () => {
+    const mismatchVid = state.player._lenMismatchVid || "";
+    if (!mismatchVid) return false;
+    return _extractVideoIdFromUrl(state.player.current?.url || "") === mismatchVid;
+  };
   const _armVideoStallWatchdog = (delayMs) => {
     if (!IS_TAURI || _videoStallWatchdog) return;
     _videoStallAnchorTime = Number(player.currentTime() || 0);
@@ -5106,8 +5112,9 @@ async function ensureVideoPlayer() {
         _videoStallNudged = false;
         return;
       }
-      // Try one lightweight seek nudge before tearing down and reloading the whole player.
-      if (!_videoStallNudged && nowTime > 0.5) {
+      // Try one lightweight seek nudge before tearing down and reloading the whole player,
+      // unless the proxy already reported a terminal len_mismatch 403 for this video.
+      if (!_videoStallNudged && nowTime > 0.5 && !_isCurrentLenMismatch()) {
         _videoStallNudged = true;
         _logWebPlayer("video_stall_nudge", {
           url: state.player.current?.url || "",
@@ -5166,7 +5173,7 @@ async function ensureVideoPlayer() {
       const pill = $("#webPlayerBufferPill");
       if (pill) pill.classList.remove("hidden");
     }, 450);
-    _armVideoStallWatchdog(16000);
+    _armVideoStallWatchdog(_isCurrentLenMismatch() && _forwardBufferSecs() < 0.5 ? 1500 : 16000);
   };
   const _hideBufferPill = () => {
     if (_bufferPillTimer) { clearTimeout(_bufferPillTimer); _bufferPillTimer = null; }
@@ -7718,6 +7725,10 @@ document.addEventListener("visibilitychange", () => {
 async function bindTauriEvents() {
   if (!IS_TAURI || !window.__TAURI__?.event?.listen) return;
   const { listen } = window.__TAURI__.event;
+  await listen("playzi://stream-len-mismatch", (event) => {
+    const vid = String(event?.payload?.vid || "");
+    if (vid) state.player._lenMismatchVid = vid;
+  });
   await listen("download-progress", (event) => {
     const ev = event.payload || {};
     const job = state.downloads.find((d) => d.id === ev.jobId);
