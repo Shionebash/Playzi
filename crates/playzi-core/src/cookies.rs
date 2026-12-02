@@ -722,6 +722,55 @@ fn matches_dia_browser(combined_lower: &str) -> bool {
         || combined_lower.contains("dia.desktop")
 }
 
+fn matches_opera_gx_browser(combined_lower: &str) -> bool {
+    combined_lower.contains("opera gx")
+        || combined_lower.contains("operagx")
+        || combined_lower.contains("opera-gx")
+        || combined_lower.contains("opera_gx")
+}
+
+fn known_opera_gx_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let base = PathBuf::from(appdata);
+        roots.push(base.join("Opera Software").join("Opera GX Stable"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home);
+        roots.push(
+            base.join("Library")
+                .join("Application Support")
+                .join("com.operasoftware.OperaGX"),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(home);
+        roots.push(base.join(".config").join("opera-gx"));
+    }
+    roots
+}
+
+/// Opera GX stores `Network/Cookies` or `Cookies` directly in its root directory (no profile subdir).
+fn opera_gx_candidate(roots: &[PathBuf]) -> Option<BrowserCandidate> {
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let has_cookies =
+            root.join("Network").join("Cookies").is_file() || root.join("Cookies").is_file();
+        if has_cookies {
+            return Some(BrowserCandidate {
+                label: "Opera GX".to_string(),
+                ytdlp_spec: format!("opera:{}", root.display()),
+            });
+        }
+    }
+    None
+}
+
 fn known_firefox_fork_roots(name: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(windows)]
@@ -860,6 +909,11 @@ fn detect_primary_browser_windows() -> Option<BrowserCandidate> {
             ytdlp_spec: "edge".into(),
         });
     }
+    if matches_opera_gx_browser(&combined) {
+        if let Some(c) = opera_gx_candidate(&known_opera_gx_roots()) {
+            return Some(c);
+        }
+    }
     if combined.contains("opera") {
         return Some(BrowserCandidate {
             label: "Opera".into(),
@@ -936,6 +990,11 @@ fn detect_primary_browser_unix() -> Option<BrowserCandidate> {
             ytdlp_spec: "edge".into(),
         });
     }
+    if matches_opera_gx_browser(&lower) {
+        if let Some(c) = opera_gx_candidate(&known_opera_gx_roots()) {
+            return Some(c);
+        }
+    }
     if lower.contains("opera") {
         return Some(BrowserCandidate {
             label: "Opera".into(),
@@ -979,6 +1038,10 @@ pub fn detect_default_browser_candidates() -> Vec<BrowserCandidate> {
         if let Some(c) = chromium_fork_candidate(label, &known_chromium_fork_roots(name)) {
             push_unique_candidate(&mut out, c);
         }
+    }
+
+    if let Some(c) = opera_gx_candidate(&known_opera_gx_roots()) {
+        push_unique_candidate(&mut out, c);
     }
 
     for (name, label) in [
@@ -1044,6 +1107,23 @@ pub fn candidates_for_config(cookies_browser: &str) -> Vec<BrowserCandidate> {
                 if let Some(c) =
                     firefox_fork_candidate("LibreWolf", &known_firefox_fork_roots("librewolf"))
                 {
+                    push_unique_candidate(&mut out, c);
+                }
+            }
+            "opera-gx" | "operagx" | "opera gx" => {
+                if let Some(c) = opera_gx_candidate(&known_opera_gx_roots()) {
+                    push_unique_candidate(&mut out, c);
+                }
+            }
+            "opera" => {
+                push_unique_candidate(
+                    &mut out,
+                    BrowserCandidate {
+                        label: "Opera".to_string(),
+                        ytdlp_spec: "opera".to_string(),
+                    },
+                );
+                if let Some(c) = opera_gx_candidate(&known_opera_gx_roots()) {
                     push_unique_candidate(&mut out, c);
                 }
             }
@@ -1202,5 +1282,30 @@ mod tests {
         assert_eq!(candidate.label, "Dia");
         assert!(candidate.ytdlp_spec.starts_with("chrome:"));
         assert!(candidate.ytdlp_spec.ends_with("Default"));
+    }
+
+    #[test]
+    fn opera_gx_detection_and_candidate_resolution() {
+        assert!(matches_opera_gx_browser(
+            r#"operagxstable "c:\users\u\appdata\local\programs\opera gx\opera.exe""#
+        ));
+        assert!(matches_opera_gx_browser("opera-gx.desktop"));
+        assert!(!matches_opera_gx_browser("operastable"));
+
+        let base = std::env::temp_dir().join(format!(
+            "playzi_operagx_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let net = base.join("Network");
+        fs::create_dir_all(&net).unwrap();
+        fs::write(net.join("Cookies"), b"sqlite").unwrap();
+
+        let candidate = opera_gx_candidate(std::slice::from_ref(&base));
+        let _ = fs::remove_dir_all(&base);
+
+        let candidate = candidate.expect("expected Opera GX candidate");
+        assert_eq!(candidate.label, "Opera GX");
+        assert!(candidate.ytdlp_spec.starts_with("opera:"));
     }
 }

@@ -872,7 +872,7 @@ async function refreshSummary() {
   state.downloads = data.downloads?.items || state.downloads;
   state.syncStatus = data.syncStatus || state.syncStatus;
   if (state.view === "downloads") renderDownloads();
-  $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error"].includes(d.status)).length || "";
+  $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length || "";
 }
 
 async function startBackgroundTask(response, message = "Tarea iniciada") {
@@ -946,7 +946,7 @@ function playlistResultItem(pl) {
 }
 
 function render() {
-  $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error"].includes(d.status)).length || "";
+  $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length || "";
   _updatePartyBadge();
   applyShortsVisibility();
   renderAuthStatus();
@@ -1898,8 +1898,12 @@ function openAccountPickerModal(accounts, activeAuthUser = 0, browserName = "", 
     close();
     try {
       const visible = await api.post("/api/music/login");
-      const b = visible?.browser ? ` (${visible.browser})` : "";
-      toast(`Se abrió el selector de Google en tu navegador${b}. Inicia sesión y Playzi la detectará automáticamente.`);
+      if (visible?.mode === "embedded-webview") {
+        toast("Se abrió la ventana de inicio de sesión de Google. Al terminar se cerrará automáticamente.");
+      } else {
+        const b = visible?.browser ? ` (${visible.browser})` : "";
+        toast(`Se abrió el selector de Google en tu navegador${b}. Inicia sesión y Playzi la detectará automáticamente.`);
+      }
     } catch (err) {
       toast(err.message);
     }
@@ -1943,13 +1947,16 @@ async function startLoginFlow() {
       await _onAuthSettled(true);
       return;
     }
-    if (resp?.error) {
-      toast(resp.error);
-      return;
-    }
-    // Not signed in yet -> open Google AccountChooser in the system default browser.
+    // Direct browser cookie extraction did not yield an active session (e.g. DPAPI/App-Bound
+    // Encryption on Edge/Chrome/Opera GX or not signed in) -> open embedded WebView login flow.
     const visible = await api.post("/api/music/login");
-    if (visible?.mode === "external-browser") {
+    if (visible?.mode === "embedded-webview") {
+      toast(
+        resp?.error
+          ? "No se pudieron leer las cookies del navegador directamente. Inicia sesión en la ventana de Google; Playzi la detectará automáticamente."
+          : "Se abrió la ventana de Google. Inicia sesión en YouTube Music y se cerrará automáticamente al terminar."
+      );
+    } else if (visible?.mode === "external-browser") {
       const b = visible.browser ? ` (${visible.browser})` : "";
       toast(`Se abrió tu navegador predeterminado${b}. Inicia sesión en YouTube Music y Playzi detectará tu sesión automáticamente.`);
     } else {
@@ -2049,6 +2056,11 @@ function renderMusic() {
                 <strong>${escapeHtml(p.title)}</strong>
                 <small>${p.count ? `${escapeHtml(p.count)} canciones` : "Playlist"}</small>
               </button>
+              <button class="btn btn-ghost playlist-card-dl" type="button"
+                data-download-playlist-url="${escapeHtml(p.url)}"
+                data-download-playlist-title="${escapeHtml(p.title)}"
+                data-download-playlist-count="${escapeHtml(p.count || "")}"
+                title="Descargar playlist">⬇</button>
             </div>`).join("")}
          </div>`
       : hasCookies ? `<div style="margin-bottom:32px">${empty("Sin playlists", "Playzi las cargará automáticamente cuando el sync termine.")}</div>` : ""}
@@ -2062,9 +2074,73 @@ function renderMusic() {
 }
 
 function renderDownloads() {
+  const activeCount = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length;
+  const finishedCount = state.downloads.length - activeCount;
+
+  // Group downloads by batchId while preserving display order.
+  const entries = [];
+  const batchMap = new Map();
+  for (const item of state.downloads) {
+    if (item.batchId) {
+      let group = batchMap.get(item.batchId);
+      if (!group) {
+        group = { batchId: item.batchId, title: item.batchTitle || item.collection || "Playlist", items: [] };
+        batchMap.set(item.batchId, group);
+        entries.push({ type: "batch", group });
+      }
+      group.items.push(item);
+    } else {
+      entries.push({ type: "single", item });
+    }
+  }
+
+  const bodyHtml = entries.map((entry) => {
+    if (entry.type === "single") return downloadItem(entry.item);
+    const { batchId, title, items } = entry.group;
+    const total = items.length;
+    const done = items.filter((i) => i.status === "done").length;
+    const failed = items.filter((i) => i.status === "error").length;
+    const cancelled = items.filter((i) => i.status === "cancelled").length;
+    const active = total - done - failed - cancelled;
+    const avgPct = total
+      ? Math.round(items.reduce((acc, i) => acc + (i.status === "done" ? 100 : Number(i.progress || 0)), 0) / total)
+      : 0;
+    const statusParts = [`${done}/${total} completadas`];
+    if (active > 0) statusParts.push(`${active} en curso`);
+    if (failed > 0) statusParts.push(`${failed} con error`);
+    if (cancelled > 0) statusParts.push(`${cancelled} canceladas`);
+
+    return `
+      <details class="dl-batch" ${active > 0 ? "open" : ""}>
+        <summary class="dl-batch-summary">
+          <div class="dl-batch-hdr">
+            <div class="dl-info">
+              <div class="dl-batch-title">♫ ${escapeHtml(title)}</div>
+              <div class="dl-batch-meta">${escapeHtml(statusParts.join(" · "))}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+              <span class="dl-status">${avgPct}%</span>
+              ${active > 0 ? `<button class="btn btn-ghost" type="button" data-cancel-batch="${escapeHtml(batchId)}" style="padding:4px 9px;font-size:11.5px">Cancelar lote</button>` : ""}
+            </div>
+          </div>
+          <div class="track"><div class="fill" style="width:${avgPct}%"></div></div>
+        </summary>
+        <div class="dl-batch-list">
+          ${items.map(downloadItem).join("")}
+        </div>
+      </details>
+    `;
+  }).join("");
+
   $("#view-downloads").innerHTML = `
-    <div class="section-hdr"><span class="section-title">Descargas</span><span class="meta">${state.downloads.length} tareas</span></div>
-    ${state.downloads.length ? state.downloads.map(downloadItem).join("") : empty("Sin descargas", "Inicia una descarga desde Buscar o Para ti.")}
+    <div class="section-hdr">
+      <span class="section-title">Descargas</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="meta">${state.downloads.length} tareas${activeCount ? ` · ${activeCount} activas` : ""}</span>
+        ${finishedCount > 0 ? `<button class="btn btn-ghost" type="button" data-clear-downloads style="padding:5px 10px;font-size:12px">Limpiar terminadas</button>` : ""}
+      </div>
+    </div>
+    ${state.downloads.length ? bodyHtml : empty("Sin descargas", "Inicia una descarga desde Buscar, Para ti, YT Music o Playlists.")}
   `;
 }
 
@@ -2079,6 +2155,7 @@ function playlistGrid(playlists) {
             <small>${Number(pl.itemCount || pl.items?.length || 0)} items · ${escapeHtml(sourceLabel(pl.source || "playzi"))}${pl.importMode === "linked" ? " · vinculada" : ""}</small>
           </button>
           ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;left:8px;padding:3px 7px;font-size:11px" title="Sincronizar">Sync</button>` : ""}
+          <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:38px;padding:3px 7px;font-size:11px" title="Descargar playlist">⬇</button>
           <button class="btn btn-danger" type="button" data-delete-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar playlist">✕</button>
         </div>`).join("")}
       ${playlists.length === 0 ? `<p class="meta" style="padding:8px 0">Sin playlists. Crea una, importa una o usa "+ Lista" en cualquier video.</p>` : ""}
@@ -2276,9 +2353,23 @@ function renderConfig() {
             <label>Límite búsqueda<input class="form-input" name="searchLimit" type="number" min="1" max="50" value="${escapeHtml(c.searchLimit || 12)}"></label>
             <label>Navegador para cookies automáticas
               <select class="form-input" name="cookiesBrowser">
-                ${["", "playzi", "dia", "zen", "firefox", "chrome", "edge", "brave", "chromium", "opera", "vivaldi"].map((b) =>
-                  `<option value="${b}" ${(c.cookiesBrowser || "") === b ? "selected" : ""}>${b === "playzi" ? "Navegador predeterminado (automático)" : (b === "dia" ? "Dia" : (b || "Ninguno"))}</option>`
-                ).join("")}
+                ${["", "playzi", "dia", "zen", "firefox", "chrome", "edge", "brave", "chromium", "opera", "opera-gx", "vivaldi"].map((b) => {
+                  const labels = {
+                    "": "Ninguno",
+                    playzi: "Navegador predeterminado (automático)",
+                    dia: "Dia",
+                    zen: "Zen Browser",
+                    firefox: "Firefox",
+                    chrome: "Chrome",
+                    edge: "Edge",
+                    brave: "Brave",
+                    chromium: "Chromium",
+                    opera: "Opera",
+                    "opera-gx": "Opera GX",
+                    vivaldi: "Vivaldi",
+                  };
+                  return `<option value="${b}" ${(c.cookiesBrowser || "") === b ? "selected" : ""}>${labels[b] || b}</option>`;
+                }).join("")}
               </select>
             </label>
             <label>Archivo cookies.txt (alternativo; carpeta cookies/ de Playzi)
@@ -6100,6 +6191,7 @@ function videoCard(item) {
         ${(isAlbum && item.url) ? `<button class="btn btn-primary" type="button" data-album-play="${escapeHtml(item.url)}">▶ Reproducir</button>` : ""}
         ${isArtist ? `<button class="btn btn-ghost" type="button" data-open-artist="${escapeHtml(item.id || "")}" data-open-artist-name="${escapeHtml(item.title || "")}">Ver artista</button>` : ""}
         ${isPlaylist ? `<button class="btn btn-ghost" type="button" data-import-result-playlist="${escapeHtml(item.url || "")}">Importar</button>` : ""}
+        ${isPlaylist ? `<button class="btn btn-ghost" type="button" data-download-playlist-url="${escapeHtml(item.url || "")}" data-download-playlist-title="${escapeHtml(item.title || "")}" data-download-playlist-mix="${_isMixUrlOrItem(item) ? "1" : ""}">Descargar</button>` : ""}
         ${(!isPlaylist && !isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-download="video" data-id="${id}">Descargar</button>` : ""}
         ${(!isPlaylist && !isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-download="audio" data-id="${id}">Audio</button>` : ""}
         ${(!isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-add-to-queue data-id="${id}" title="Añadir al final de la cola">+ Cola</button>` : ""}
@@ -6341,6 +6433,148 @@ function openDownloadModal(item, kind, presetCollection = "") {
   };
 }
 
+function _isMixUrlOrItem(itemOrUrl) {
+  if (!itemOrUrl) return false;
+  if (typeof itemOrUrl === "object") {
+    if (itemOrUrl.resultType === "mix") return true;
+    return _isMixUrlOrItem(itemOrUrl.url || "");
+  }
+  const pid = extractNormalizedPlaylistId(String(itemOrUrl));
+  return pid.startsWith("RD");
+}
+
+function openPlaylistDownloadModal({
+  playlistId = "",
+  url = "",
+  title = "",
+  isMix = false,
+  itemCount = "",
+  defaultKind = "audio",
+} = {}) {
+  const root = $("#modalRoot");
+  if (!root) return;
+  let kind = defaultKind === "video" ? "video" : "audio";
+  let quality = "1080p";
+  let mixLimit = 50;
+  const heading = isMix ? "Descargar mix" : "Descargar playlist";
+  const countLabel = itemCount ? ` · ${escapeHtml(String(itemCount))} canciones` : "";
+
+  root.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal">
+        <h2>${escapeHtml(heading)}</h2>
+        <p>${escapeHtml(title || url || "Playlist")}${countLabel}</p>
+        <div class="field">
+          <label>Formato</label>
+          <div class="pills">
+            <button class="pill ${kind === "audio" ? "active" : ""}" type="button" data-pl-dl-kind="audio">Audio</button>
+            <button class="pill ${kind === "video" ? "active" : ""}" type="button" data-pl-dl-kind="video">Video</button>
+          </div>
+        </div>
+        <div class="field" id="plDlQualityField" style="${kind === "audio" ? "display:none" : ""}">
+          <label>Calidad de video</label>
+          <div class="pills">
+            ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-pl-dl-quality="${q}">${q}</button>`).join("")}
+          </div>
+        </div>
+        ${isMix ? `
+          <div class="field">
+            <label>Límite de canciones del mix</label>
+            <div class="pills">
+              ${[25, 50, 100].map((n) => `<button class="pill ${n === 50 ? "active" : ""}" type="button" data-pl-dl-limit="${n}">${n}</button>`).join("")}
+            </div>
+          </div>
+        ` : ""}
+        <div class="field">
+          <label>Colección / carpeta</label>
+          <input id="plDlCollection" class="form-input" placeholder="Nombre de carpeta/colección" value="${escapeHtml(title)}">
+        </div>
+        <label class="field" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none">
+          <input id="plDlSkipExisting" type="checkbox" checked>
+          <span style="font-size:13px">Omitir canciones ya descargadas</span>
+        </label>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" type="button" id="cancelPlDlModal">Cancelar</button>
+          <button class="btn btn-primary" type="button" id="confirmPlDl">Descargar</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  root.querySelectorAll("[data-pl-dl-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      kind = btn.dataset.plDlKind === "video" ? "video" : "audio";
+      root.querySelectorAll("[data-pl-dl-kind]").forEach((b) => b.classList.toggle("active", b === btn));
+      const qField = $("#plDlQualityField");
+      if (qField) qField.style.display = kind === "audio" ? "none" : "";
+    });
+  });
+  root.querySelectorAll("[data-pl-dl-quality]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      quality = btn.dataset.plDlQuality || "1080p";
+      root.querySelectorAll("[data-pl-dl-quality]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+  root.querySelectorAll("[data-pl-dl-limit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mixLimit = Number(btn.dataset.plDlLimit) || 50;
+      root.querySelectorAll("[data-pl-dl-limit]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  $("#cancelPlDlModal").onclick = () => { root.innerHTML = ""; };
+  $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) root.innerHTML = ""; };
+  $("#confirmPlDl").onclick = async () => {
+    const collection = ($("#plDlCollection")?.value || "").trim();
+    const skipExisting = Boolean($("#plDlSkipExisting")?.checked);
+    root.innerHTML = "";
+    const payload = {
+      kind,
+      quality: kind === "video" ? quality : null,
+      collection,
+      title: title || collection,
+      skipExisting,
+    };
+    if (playlistId) {
+      payload.playlistId = playlistId;
+    } else {
+      payload.url = url;
+      if (isMix) payload.limit = mixLimit;
+    }
+    await startPlaylistDownload(payload, Boolean(playlistId));
+  };
+}
+
+async function startPlaylistDownload(payload, isLocalPlaylist = false) {
+  try {
+    toast(isLocalPlaylist ? "Encolando canciones de la playlist..." : "Resolviendo canciones de la playlist...");
+    const result = await api.post("/api/downloads/playlist", payload);
+    const enqueued = Number(result?.enqueuedCount || 0);
+    const skippedExisting = Number(result?.skippedExistingCount || 0);
+    const skippedActive = Number(result?.skippedActiveCount || 0);
+
+    if (enqueued > 0) {
+      const extras = [];
+      if (skippedExisting > 0) extras.push(`${skippedExisting} ya descargadas`);
+      if (skippedActive > 0) extras.push(`${skippedActive} ya en cola`);
+      toast(extras.length
+        ? `Se encolaron ${enqueued} descargas (${extras.join(", ")})`
+        : `Se encolaron ${enqueued} descargas`);
+      await refreshLists();
+      setView("downloads");
+    } else if (skippedExisting > 0) {
+      toast(`Todas las canciones (${skippedExisting}) ya estaban descargadas.`);
+    } else if (skippedActive > 0) {
+      toast(`Las canciones (${skippedActive}) ya estaban en la cola de descargas.`);
+      setView("downloads");
+    } else {
+      toast("No se encontraron canciones para descargar.");
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
 function extractNormalizedPlaylistId(urlOrId = "") {
   const raw = String(urlOrId || "").trim();
   if (!raw) return "";
@@ -6540,6 +6774,7 @@ function _renderPlaylistDetail(plId) {
         <button class="btn btn-ghost" type="button" data-rename-playlist="${escapeHtml(pl.id)}" title="Cambiar nombre">✎ Renombrar</button>
         <button class="btn btn-ghost" type="button" data-add-song-to-playlist="${escapeHtml(pl.id)}">＋ Agregar</button>
         ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}">↺ Sync</button>` : ""}
+        <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" title="Descargar todas las canciones">⬇ Descargar</button>
         <button class="btn btn-primary" type="button" data-play-playlist-id="${escapeHtml(pl.id)}">▶ Reproducir todo</button>
         <button class="btn btn-ghost" type="button" data-action="render-collections">← Volver</button>
       </div>
@@ -6941,7 +7176,48 @@ function bindEvents() {
 
     const urlDownload = ev.target.closest("[data-url-download]");
     if (urlDownload && state.query.trim()) {
-      openDownloadModal({ url: state.query.trim(), title: state.query.trim(), channel: "YouTube" }, urlDownload.dataset.urlDownload);
+      const rawUrl = state.query.trim();
+      const pid = extractNormalizedPlaylistId(rawUrl);
+      const isPlaylistUrl = Boolean(pid) && (!rawUrl.includes("watch?v=") || pid.startsWith("RD"));
+      if (isPlaylistUrl) {
+        openPlaylistDownloadModal({
+          url: rawUrl,
+          title: "",
+          isMix: _isMixUrlOrItem(rawUrl),
+          defaultKind: urlDownload.dataset.urlDownload,
+        });
+      } else {
+        openDownloadModal({ url: rawUrl, title: rawUrl, channel: "YouTube" }, urlDownload.dataset.urlDownload);
+      }
+    }
+    const dlPlaylistId = ev.target.closest("[data-download-playlist-id]");
+    if (dlPlaylistId) {
+      ev.stopPropagation();
+      const pl = state.playlists.find((p) => p.id === dlPlaylistId.dataset.downloadPlaylistId);
+      if (!pl) return;
+      if (!pl.items?.length) { toast("Playlist vacía"); return; }
+      openPlaylistDownloadModal({
+        playlistId: pl.id,
+        title: pl.name,
+        isMix: false,
+        itemCount: pl.items.length,
+        defaultKind: "audio",
+      });
+      return;
+    }
+    const dlPlaylistUrl = ev.target.closest("[data-download-playlist-url]");
+    if (dlPlaylistUrl) {
+      ev.stopPropagation();
+      const targetUrl = dlPlaylistUrl.dataset.downloadPlaylistUrl || "";
+      if (!targetUrl) return;
+      openPlaylistDownloadModal({
+        url: targetUrl,
+        title: dlPlaylistUrl.dataset.downloadPlaylistTitle || "",
+        isMix: dlPlaylistUrl.dataset.downloadPlaylistMix === "1" || _isMixUrlOrItem(targetUrl),
+        itemCount: dlPlaylistUrl.dataset.downloadPlaylistCount || "",
+        defaultKind: "audio",
+      });
+      return;
     }
     const refreshChannel = ev.target.closest("[data-refresh-channel]");
     if (refreshChannel) {
@@ -6994,7 +7270,7 @@ function bindEvents() {
       }
     }
     const musicPlaylist = ev.target.closest("[data-music-playlist]");
-    if (musicPlaylist) {
+    if (musicPlaylist && !ev.target.closest("[data-download-playlist-url]")) {
       const url = musicPlaylist.dataset.musicPlaylist;
       toast("Cargando canciones...");
       try {
@@ -7078,6 +7354,28 @@ function bindEvents() {
       if (channel) openChannelView(channel.url, channel.name);
       return;
     }
+    const cancelBatch = ev.target.closest("[data-cancel-batch]");
+    if (cancelBatch) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        await api.post(`/api/downloads/batch/${cancelBatch.dataset.cancelBatch}/cancel`);
+        toast("Lote cancelado");
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    if (ev.target.closest("[data-clear-downloads]")) {
+      try {
+        await api.post("/api/downloads/clear");
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
     const cancelDownload = ev.target.closest("[data-cancel-download]");
     if (cancelDownload) {
       try {
@@ -7107,6 +7405,22 @@ function bindEvents() {
         toast(err.message);
       }
     }
+    const playCollectionBtn = ev.target.closest("[data-play-collection]");
+    if (playCollectionBtn) {
+      const name = playCollectionBtn.dataset.playCollection;
+      const items = state.library.filter((item) => item.collection === name);
+      if (!items.length) { toast("Colección vacía"); return; }
+      await openWatchQueue(
+        items.map((item) => ({
+          ..._itemToQueueEntry(item),
+          url: item.mediaUrl || item.url || item.path,
+          source: "local",
+        })),
+        0,
+        "collections",
+      );
+      return;
+    }
     const collection = ev.target.closest("[data-collection]");
     if (collection) {
       const name = collection.dataset.collection;
@@ -7114,7 +7428,10 @@ function bindEvents() {
       $("#view-collections").innerHTML = `
         <div class="section-hdr">
           <span class="section-title">Colección: ${escapeHtml(name)}</span>
-          <button class="btn btn-ghost" type="button" data-action="render-collections">Volver</button>
+          <div style="display:flex;gap:8px;align-items:center">
+            ${items.length ? `<button class="btn btn-primary" type="button" data-play-collection="${escapeHtml(name)}">▶ Reproducir todo</button>` : ""}
+            <button class="btn btn-ghost" type="button" data-action="render-collections">Volver</button>
+          </div>
         </div>
         ${items.length ? `<div class="grid">${items.map(libraryCard).join("")}</div>` : empty("Colección vacía", "Descarga archivos usando esta colección.")}
       `;
@@ -7180,7 +7497,10 @@ function bindEvents() {
       return;
     }
     const playlistCard = ev.target.closest("[data-playlist-id]");
-    if (playlistCard && !ev.target.closest("[data-delete-playlist]")) {
+    if (playlistCard
+      && !ev.target.closest("[data-delete-playlist]")
+      && !ev.target.closest("[data-download-playlist-id]")
+      && !ev.target.closest("[data-sync-playlist]")) {
       _renderPlaylistDetail(playlistCard.dataset.playlistId);
     }
     const playPlaylistBtn = ev.target.closest("[data-play-playlist-id]");

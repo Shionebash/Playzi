@@ -7,10 +7,10 @@ use playzi_core::autosync::SyncSection;
 use playzi_core::collections::{create_collection, delete_collection, list_collections};
 use playzi_core::config::ConfigUpdate;
 use playzi_core::cookies::{
-    CookieJar, candidates_for_config, export_cookies_from_browser, looks_like_netscape_cookie_file,
-    open_url_in_default_browser,
+    CookieJar, NetscapeCookie, candidates_for_config, export_cookies_from_browser,
+    looks_like_netscape_cookie_file,
 };
-use playzi_core::downloads::DownloadRequest;
+use playzi_core::downloads::{BatchDownloadItem, BatchDownloadRequest, DownloadRequest};
 use playzi_core::history::{delete_history_event, list_history};
 use playzi_core::party::{
     AddQueueItemInput, FriendUpsertRequest, JoinSessionRequest,
@@ -25,7 +25,7 @@ use playzi_core::playlists::{
 };
 use playzi_core::youtube::{delete_channel, extract_video_id, list_channels, list_feed};
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use url::Url;
 
 use crate::media_controls;
@@ -35,6 +35,12 @@ use crate::updater::DesktopUpdater;
 pub const AUTH_WINDOW_LABEL: &str = "auth-google";
 const AUTH_LOGIN_URL: &str =
     "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+#[cfg(windows)]
+const AUTH_WEBVIEW_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0";
+#[cfg(target_os = "macos")]
+const AUTH_WEBVIEW_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+#[cfg(all(unix, not(target_os = "macos")))]
+const AUTH_WEBVIEW_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 static AUTH_POLL_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[tauri::command]
@@ -227,31 +233,124 @@ async fn try_import_cookies_from_system_browser(
     (None, dpapi_or_lock_hint)
 }
 
+fn extract_cookies_from_auth_webview(window: &WebviewWindow) -> Option<CookieJar> {
+    let urls = [
+        "https://music.youtube.com/",
+        "https://www.youtube.com/",
+        "https://accounts.google.com/",
+    ];
+    let mut seen = std::collections::BTreeMap::<(String, String, String), NetscapeCookie>::new();
+    for raw in urls {
+        let Ok(parsed) = Url::parse(raw) else {
+            continue;
+        };
+        let Ok(cookies) = window.cookies_for_url(parsed) else {
+            continue;
+        };
+        for c in cookies {
+            let domain = c
+                .domain()
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| ".youtube.com".to_string());
+            let include_subdomains = domain.starts_with('.');
+            let path = c
+                .path()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "/".to_string());
+            let expires = c
+                .expires_datetime()
+                .map(|dt| dt.unix_timestamp())
+                .unwrap_or(0);
+            let name = c.name().to_string();
+            let value = c.value().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            seen.insert(
+                (domain.to_ascii_lowercase(), path.clone(), name.clone()),
+                NetscapeCookie {
+                    domain,
+                    include_subdomains,
+                    path,
+                    secure: c.secure().unwrap_or(false),
+                    expires,
+                    name,
+                    value,
+                    http_only: c.http_only().unwrap_or(false),
+                },
+            );
+        }
+    }
+    let jar = CookieJar::new(seen.into_values().collect()).filter_youtube_and_google();
+    if jar.sapisid_for_host("music.youtube.com").is_some() {
+        Some(jar)
+    } else {
+        None
+    }
+}
+
+fn auth_webview_on_youtube(window: &WebviewWindow) -> bool {
+    let Ok(url) = window.url() else {
+        return false;
+    };
+    matches!(
+        url.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("music.youtube.com") | Some("www.youtube.com") | Some("youtube.com")
+    )
+}
+
 fn open_auth_window_inner(app: &AppHandle) -> Result<(), String> {
-    open_url_in_default_browser(AUTH_LOGIN_URL)
-        .map_err(|e| format!("No se pudo abrir el navegador predeterminado: {e}"))?;
+    let login_url = Url::parse(AUTH_LOGIN_URL)
+        .map_err(|e| format!("URL de inicio de sesión inválida: {e}"))?;
+
+    if let Some(existing) = app.get_webview_window(AUTH_WINDOW_LABEL) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+    } else {
+        let runtime = app.state::<AppRuntime>();
+        let profile_dir = runtime.config.snapshot().data_dir.join("auth-webview");
+        let _ = fs::create_dir_all(&profile_dir);
+
+        WebviewWindowBuilder::new(app, AUTH_WINDOW_LABEL, WebviewUrl::External(login_url))
+            .title("Iniciar sesión en YouTube Music — Playzi")
+            .inner_size(520.0, 720.0)
+            .min_inner_size(420.0, 560.0)
+            .center()
+            .resizable(true)
+            .user_agent(AUTH_WEBVIEW_USER_AGENT)
+            .data_directory(profile_dir)
+            .build()
+            .map_err(|e| format!("No se pudo abrir la ventana de inicio de sesión: {e}"))?;
+    }
 
     let poll_gen = AUTH_POLL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let runtime = app_handle.state::<AppRuntime>().inner().clone();
-        // Poll the user's default browser for up to ~3 minutes until signed in.
-        for _ in 0..45 {
+        // Poll the embedded auth webview for up to ~5 minutes until redirected to YouTube Music with valid cookies.
+        for _ in 0..200 {
             if AUTH_POLL_GENERATION.load(Ordering::SeqCst) != poll_gen {
                 break;
             }
-            if try_import_cookies_from_system_browser(&runtime)
-                .await
-                .0
-                .is_some()
-            {
-                if let Ok(status) = check_and_emit_auth(&runtime, &app_handle).await {
-                    if status.get("ok").and_then(Value::as_bool) == Some(true) {
-                        break;
+            let Some(win) = app_handle.get_webview_window(AUTH_WINDOW_LABEL) else {
+                break;
+            };
+            if auth_webview_on_youtube(&win) {
+                if let Some(jar) = extract_cookies_from_auth_webview(&win) {
+                    if persist_cookie_jar(&jar, &runtime).is_ok() {
+                        if let Ok(status) = check_and_emit_auth(&runtime, &app_handle).await {
+                            if status.get("ok").and_then(Value::as_bool) == Some(true) {
+                                let _ = win.close();
+                                break;
+                            }
+                        }
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     });
 
@@ -324,6 +423,149 @@ pub async fn dispatch_api_request(
             let req: DownloadRequest = serde_json::from_value(body)
                 .map_err(|e| format!("Invalid download request: {e}"))?;
             runtime.downloads.start_download(req).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/downloads/playlist") => {
+            let playlist_id = body
+                .get("playlistId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let url = body
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kind = body
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("audio")
+                .to_string();
+            let quality = body
+                .get("quality")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let skip_existing = body
+                .get("skipExisting")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 200));
+
+            let (raw_items, resolved_title): (Vec<Value>, String) = if let Some(pl_id) = playlist_id
+            {
+                let pl = get_playlist(&runtime.state, pl_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Playlist no encontrada".to_string())?;
+                if pl.items.is_empty() {
+                    return Err("La playlist está vacía".into());
+                }
+                (pl.items, pl.name)
+            } else if let Some(target_url) = url {
+                let items = resolve_playlist_or_mix_for_api(runtime, target_url, limit).await?;
+                if items.is_empty() {
+                    return Err("No se encontraron canciones o videos en la playlist/mix".into());
+                }
+                let fallback_title = body
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        let pid = extract_playlist_id(target_url);
+                        if pid.starts_with("RD") {
+                            items
+                                .first()
+                                .and_then(|i| i.get("title").and_then(Value::as_str))
+                                .map(|t| format!("Mix - {t}"))
+                                .unwrap_or_else(|| "Mix de YouTube".into())
+                        } else if !pid.is_empty() {
+                            format!("Playlist {pid}")
+                        } else {
+                            "Playlist".into()
+                        }
+                    });
+                (items, fallback_title)
+            } else {
+                return Err("Se requiere playlistId o url".into());
+            };
+
+            let batch_title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or(resolved_title);
+
+            let collection = match body.get("collection").and_then(Value::as_str) {
+                Some(raw) => raw.trim().to_string(),
+                None => batch_title.clone(),
+            };
+
+            if !collection.is_empty() {
+                let _ = create_collection(&runtime.state, &collection);
+            }
+
+            let items: Vec<BatchDownloadItem> = raw_items
+                .into_iter()
+                .filter_map(|v| {
+                    let item_url = v
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let title = v
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let channel = v
+                        .get("channel")
+                        .or_else(|| v.get("sourceChannelName"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let thumbnail = v
+                        .get("thumbnail")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    Some(BatchDownloadItem {
+                        url: item_url,
+                        title,
+                        channel,
+                        thumbnail,
+                    })
+                })
+                .collect();
+
+            if items.is_empty() {
+                return Err("No se encontraron URLs válidas para descargar".into());
+            }
+
+            let batch_req = BatchDownloadRequest {
+                items,
+                kind,
+                quality,
+                collection: Some(collection),
+                batch_title: Some(batch_title),
+                skip_existing,
+            };
+            let result = runtime
+                .downloads
+                .start_batch_download(batch_req)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/downloads/clear") => {
+            let removed = runtime
+                .downloads
+                .clear_finished_downloads()
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "removed": removed }))
         }
         ("GET", "/api/library") => {
             let items = runtime.downloads.list_library().map_err(|e| e.to_string())?;
@@ -974,14 +1216,10 @@ pub async fn dispatch_api_request(
             if let Some(cb) = open_auth {
                 cb()?;
             }
-            let browser_label = candidates_for_config(&runtime.config.snapshot().cookies_browser)
-                .into_iter()
-                .next()
-                .map(|c| c.label);
             Ok(json!({
                 "ok": true,
-                "mode": "external-browser",
-                "browser": browser_label,
+                "mode": "embedded-webview",
+                "browser": Value::Null,
                 "task": Value::Null,
             }))
         }
@@ -1451,6 +1689,18 @@ async fn dispatch_dynamic_routes(
     path: &str,
     body: Value,
 ) -> Result<Value, String> {
+    // /api/downloads/batch/{batchId}/cancel
+    if method == "POST" && path.starts_with("/api/downloads/batch/") && path.ends_with("/cancel") {
+        let batch_id = path
+            .trim_start_matches("/api/downloads/batch/")
+            .trim_end_matches("/cancel");
+        let cancelled = runtime
+            .downloads
+            .cancel_batch(batch_id)
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({ "ok": true, "cancelled": cancelled }));
+    }
+
     // /api/downloads/{id}/cancel
     if method == "POST" && path.starts_with("/api/downloads/") && path.ends_with("/cancel") {
         let id = path
@@ -1821,5 +2071,40 @@ mod tests {
             .await
             .unwrap();
         assert!(summary.get("syncStatus").is_some());
+
+        // Download local playlist via /api/downloads/playlist, cancel batch, and clear finished.
+        let batch = dispatch_api_request(
+            &runtime,
+            "POST",
+            "/api/downloads/playlist",
+            Some(json!({
+                "playlistId": pl_id,
+                "kind": "audio",
+                "collection": "Desk Mix",
+                "skipExisting": true
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["enqueuedCount"], 1);
+        assert_eq!(batch["collection"], "Desk Mix");
+        let batch_id = batch["batchId"].as_str().unwrap();
+
+        let cancel_res = dispatch_api_request(
+            &runtime,
+            "POST",
+            &format!("/api/downloads/batch/{batch_id}/cancel"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_res["ok"], true);
+
+        let clear_res = dispatch_api_request(&runtime, "POST", "/api/downloads/clear", None, None)
+            .await
+            .unwrap();
+        assert_eq!(clear_res["ok"], true);
     }
 }

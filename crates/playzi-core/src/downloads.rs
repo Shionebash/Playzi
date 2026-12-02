@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -36,6 +36,50 @@ pub struct DownloadRequest {
 
 fn default_kind() -> String {
     "video".into()
+}
+
+fn default_audio_kind() -> String {
+    "audio".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDownloadItem {
+    pub url: String,
+    pub title: Option<String>,
+    pub channel: Option<String>,
+    pub thumbnail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDownloadRequest {
+    pub items: Vec<BatchDownloadItem>,
+    #[serde(default = "default_audio_kind")]
+    pub kind: String,
+    pub quality: Option<String>,
+    pub collection: Option<String>,
+    pub batch_title: Option<String>,
+    #[serde(default = "default_true")]
+    pub skip_existing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDownloadResult {
+    pub batch_id: String,
+    pub batch_title: String,
+    pub collection: String,
+    pub total_items: usize,
+    pub enqueued_count: usize,
+    pub skipped_existing_count: usize,
+    pub skipped_active_count: usize,
+    pub invalid_count: usize,
+    pub jobs: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -327,6 +371,285 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// Enqueues a batch of download jobs (e.g. from a playlist or mix) in a single atomic state
+    /// update, optionally skipping tracks already present on disk in the local library.
+    pub fn start_batch_download(&self, req: BatchDownloadRequest) -> Result<BatchDownloadResult> {
+        let kind = if req.kind.eq_ignore_ascii_case("audio") {
+            "audio"
+        } else {
+            "video"
+        };
+        let quality = if kind == "audio" {
+            Value::Null
+        } else {
+            Value::String(
+                req.quality
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "1080p".into()),
+            )
+        };
+        let collection = req
+            .collection
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let batch_title = req
+            .batch_title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if collection.is_empty() {
+                    None
+                } else {
+                    Some(collection.clone())
+                }
+            })
+            .unwrap_or_else(|| "Playlist".into());
+        let batch_id = Uuid::new_v4().to_string();
+
+        let current = self.state.read()?;
+        let active_urls: HashSet<String> = current
+            .downloads
+            .iter()
+            .filter(|j| {
+                !matches!(
+                    j.get("status").and_then(Value::as_str),
+                    Some("done" | "error" | "cancelled")
+                )
+            })
+            .filter_map(|j| j.get("url").and_then(Value::as_str).map(ToString::to_string))
+            .collect();
+
+        let existing_library_urls: HashSet<String> = if req.skip_existing {
+            current
+                .library
+                .iter()
+                .filter(|item| {
+                    let item_kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let path_ok = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
+                        .unwrap_or(false);
+                    item_kind.eq_ignore_ascii_case(kind) && path_ok
+                })
+                .filter_map(|item| {
+                    item.get("url")
+                        .and_then(Value::as_str)
+                        .map(|u| u.trim().to_string())
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let total_items = req.items.len();
+        let mut seen_in_batch: HashSet<String> = HashSet::new();
+        let mut skipped_existing_count = 0usize;
+        let mut skipped_active_count = 0usize;
+        let mut invalid_count = 0usize;
+        let now = now_timestamp();
+
+        let mut prepared: Vec<(String, Value, Value)> = Vec::new();
+        for item in req.items {
+            let url = item.url.trim().to_string();
+            if url.is_empty() || crate::player::validate_http_url(&url).is_err() {
+                invalid_count += 1;
+                continue;
+            }
+            if !seen_in_batch.insert(url.clone()) {
+                continue;
+            }
+            if req.skip_existing && existing_library_urls.contains(&url) {
+                skipped_existing_count += 1;
+                continue;
+            }
+            if active_urls.contains(&url) {
+                skipped_active_count += 1;
+                continue;
+            }
+
+            let title = item
+                .title
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| url.clone());
+            let channel = item
+                .channel
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "YouTube".into());
+            let thumbnail = item
+                .thumbnail
+                .filter(|s| !s.trim().is_empty())
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+
+            let item_id = Uuid::new_v4().to_string();
+            let job = json!({
+                "id": item_id,
+                "url": url,
+                "title": title,
+                "channel": channel,
+                "thumbnail": thumbnail,
+                "kind": kind,
+                "format": kind,
+                "quality": quality,
+                "collection": collection,
+                "batchId": batch_id,
+                "batchTitle": batch_title,
+                "progress": 0.0,
+                "speed": "",
+                "eta": "",
+                "status": "queued",
+                "error": "",
+                "createdAt": now,
+                "updatedAt": now,
+            });
+
+            let mut history_entry = job.clone();
+            if let Some(map) = history_entry.as_object_mut() {
+                map.insert("action".into(), Value::String("download".into()));
+                map.insert(
+                    "source".into(),
+                    Value::String(source_for_url(&url).to_string()),
+                );
+                map.insert("date".into(), Value::String(now.clone()));
+            }
+
+            prepared.push((item_id, job, history_entry));
+        }
+
+        let enqueued_count = prepared.len();
+        let jobs: Vec<Value> = prepared.iter().map(|(_, job, _)| job.clone()).collect();
+
+        if !prepared.is_empty() {
+            self.state.update(|s| {
+                // Insert in reverse so playlist track 1 appears at the top of the batch.
+                for (_, job, history_entry) in prepared.iter().rev() {
+                    s.downloads.insert(0, job.clone());
+                    s.history.insert(0, history_entry.clone());
+                }
+                Ok(())
+            })?;
+
+            let mut spawn_list: Vec<(String, Value, watch::Receiver<bool>)> =
+                Vec::with_capacity(prepared.len());
+            {
+                let mut guard = self.cancellers.lock().unwrap_or_else(|e| e.into_inner());
+                for (item_id, job, _) in prepared {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    guard.insert(item_id.clone(), cancel_tx);
+                    spawn_list.push((item_id, job, cancel_rx));
+                }
+            }
+
+            for (item_id, job, cancel_rx) in spawn_list {
+                self.emit_event(DownloadEvent {
+                    job_id: item_id.clone(),
+                    status: "queued".into(),
+                    progress: 0.0,
+                    speed: String::new(),
+                    eta: String::new(),
+                    error: String::new(),
+                    path: None,
+                    updated_at: now.clone(),
+                });
+
+                let manager = self.clone();
+                tokio::spawn(async move {
+                    manager.run_job(item_id, job, cancel_rx).await;
+                });
+            }
+        }
+
+        Ok(BatchDownloadResult {
+            batch_id,
+            batch_title,
+            collection,
+            total_items,
+            enqueued_count,
+            skipped_existing_count,
+            skipped_active_count,
+            invalid_count,
+            jobs,
+        })
+    }
+
+    pub fn cancel_batch(&self, batch_id: &str) -> Result<usize> {
+        let now = now_timestamp();
+        let mut cancelled_ids: Vec<(String, f64)> = Vec::new();
+
+        self.state.update(|s| {
+            for job in &mut s.downloads {
+                let matches_batch = job.get("batchId").and_then(Value::as_str) == Some(batch_id);
+                let is_active = !matches!(
+                    job.get("status").and_then(Value::as_str),
+                    Some("done" | "error" | "cancelled")
+                );
+                if matches_batch && is_active {
+                    let id = job
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let progress = job.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
+                    if let Some(map) = job.as_object_mut() {
+                        map.insert("status".into(), Value::String("cancelled".into()));
+                        map.insert("speed".into(), Value::String(String::new()));
+                        map.insert("eta".into(), Value::String(String::new()));
+                        map.insert(
+                            "error".into(),
+                            Value::String("Cancelado por el usuario".into()),
+                        );
+                        map.insert("updatedAt".into(), Value::String(now.clone()));
+                    }
+                    if !id.is_empty() {
+                        cancelled_ids.push((id, progress));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        {
+            let guard = self.cancellers.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, _) in &cancelled_ids {
+                if let Some(tx) = guard.get(id) {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+
+        for (id, progress) in &cancelled_ids {
+            self.emit_event(DownloadEvent {
+                job_id: id.clone(),
+                status: "cancelled".into(),
+                progress: *progress,
+                speed: String::new(),
+                eta: String::new(),
+                error: "Cancelado por el usuario".into(),
+                path: None,
+                updated_at: now.clone(),
+            });
+        }
+
+        Ok(cancelled_ids.len())
+    }
+
+    pub fn clear_finished_downloads(&self) -> Result<usize> {
+        let mut removed = 0usize;
+        self.state.update(|s| {
+            let before = s.downloads.len();
+            s.downloads.retain(|j| {
+                !matches!(
+                    j.get("status").and_then(Value::as_str),
+                    Some("done" | "error" | "cancelled")
+                )
+            });
+            removed = before.saturating_sub(s.downloads.len());
+            Ok(())
+        })?;
+        Ok(removed)
+    }
+
     /// Builds `yt-dlp` CLI arguments for a download job.
     pub fn build_ytdlp_args(&self, job: &Value, output_template: &str) -> Vec<String> {
         let cfg = self.config.snapshot();
@@ -502,6 +825,8 @@ impl DownloadManager {
                 let format_label = if kind == "audio" {
                     if cfg.audio_format.eq_ignore_ascii_case("mp3") {
                         "MP3"
+                    } else if cfg.audio_format.eq_ignore_ascii_case("m4a") {
+                        "M4A"
                     } else {
                         "OPUS"
                     }
@@ -913,7 +1238,12 @@ pub fn source_for_url(url: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::source_for_url;
+    use super::{BatchDownloadItem, BatchDownloadRequest, DownloadManager, source_for_url};
+    use crate::config::ConfigStore;
+    use crate::state::StateStore;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::TempDir;
 
     #[test]
     fn source_for_url_validates_host_strictly() {
@@ -922,6 +1252,81 @@ mod tests {
         assert_eq!(source_for_url("https://music.youtube.com/watch?v=abc"), "ytmusic");
         assert_eq!(source_for_url("https://evil.com/?r=youtube.com"), "other");
         assert_eq!(source_for_url("https://youtube.com.evil.com/watch?v=abc"), "other");
+    }
+
+    #[tokio::test]
+    async fn batch_download_skips_existing_and_cancels_and_clears() {
+        let dir = TempDir::new().unwrap();
+        let state = StateStore::new(dir.path().join("state.json"));
+        let cfg = ConfigStore::load_from_root(dir.path());
+
+        // Seed one already-downloaded audio file on disk in library.
+        let existing_file = dir.path().join("existing.opus");
+        fs::write(&existing_file, b"audio").unwrap();
+        state
+            .update(|s| {
+                s.library.push(json!({
+                    "id": "lib-1",
+                    "url": "https://music.youtube.com/watch?v=already0001",
+                    "kind": "audio",
+                    "path": existing_file.to_string_lossy().to_string(),
+                }));
+                Ok(())
+            })
+            .unwrap();
+
+        let manager = DownloadManager::new(state.clone(), cfg, 1)
+            .with_ytdlp_bin("__nonexistent_ytdlp_for_test__");
+
+        let res = manager
+            .start_batch_download(BatchDownloadRequest {
+                items: vec![
+                    BatchDownloadItem {
+                        url: "https://music.youtube.com/watch?v=already0001".into(),
+                        title: Some("Already Downloaded".into()),
+                        channel: Some("Artist".into()),
+                        thumbnail: None,
+                    },
+                    BatchDownloadItem {
+                        url: "https://music.youtube.com/watch?v=track000002".into(),
+                        title: Some("Track 2".into()),
+                        channel: Some("Artist".into()),
+                        thumbnail: None,
+                    },
+                    BatchDownloadItem {
+                        url: "https://music.youtube.com/watch?v=track000002".into(),
+                        title: Some("Track 2 Duplicate".into()),
+                        channel: Some("Artist".into()),
+                        thumbnail: None,
+                    },
+                    BatchDownloadItem {
+                        url: "not-a-valid-url".into(),
+                        title: Some("Invalid".into()),
+                        channel: None,
+                        thumbnail: None,
+                    },
+                ],
+                kind: "audio".into(),
+                quality: None,
+                collection: Some("YT Mix".into()),
+                batch_title: Some("YT Mix".into()),
+                skip_existing: true,
+            })
+            .unwrap();
+
+        assert_eq!(res.total_items, 4);
+        assert_eq!(res.enqueued_count, 1);
+        assert_eq!(res.skipped_existing_count, 1);
+        assert_eq!(res.invalid_count, 1);
+        assert_eq!(res.collection, "YT Mix");
+        assert_eq!(res.jobs.len(), 1);
+        assert_eq!(res.jobs[0]["batchId"], res.batch_id);
+        assert_eq!(res.jobs[0]["batchTitle"], "YT Mix");
+
+        let _ = manager.cancel_batch(&res.batch_id).unwrap();
+        let removed = manager.clear_finished_downloads().unwrap();
+        assert_eq!(removed, 1);
+        assert!(manager.list_downloads().unwrap().is_empty());
     }
 }
 

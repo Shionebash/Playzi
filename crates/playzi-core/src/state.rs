@@ -10,8 +10,8 @@ use crate::error::Result;
 
 pub const MAX_HISTORY: usize = 300;
 pub const MAX_FEED: usize = 200;
-pub const MAX_LIBRARY: usize = 1000;
-pub const MAX_DOWNLOADS: usize = 250;
+pub const MAX_LIBRARY: usize = 2000;
+pub const MAX_DOWNLOADS: usize = 500;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
