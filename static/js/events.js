@@ -1,0 +1,1176 @@
+import { api, startBackgroundTask } from "./api.js";
+import {
+  openConnectedAccountModal,
+  refreshLists,
+  refreshSection,
+  refreshSummary,
+  renderAuthStatus,
+  startLoginFlow,
+} from "./auth.js";
+import {
+  _onDiscordStateUpdate,
+  _onPartyStateUpdate,
+  _onSocialStateUpdate,
+  _partyCanPlayPause,
+  _partyCanSeek,
+  _partyIsGuest,
+  _refreshDiscordStatus,
+  _socialSentJoinReqs,
+  _syncDiscordMediaPresence,
+  renderParty,
+} from "./party.js";
+import { _applySavedVolumeToMusic, _applySavedVolumeToVideo } from "./player/audio.js";
+import {
+  _currentPlaybackPosition,
+  _getAudioEl,
+  _itemToQueueEntry,
+  _onTrackEnded,
+  addToQueue,
+  closeWebPlayer,
+  cycleRepeat,
+  directPlay,
+  loadWebPlayerItem,
+  openDeepLinkMedia,
+  openWatchQueue,
+  playTarget,
+  refreshNativePlayerStatus,
+  sendNativePlayerControl,
+  toggleAutoplay,
+  toggleShuffle,
+} from "./player/engine.js";
+import { openEqualizerModal } from "./player/equalizer.js";
+import { openSleepTimerModal } from "./player/sleep_timer.js";
+import { _maybePrefetchNextItem, _scheduleAddedQueuePrefetch, _setupHoverPrefetch } from "./player/prefetch.js";
+import { _toggleWatchSidebarSection, _updateWatchMeta } from "./player/watch_ui.js";
+import {
+  $,
+  $$,
+  IS_TAURI,
+  runtime,
+  state,
+} from "./state.js";
+import {
+  _syncAmbientState,
+  applyShortsVisibility,
+  setTheme,
+  setView,
+  toggleAmbientLight,
+  toggleSidebar,
+} from "./theme.js";
+import {
+  _isMixUrlOrItem,
+  empty,
+  escapeHtml,
+  extractNormalizedPlaylistId,
+  fallbackThumb,
+  findVideo,
+  onMusicArtLoad,
+  toast,
+} from "./utils.js";
+import {
+  _refreshAfterFollowChange,
+  openArtistView,
+  openChannelView,
+  renderChannels,
+  syncChannelSubscriptions,
+} from "./views/channels.js";
+import { _expandRecomSection, doSearch, renderHome, renderSearch } from "./views/home.js";
+import { openCommandPalette } from "./views/command_palette.js";
+import {
+  _renderPlaylistDetail,
+  libraryCard,
+  refreshStorageStats,
+  renderCollections,
+  renderConfig,
+  renderDownloads,
+  renderHistory,
+  renderLibrary,
+} from "./views/library.js";
+import {
+  openAddSongToPlaylistModal,
+  openAddToPlaylistModal,
+  openDownloadModal,
+  openImportPlaylistModal,
+  openPlaylistDownloadModal,
+} from "./views/modals.js";
+
+let _hadActiveDownloads = false;
+
+export function syncOfflineModeUi() {
+  const active = Boolean(state.offlineMode);
+  const btn = $("#offlineToggleBtn");
+  const banner = $("#offlineBanner");
+  if (btn) {
+    btn.classList.toggle("btn-player-ctrl-on", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.textContent = active ? "Offline ✓" : "Offline";
+  }
+  if (banner) {
+    banner.classList.toggle("hidden", !active);
+  }
+}
+
+export function toggleOfflineMode(forceVal = null) {
+  const next = forceVal === null ? !state.offlineMode : Boolean(forceVal);
+  state.offlineMode = next;
+  localStorage.setItem("playzi-offline-mode", next ? "1" : "0");
+  syncOfflineModeUi();
+  if (next) {
+    setView("library");
+    renderLibrary();
+    toast(`Modo Offline activado (${state.library.length} archivos locales disponibles).`);
+  } else {
+    if (state.view === "library") renderLibrary();
+    toast("Modo Offline desactivado.");
+  }
+}
+
+export async function togglePipMode(forceVal = null) {
+  const next = forceVal === null ? !state.player.pipMode : Boolean(forceVal);
+  if (next && !state.player.current) {
+    toast("Reproduce un video o canción primero para usar PiP.");
+    return;
+  }
+  if (!next) {
+    state.player.pipQueueOpen = false;
+  }
+  const useMusic = state.player.sourceContext === "music" || state.player.audioOnly;
+  if (IS_TAURI && window.__TAURI__?.core?.invoke) {
+    try {
+      const res = await window.__TAURI__.core.invoke("set_pip_mode", {
+        enabled: next,
+        compactAudio: useMusic,
+        showQueue: Boolean(next && state.player.pipQueueOpen),
+      });
+      state.player.pipMode = Boolean(res?.active);
+      document.body.classList.toggle("pip-mode", state.player.pipMode);
+      document.body.classList.toggle("pip-queue-open", state.player.pipMode && state.player.pipQueueOpen);
+      document.querySelectorAll("[data-pip-toggle]").forEach((btn) => {
+        btn.classList.toggle("btn-player-ctrl-on", state.player.pipMode);
+        btn.setAttribute("aria-pressed", state.player.pipMode ? "true" : "false");
+      });
+      document.querySelectorAll("[data-pip-queue-toggle]").forEach((btn) => {
+        btn.classList.toggle("btn-player-ctrl-on", state.player.pipMode && state.player.pipQueueOpen);
+        btn.setAttribute("aria-pressed", state.player.pipMode && state.player.pipQueueOpen ? "true" : "false");
+      });
+      if (state.player.pipMode && state.view !== "watch" && state.player.current) {
+        setView("watch");
+      }
+      _syncAmbientState();
+    } catch (err) {
+      toast(String(err || "No se pudo cambiar el modo PiP."));
+    }
+    return;
+  }
+  // Browser fallback using native HTML5 Picture-in-Picture for video
+  const videoEl = document.getElementById("webPlayerVideo_html5_api") || document.getElementById("webPlayerVideo");
+  if (videoEl && typeof videoEl.requestPictureInPicture === "function") {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else await videoEl.requestPictureInPicture();
+    } catch (_) {}
+  } else {
+    toast("Ventana flotante disponible en la app de escritorio.");
+  }
+}
+
+export function bindEvents() {
+  syncOfflineModeUi();
+  if ($("#cmdPaletteBtn")) {
+    $("#cmdPaletteBtn").onclick = () => openCommandPalette({
+      onTogglePip: () => togglePipMode(),
+      onToggleOffline: () => toggleOfflineMode(),
+    });
+  }
+  window.addEventListener("offline", () => {
+    if (!state.offlineMode) {
+      toast("Sin conexión a internet. Activando Modo Offline...");
+      toggleOfflineMode(true);
+    }
+  });
+  window.addEventListener("online", () => {
+    if (state.offlineMode) {
+      toast("Conexión restaurada. Puedes salir del Modo Offline cuando quieras.");
+    }
+  });
+  if ($("#offlineToggleBtn")) $("#offlineToggleBtn").onclick = () => toggleOfflineMode();
+  if ($("#offlineExitBtn")) $("#offlineExitBtn").onclick = () => toggleOfflineMode(false);
+  $$(".nav-item[data-view]").forEach((btn) => btn.addEventListener("click", () => setView(btn.dataset.view)));
+  $("#sidebarToggle").onclick = () => toggleSidebar();
+  $("#themeBtn").onclick = () => setTheme(state.theme === "dark" ? "light" : "dark");
+  $("#searchInput").addEventListener("input", (ev) => {
+    state.query = ev.target.value;
+    clearTimeout(bindEvents.searchTimer);
+    bindEvents.searchTimer = setTimeout(doSearch, 450);
+  });
+  $("#searchInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      clearTimeout(bindEvents.searchTimer);
+      doSearch();
+    }
+  });
+  $("#clearSearch").onclick = () => {
+    $("#searchInput").value = "";
+    state.query = "";
+    state.results = [];
+    renderSearch();
+  };
+  $("#directPlay").onclick = () => directPlay();
+
+  document.body.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (ev.target.id === "channelForm") {
+      const form = new FormData(ev.target);
+      try {
+        toast("Agregando canal...");
+        await api.post("/api/channels", { url: form.get("url"), name: form.get("name") });
+        await refreshLists();
+        setView("channels");
+        toast("Canal agregado. Ve a Para ti o Canales para ver videos recientes.");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    if (ev.target.id === "playlistForm") {
+      ev.preventDefault();
+      const form = new FormData(ev.target);
+      try {
+        await api.post("/api/playlists", { name: form.get("name") });
+        ev.target.reset();
+        const data = await api.get("/api/playlists");
+        state.playlists = data.items || [];
+        renderCollections();
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    if (ev.target.id === "collectionForm") {
+      const form = new FormData(ev.target);
+      try {
+        await api.post("/api/collections", { name: form.get("name") });
+        ev.target.reset();
+        await refreshSection("collections", "/api/collections");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    if (ev.target.id === "configForm") {
+      const form = new FormData(ev.target);
+      const rawPrefetchCount = String(form.get("queuePrefetchCount") ?? "").trim();
+      const rawPrefetchDelay = String(form.get("queuePrefetchDelaySecs") ?? "").trim();
+      const parsedPrefetchCount = rawPrefetchCount === "" ? 1 : Number(rawPrefetchCount);
+      const parsedPrefetchDelay = rawPrefetchDelay === "" ? 30 : Number(rawPrefetchDelay);
+      const prevHwAccel = state.config?.hardwareAcceleration !== false;
+      const submittedConfig = {
+        mediaRoot: form.get("mediaRoot"),
+        defaultPlayer: form.get("defaultPlayer"),
+        mpvPath: form.get("mpvPath"),
+        vlcPath: form.get("vlcPath"),
+        ffmpegPath: form.get("ffmpegPath"),
+        audioFormat: form.get("audioFormat"),
+        playbackQuality: form.get("playbackQuality"),
+        queuePrefetchCount: Number.isFinite(parsedPrefetchCount) ? Math.max(0, Math.min(10, Math.trunc(parsedPrefetchCount))) : 1,
+        queuePrefetchDelaySecs: Number.isFinite(parsedPrefetchDelay) ? Math.max(0, Math.min(600, Math.trunc(parsedPrefetchDelay))) : 30,
+        volumeNormalization: form.get("volumeNormalization") === "on",
+        searchLimit: Number(form.get("searchLimit") || 12),
+        cookiesBrowser: form.get("cookiesBrowser") || "",
+        cookiesFile: form.get("cookiesFile") || "",
+        showShorts: form.get("showShorts") === "on",
+        discordEnabled: form.get("discordEnabled") === "on",
+        discordShowMedia: form.get("discordShowMedia") === "on",
+        discordShowParty: form.get("discordShowParty") === "on",
+        crossfadeSecs: Math.max(0, Math.min(12, Math.trunc(Number(form.get("crossfadeSecs") || 0)))),
+        sponsorblockEnabled: form.get("sponsorblockEnabled") === "on",
+        sponsorblockCategories: form.getAll("sbCat").map((v) => String(v)),
+        minimizeToTray: form.get("minimizeToTray") === "on",
+        globalShortcutsEnabled: form.get("globalShortcutsEnabled") === "on",
+        hardwareAcceleration: form.get("hardwareAcceleration") === "on",
+        dynamicAmbientLight: form.get("dynamicAmbientLight") === "on",
+      };
+      try {
+        const savedConfig = await api.post("/api/config", submittedConfig);
+        state.config = { ...submittedConfig, ...savedConfig, playbackQuality: savedConfig.playbackQuality || submittedConfig.playbackQuality };
+        applyShortsVisibility();
+        _syncAmbientState();
+        _applySavedVolumeToMusic();
+        if (state.player.vjs && !state.player.vjs.isDisposed()) {
+          _applySavedVolumeToVideo(state.player.vjs);
+        }
+        _scheduleAddedQueuePrefetch();
+        if (state.player.current) {
+          _maybePrefetchNextItem(_currentPlaybackPosition().currentTime);
+        }
+        if (IS_TAURI) {
+          await refreshNativePlayerStatus();
+          _refreshDiscordStatus().catch(() => {});
+          _syncDiscordMediaPresence(true);
+        }
+        const nextHwAccel = state.config?.hardwareAcceleration !== false;
+        toast(prevHwAccel !== nextHwAccel
+          ? "Configuración guardada. Reinicia Playzi para aplicar el cambio de GPU."
+          : "Configuración guardada");
+        renderConfig();
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+  });
+
+  _setupHoverPrefetch();
+  document.body.addEventListener("click", async (ev) => {
+    const musicFilter = ev.target.closest("[data-music-filter]");
+    if (musicFilter) {
+      state.musicSearchFilter = musicFilter.dataset.musicFilter;
+      await doSearch();
+      return;
+    }
+    if (ev.target.closest("#authStatus")) {
+      if (state.musicAuthState === "ok") {
+        openConnectedAccountModal();
+        return;
+      }
+      startLoginFlow();
+      return;
+    }
+    if (ev.target.closest("[data-music-login]")) {
+      if (state.musicAuthState === "ok") {
+        setView("music");
+        return;
+      }
+      startLoginFlow();
+      return;
+    }
+    const searchScope = ev.target.closest("[data-search-scope]");
+    if (searchScope) {
+      state.searchScope = searchScope.dataset.searchScope;
+      state.musicSearchFilter = "";
+      await doSearch();
+      return;
+    }
+    const openArtist = ev.target.closest("[data-open-artist]");
+    if (openArtist) {
+      await openArtistView(openArtist.dataset.openArtist, openArtist.dataset.openArtistName);
+      return;
+    }
+    const artistPlay = ev.target.closest("[data-artist-play]");
+    if (artistPlay) {
+      const songs = state.artistView?.data?.songs || [];
+      const idx = Number(artistPlay.dataset.artistPlay) || 0;
+      if (songs.length) await openWatchQueue(songs.map(_itemToQueueEntry), idx, "music");
+      return;
+    }
+    const albumPlay = ev.target.closest("[data-album-play]");
+    if (albumPlay) {
+      toast("Cargando álbum...");
+      try {
+        const data = await api.post("/api/music/playlist-songs", { url: albumPlay.dataset.albumPlay });
+        if (!data.items?.length) {
+          toast("No se encontraron canciones en este álbum");
+          return;
+        }
+        await openWatchQueue(data.items.map(_itemToQueueEntry), 0, "music");
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    if (ev.target.closest("[data-open-import-playlist]")) {
+      openImportPlaylistModal();
+      return;
+    }
+    const importResult = ev.target.closest("[data-import-result-playlist]");
+    if (importResult) {
+      openImportPlaylistModal(importResult.dataset.importResultPlaylist);
+      return;
+    }
+    if (ev.target.closest("#refreshMusicLibrary")) {
+      try {
+        await startBackgroundTask(await api.post("/api/music/library/refresh"), "Sincronizando biblioteca de YouTube Music...");
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const dl = ev.target.closest("[data-download]");
+    if (dl) {
+      const item = findVideo(dl.dataset.id);
+      if (item) openDownloadModal(item, dl.dataset.download);
+    }
+    const play = ev.target.closest("[data-play-default]");
+    if (play) {
+      const item = findVideo(play.dataset.id);
+      if (item) await openWatchQueue([_itemToQueueEntry(item)], 0, state.view);
+    }
+    const addToQueueBtn = ev.target.closest("[data-add-to-queue]");
+    if (addToQueueBtn) {
+      const item = findVideo(addToQueueBtn.dataset.id);
+      if (item) addToQueue(item);
+    }
+    const local = ev.target.closest("[data-local-play-default]");
+    if (local) await playTarget(local.dataset.path, null, local.dataset.path);
+
+    const urlPlay = ev.target.closest("[data-url-play]");
+    if (urlPlay && state.query.trim()) {
+      await directPlay();
+    }
+
+    const urlDownload = ev.target.closest("[data-url-download]");
+    if (urlDownload && state.query.trim()) {
+      const rawUrl = state.query.trim();
+      const pid = extractNormalizedPlaylistId(rawUrl);
+      const isPlaylistUrl = Boolean(pid) && (!rawUrl.includes("watch?v=") || pid.startsWith("RD"));
+      if (isPlaylistUrl) {
+        openPlaylistDownloadModal({
+          url: rawUrl,
+          title: "",
+          isMix: _isMixUrlOrItem(rawUrl),
+          defaultKind: urlDownload.dataset.urlDownload,
+        });
+      } else {
+        openDownloadModal({ url: rawUrl, title: rawUrl, channel: "YouTube" }, urlDownload.dataset.urlDownload);
+      }
+    }
+    const dlPlaylistId = ev.target.closest("[data-download-playlist-id]");
+    if (dlPlaylistId) {
+      ev.stopPropagation();
+      const pl = state.playlists.find((p) => p.id === dlPlaylistId.dataset.downloadPlaylistId);
+      if (!pl) return;
+      if (!pl.items?.length) { toast("Playlist vacía"); return; }
+      openPlaylistDownloadModal({
+        playlistId: pl.id,
+        title: pl.name,
+        isMix: false,
+        itemCount: pl.items.length,
+        defaultKind: "audio",
+      });
+      return;
+    }
+    const dlPlaylistUrl = ev.target.closest("[data-download-playlist-url]");
+    if (dlPlaylistUrl) {
+      ev.stopPropagation();
+      const targetUrl = dlPlaylistUrl.dataset.downloadPlaylistUrl || "";
+      if (!targetUrl) return;
+      openPlaylistDownloadModal({
+        url: targetUrl,
+        title: dlPlaylistUrl.dataset.downloadPlaylistTitle || "",
+        isMix: dlPlaylistUrl.dataset.downloadPlaylistMix === "1" || _isMixUrlOrItem(targetUrl),
+        itemCount: dlPlaylistUrl.dataset.downloadPlaylistCount || "",
+        defaultKind: "audio",
+      });
+      return;
+    }
+    const refreshChannel = ev.target.closest("[data-refresh-channel]");
+    if (refreshChannel) {
+      try {
+        toast("Actualizando canal...");
+        await startBackgroundTask(await api.post(`/api/channels/${refreshChannel.dataset.refreshChannel}/refresh`), "Actualizando canal en segundo plano...");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    if (ev.target.closest("#syncSubscriptionsBtn")) {
+      await syncChannelSubscriptions({ silent: false });
+    }
+    if (ev.target.closest("#refreshAllChannels")) {
+      try {
+        toast("Actualizando canales...");
+        await startBackgroundTask(await api.post("/api/channels/refresh"), "Actualizando canales en segundo plano...");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const deleteChannel = ev.target.closest("[data-delete-channel]");
+    if (deleteChannel) {
+      if (!confirm("¿Eliminar este canal?")) return;
+      try {
+        await api.delete(`/api/channels/${deleteChannel.dataset.deleteChannel}`);
+        await refreshSection("channels", "/api/channels");
+        renderChannels();
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const viewGo = ev.target.closest("[data-view-go]");
+    if (viewGo) setView(viewGo.dataset.viewGo);
+
+    if (ev.target.closest("#refreshMusicRecom")) {
+      try {
+        toast("Obteniendo recomendaciones de YT Music...");
+        await startBackgroundTask(await api.post("/api/music/recommendations/refresh"), "Actualizando YT Music en segundo plano...");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    if (ev.target.closest("#refreshMusicPlaylists")) {
+      try {
+        toast("Obteniendo playlists de YT Music...");
+        await startBackgroundTask(await api.post("/api/music/playlists/refresh"), "Actualizando playlists en segundo plano...");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const musicPlaylist = ev.target.closest("[data-music-playlist]");
+    if (musicPlaylist && !ev.target.closest("[data-download-playlist-url]")) {
+      const url = musicPlaylist.dataset.musicPlaylist;
+      toast("Cargando canciones...");
+      try {
+        const data = await api.post("/api/player/playlist", { url, quality: state.config?.playbackQuality || "best" });
+        if (data.requiresLogin || !(data.items?.length)) {
+          toast(data.error || "No se encontraron canciones en la playlist");
+          return;
+        }
+        await openWatchQueue(data.items, 0, "music", url);
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    if (ev.target.closest("#refreshRecom")) {
+      try {
+        toast("Actualizando recomendaciones de YouTube y YT Music...");
+        const [ytRes, ytmRes] = await Promise.allSettled([
+          api.post("/api/recommendations/refresh"),
+          api.post("/api/music/recommendations/refresh"),
+        ]);
+        const taskRes = ytRes.status === "fulfilled"
+          ? ytRes.value
+          : (ytmRes.status === "fulfilled" ? ytmRes.value : null);
+        if (taskRes) {
+          await startBackgroundTask(taskRes, "Actualizando recomendaciones en segundo plano...");
+        } else if (ytRes.status === "rejected") {
+          throw ytRes.reason;
+        }
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const addChannel = ev.target.closest("[data-add-channel]");
+    if (addChannel) {
+      try {
+        toast("Agregando canal...");
+        await api.post("/api/channels", {
+          url: addChannel.dataset.addChannel,
+          name: addChannel.dataset.addChannelName,
+        });
+        await refreshLists();
+        toast(`Canal agregado: ${addChannel.dataset.addChannelName}`);
+        _refreshAfterFollowChange();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    const unfollowChannel = ev.target.closest("[data-unfollow-channel]");
+    if (unfollowChannel) {
+      try {
+        await api.delete(`/api/channels/${unfollowChannel.dataset.unfollowChannel}`);
+        await refreshLists();
+        toast("Dejaste de seguir el canal");
+        _refreshAfterFollowChange();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    const homeExpand = ev.target.closest("[data-home-expand]");
+    if (homeExpand) {
+      const key = homeExpand.dataset.homeExpand;
+      state.homeExpanded[key] = !state.homeExpanded[key];
+      renderHome();
+      return;
+    }
+    const recomExpand = ev.target.closest("[data-recom-expand]");
+    if (recomExpand) {
+      _expandRecomSection(recomExpand.dataset.recomExpand);
+      return;
+    }
+    const watchChannel = ev.target.closest("[data-watch-channel]");
+    if (watchChannel) {
+      openChannelView(watchChannel.dataset.watchChannel, watchChannel.dataset.watchChannelName);
+      return;
+    }
+    const viewChannel = ev.target.closest("[data-view-channel]");
+    if (viewChannel) {
+      const channel = state.channels.find((c) => c.id === viewChannel.dataset.viewChannel);
+      if (channel) openChannelView(channel.url, channel.name);
+      return;
+    }
+    const cancelBatch = ev.target.closest("[data-cancel-batch]");
+    if (cancelBatch) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        await api.post(`/api/downloads/batch/${cancelBatch.dataset.cancelBatch}/cancel`);
+        toast("Lote cancelado");
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    if (ev.target.closest("[data-clear-downloads]")) {
+      try {
+        await api.post("/api/downloads/clear");
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    const cancelDownload = ev.target.closest("[data-cancel-download]");
+    if (cancelDownload) {
+      try {
+        await api.post(`/api/downloads/${cancelDownload.dataset.cancelDownload}/cancel`);
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const deleteDownload = ev.target.closest("[data-delete-download]");
+    if (deleteDownload) {
+      try {
+        await api.delete(`/api/downloads/${deleteDownload.dataset.deleteDownload}`);
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const deleteCollection = ev.target.closest("[data-delete-collection]");
+    if (deleteCollection) {
+      ev.stopPropagation();
+      if (!confirm("¿Eliminar esta colección?")) return;
+      try {
+        await api.delete(`/api/collections/${deleteCollection.dataset.deleteCollection}`);
+        await refreshSection("collections", "/api/collections");
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const playCollectionBtn = ev.target.closest("[data-play-collection]");
+    if (playCollectionBtn) {
+      const name = playCollectionBtn.dataset.playCollection;
+      const items = state.library.filter((item) => item.collection === name);
+      if (!items.length) { toast("Colección vacía"); return; }
+      await openWatchQueue(
+        items.map((item) => ({
+          ..._itemToQueueEntry(item),
+          url: item.mediaUrl || item.url || item.path,
+          source: "local",
+        })),
+        0,
+        "collections",
+      );
+      return;
+    }
+    const collection = ev.target.closest("[data-collection]");
+    if (collection) {
+      const name = collection.dataset.collection;
+      const items = state.library.filter((item) => item.collection === name);
+      $("#view-collections").innerHTML = `
+        <div class="section-hdr">
+          <span class="section-title">Colección: ${escapeHtml(name)}</span>
+          <div style="display:flex;gap:8px;align-items:center">
+            ${items.length ? `<button class="btn btn-primary" type="button" data-play-collection="${escapeHtml(name)}">▶ Reproducir todo</button>` : ""}
+            <button class="btn btn-ghost" type="button" data-action="render-collections">Volver</button>
+          </div>
+        </div>
+        ${items.length ? `<div class="grid">${items.map(libraryCard).join("")}</div>` : empty("Colección vacía", "Descarga archivos usando esta colección.")}
+      `;
+    }
+
+    // Playlist handlers
+    const addToPlaylist = ev.target.closest("[data-add-to-playlist]");
+    if (addToPlaylist) {
+      const d = addToPlaylist.dataset;
+      openAddToPlaylistModal(d.addToPlaylist, {
+        title: d.playlistTitle || "",
+        thumbnail: d.playlistThumb || "",
+        channel: d.playlistChannel || "",
+        durationText: d.playlistDuration || "",
+      });
+    }
+    const deletePlaylist = ev.target.closest("[data-delete-playlist]");
+    if (deletePlaylist) {
+      ev.stopPropagation();
+      if (!confirm("¿Eliminar esta playlist?")) return;
+      try {
+        await api.delete(`/api/playlists/${deletePlaylist.dataset.deletePlaylist}`);
+        const data = await api.get("/api/playlists");
+        state.playlists = data.items || [];
+        renderCollections();
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+    const renamePl = ev.target.closest("[data-rename-playlist]");
+    if (renamePl) {
+      const plId = renamePl.dataset.renamePlaylist;
+      const pl = state.playlists.find((p) => p.id === plId);
+      if (!pl) return;
+      const newName = prompt("Nuevo nombre para la playlist:", pl.name);
+      if (!newName?.trim() || newName.trim() === pl.name) return;
+      try {
+        await api.patch(`/api/playlists/${plId}`, { name: newName.trim() });
+        pl.name = newName.trim();
+        await refreshSection("playlists", "/api/playlists");
+        _renderPlaylistDetail(plId);
+        toast("Playlist renombrada");
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const addSongBtn = ev.target.closest("[data-add-song-to-playlist]");
+    if (addSongBtn) {
+      openAddSongToPlaylistModal(addSongBtn.dataset.addSongToPlaylist);
+      return;
+    }
+    const syncPlaylist = ev.target.closest("[data-sync-playlist]");
+    if (syncPlaylist) {
+      const syncPlId = syncPlaylist.dataset.syncPlaylist;
+      try {
+        toast("Sincronizando playlist...");
+        await api.post(`/api/playlists/${syncPlId}/sync`);
+        await refreshSection("playlists", "/api/playlists");
+        _renderPlaylistDetail(syncPlId);
+        toast("Playlist sincronizada");
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    const playlistCard = ev.target.closest("[data-playlist-id]");
+    if (playlistCard
+      && !ev.target.closest("[data-delete-playlist]")
+      && !ev.target.closest("[data-download-playlist-id]")
+      && !ev.target.closest("[data-sync-playlist]")) {
+      _renderPlaylistDetail(playlistCard.dataset.playlistId);
+    }
+    const playPlaylistBtn = ev.target.closest("[data-play-playlist-id]");
+    if (playPlaylistBtn) {
+      const plId = playPlaylistBtn.dataset.playPlaylistId;
+      const pl = state.playlists.find((p) => p.id === plId);
+      if (!pl?.items?.length) { toast("Playlist vacía"); return; }
+      await openWatchQueue(pl.items.map(_itemToQueueEntry), 0, "search");
+    }
+    const removeFromPlaylist = ev.target.closest("[data-remove-from-playlist]");
+    if (removeFromPlaylist) {
+      const plId = removeFromPlaylist.dataset.removeFromPlaylist;
+      const itemUrl = removeFromPlaylist.dataset.removeItemUrl;
+      try {
+        // optimistic update
+        const pl = state.playlists.find((p) => p.id === plId);
+        if (pl) pl.items = pl.items.filter((i) => i.url !== itemUrl);
+        _renderPlaylistDetail(plId);
+        await api.post(`/api/playlists/${plId}/items/remove`, { url: itemUrl });
+        await refreshSection("playlists", "/api/playlists");
+        _renderPlaylistDetail(plId);
+      } catch (err) { toast(err.message); }
+    }
+
+    // Watch view controls
+    const watchSecToggle = ev.target.closest("[data-watch-section-toggle]");
+    if (watchSecToggle) {
+      _toggleWatchSidebarSection(watchSecToggle.dataset.watchSectionToggle);
+      return;
+    }
+    const partyRemoveBtn = ev.target.closest("[data-party-remove-idx]");
+    if (partyRemoveBtn) {
+      ev.stopPropagation();
+      const idx = Number(partyRemoveBtn.dataset.partyRemoveIdx);
+      try {
+        const snap = await api.post("/api/party/queue/remove", { index: idx });
+        _onPartyStateUpdate(snap);
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    const queueItem = ev.target.closest("[data-queue-idx]");
+    if (queueItem) {
+      if (state.party?.active && state.party.role === "guest") {
+        toast("Solo el host puede cambiar la pista actual");
+        return;
+      }
+      const idx = Number(queueItem.dataset.queueIdx);
+      await loadWebPlayerItem(idx);
+    }
+    const relatedQueue = ev.target.closest("[data-related-queue-url]");
+    if (relatedQueue) {
+      ev.stopPropagation();
+      const url = relatedQueue.dataset.relatedQueueUrl;
+      const ctx = state.player.sourceContext || "search";
+      const allItems = ctx === "music"
+        ? state.musicRecommendations
+        : [...state.recommendations, ...state.feed, ...state.results];
+      const found = allItems.find((i) => String(i.url || i.feedId || "") === url);
+      addToQueue(found || { url, title: url });
+      return;
+    }
+    const relatedItem = ev.target.closest("[data-related-url]");
+    if (relatedItem) {
+      const url = relatedItem.dataset.relatedUrl;
+      const ctx = state.player.sourceContext || "search";
+      const allItems = ctx === "music"
+        ? state.musicRecommendations
+        : [...state.recommendations, ...state.feed, ...state.results];
+      const found = allItems.find((i) => String(i.url || i.feedId || "") === url);
+      await openWatchQueue([_itemToQueueEntry(found || { url, title: url })], 0, ctx);
+    }
+    const watchDownload = ev.target.closest("[data-watch-download]");
+    if (watchDownload && state.player.current) {
+      openDownloadModal(state.player.current, watchDownload.dataset.watchDownload);
+    }
+    if (ev.target.closest("#watchBack")) {
+      await closeWebPlayer();
+    }
+    if (ev.target.closest("#watchPrev") && !_partyIsGuest() && state.player.index > 0) {
+      await loadWebPlayerItem(state.player.index - 1);
+    }
+    if (ev.target.closest("#watchNext") && !_partyIsGuest() && state.player.index < state.player.queue.length - 1) {
+      await loadWebPlayerItem(state.player.index + 1);
+    }
+    if (ev.target.closest("#ctrlShuffle") && !_partyIsGuest()) { toggleShuffle(); }
+    if (ev.target.closest("#ctrlRepeat") && !_partyIsGuest()) { cycleRepeat(); }
+    if (ev.target.closest("#ctrlAutoplay") && !_partyIsGuest()) { toggleAutoplay(); }
+    if (ev.target.closest("#playerExternal") && state.player.current?.url) {
+      const cur = state.player.current;
+      try { state.player.vjs?.pause(); } catch (_) {}
+      try { state.player.audioVjs?.pause(); } catch (_) {}
+      try { _getAudioEl()?.pause(); } catch (_) {}
+      await playTarget(cur.url, state.config?.defaultPlayer || "mpv", cur.title, cur.thumbnail, cur.channel);
+    }
+    const nativeCtrlBtn = ev.target.closest("[data-native-ctrl]");
+    if (nativeCtrlBtn) {
+      const action = nativeCtrlBtn.dataset.nativeCtrl;
+      if (action === "toggle") await sendNativePlayerControl({ action: "togglePause" });
+      else if (action === "seek-back") await sendNativePlayerControl({ action: "seek", seconds: -10, relative: true });
+      else if (action === "seek-fwd") await sendNativePlayerControl({ action: "seek", seconds: 10, relative: true });
+      else if (action === "mute") await sendNativePlayerControl({ action: "setMute", muted: !state.player.native?.muted });
+      else if (action === "stop") await sendNativePlayerControl({ action: "stop" });
+    }
+    if (ev.target.closest("#toggleAmbientLight")) {
+      toggleAmbientLight();
+    }
+    if (ev.target.closest("#toggleAudioOnly")) {
+      state.player.audioOnly = !state.player.audioOnly;
+      await loadWebPlayerItem(state.player.index);
+      if (state.player.pipMode) {
+        await togglePipMode(true);
+      }
+    }
+    if (ev.target.closest("[data-pip-queue-toggle]")) {
+      if (!state.player.pipMode) return;
+      state.player.pipQueueOpen = !state.player.pipQueueOpen;
+      await togglePipMode(true);
+      return;
+    }
+    if (ev.target.closest("[data-pip-toggle]")) {
+      await togglePipMode();
+      return;
+    }
+    if (ev.target.closest("[data-eq-open]")) {
+      openEqualizerModal();
+      return;
+    }
+    const lyricSeekBtn = ev.target.closest("[data-lyric-seek]");
+    if (lyricSeekBtn) {
+      if (!_partyCanSeek()) return;
+      const targetSec = Number(lyricSeekBtn.dataset.lyricSeek);
+      if (Number.isFinite(targetSec)) {
+        const useMusic = state.player.sourceContext === "music" || state.player.audioOnly;
+        if (useMusic) {
+          const audio = _getAudioEl();
+          if (audio) audio.currentTime = targetSec;
+          else if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) state.player.audioVjs.currentTime(targetSec);
+        } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+          state.player.vjs.currentTime(targetSec);
+        }
+      }
+      return;
+    }
+    if (ev.target.closest("[data-sleep-timer-open]")) {
+      openSleepTimerModal();
+      return;
+    }
+    const playOfflineAll = ev.target.closest("[data-play-offline-all]");
+    if (playOfflineAll) {
+      if (!state.library.length) {
+        toast("No hay archivos descargados en la biblioteca.");
+        return;
+      }
+      const entries = state.library.map((item) => ({
+        url: item.mediaUrl || item.path,
+        title: item.title || item.filename || "Archivo local",
+        channel: item.channel || "Local",
+        thumbnail: item.thumbnail || "",
+        durationText: item.durationText || "",
+        isLocal: true,
+      }));
+      await openWatchQueue(entries, 0, "music");
+      return;
+    }
+    if (ev.target.closest("[data-storage-refresh]")) {
+      await refreshStorageStats();
+      return;
+    }
+    const clearStorageBtn = ev.target.closest("[data-storage-clear]");
+    if (clearStorageBtn) {
+      const target = clearStorageBtn.dataset.storageClear;
+      try {
+        clearStorageBtn.disabled = true;
+        const res = await api.post("/api/storage/clear", { target });
+        state.storageStats = res.stats || state.storageStats;
+        renderConfig();
+        toast(`Limpieza completada (${res.removedFiles || 0} archivos eliminados).`);
+      } catch (err) {
+        toast(err.message);
+        clearStorageBtn.disabled = false;
+      }
+      return;
+    }
+    const historyPlay = ev.target.closest("[data-history-play]");
+    if (historyPlay) {
+      const hItem = state.history.find((h) => h.url === historyPlay.dataset.historyPlay || h.id === historyPlay.dataset.historyPlay);
+      await playTarget(historyPlay.dataset.historyPlay, null, historyPlay.dataset.historyTitle || historyPlay.dataset.historyPlay, hItem?.thumbnail, hItem?.channel);
+      return;
+    }
+    const historyDownload = ev.target.closest("[data-download-history]");
+    if (historyDownload) {
+      const item = state.history.find((h) => h.id === historyDownload.dataset.historyId);
+      if (item) openDownloadModal(item, historyDownload.dataset.downloadHistory);
+      return;
+    }
+    const historyPlaylist = ev.target.closest("[data-add-history-playlist]");
+    if (historyPlaylist) {
+      const item = state.history.find((h) => h.id === historyPlaylist.dataset.addHistoryPlaylist);
+      if (item) openAddToPlaylistModal(item.url, item);
+      return;
+    }
+    const deleteHistory = ev.target.closest("[data-delete-history]");
+    if (deleteHistory) {
+      try {
+        await api.delete(`/api/history/${deleteHistory.dataset.deleteHistory}`);
+        state.history = state.history.filter((h) => h.id !== deleteHistory.dataset.deleteHistory);
+        renderHistory();
+      } catch (err) { toast(err.message); }
+    }
+  });
+
+  // Global Ctrl+K Command Palette & watch view shortcuts
+  document.addEventListener("keydown", async (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      openCommandPalette({
+        onTogglePip: () => togglePipMode(),
+        onToggleOffline: () => toggleOfflineMode(),
+      });
+      return;
+    }
+    if (ev.key === "Escape" && state.player.pipMode) {
+      await togglePipMode(false);
+      return;
+    }
+    if (state.view !== "watch") return;
+    if (ev.target.matches("input, textarea, select")) return;
+    const audio = state.player.sourceContext === "music" || state.player.audioOnly ? _getAudioEl() : null;
+    const vjs = state.player.vjs;
+    if (ev.code === "Space") {
+      ev.preventDefault();
+      if (!_partyCanPlayPause()) return;
+      if (audio) { audio.paused ? audio.play().catch(() => {}) : audio.pause(); }
+      else if (vjs) { vjs.paused() ? vjs.play().catch(() => {}) : vjs.pause(); }
+    } else if (ev.code === "ArrowLeft") {
+      ev.preventDefault();
+      if (!_partyCanSeek()) return;
+      if (audio) audio.currentTime = Math.max(0, audio.currentTime - 10);
+      else if (vjs) vjs.currentTime(Math.max(0, vjs.currentTime() - 10));
+    } else if (ev.code === "ArrowRight") {
+      ev.preventDefault();
+      if (!_partyCanSeek()) return;
+      if (audio) audio.currentTime = Math.min(audio.duration || Infinity, audio.currentTime + 10);
+      else if (vjs) vjs.currentTime(Math.min(vjs.duration() || Infinity, vjs.currentTime() + 10));
+    } else if (ev.code === "KeyN") {
+      if (_partyIsGuest()) return;
+      if (state.player.index < state.player.queue.length - 1) await loadWebPlayerItem(state.player.index + 1);
+      else _onTrackEnded();
+    } else if (ev.code === "KeyP") {
+      if (_partyIsGuest()) return;
+      if (state.player.index > 0) await loadWebPlayerItem(state.player.index - 1);
+    } else if (ev.code === "KeyS") {
+      if (_partyIsGuest()) return;
+      toggleShuffle();
+    } else if (ev.code === "KeyR") {
+      if (_partyIsGuest()) return;
+      cycleRepeat();
+    }
+  });
+}
+
+// ── Poll ──────────────────────────────────────────────────────────────────────
+
+let _pollTimer = null;
+
+export function scheduleNextPoll() {
+  if (IS_TAURI) return;
+  clearTimeout(_pollTimer);
+  if (document.hidden) return;
+  const hasActive = state.downloads.some((d) => !["done", "error", "cancelled"].includes(d.status));
+  _hadActiveDownloads = _hadActiveDownloads || hasActive;
+  _pollTimer = setTimeout(async () => {
+    if (document.hidden) return;
+    try {
+      await refreshSummary();
+      const stillActive = state.downloads.some((d) => !["done", "error", "cancelled"].includes(d.status));
+      const syncRunning = Boolean(state.syncStatus?.running);
+      const syncSuccess = state.syncStatus?.lastSuccess || "";
+      const syncFinished = !syncRunning && syncSuccess && syncSuccess !== runtime._lastSeenSyncSuccess;
+      if ((_hadActiveDownloads && !stillActive) || syncFinished) {
+        _hadActiveDownloads = stillActive;
+        runtime._lastSeenSyncSuccess = syncSuccess;
+        await refreshLists();
+      }
+    } catch (_) { /* ignore */ }
+    scheduleNextPoll();
+  }, hasActive ? 2500 : 12000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearTimeout(_pollTimer);
+    _pollTimer = null;
+  } else {
+    refreshSummary().catch(() => {});
+    scheduleNextPoll();
+  }
+});
+
+export async function bindTauriEvents() {
+  if (!IS_TAURI || !window.__TAURI__?.event?.listen) return;
+  const { listen } = window.__TAURI__.event;
+  await listen("playzi://stream-len-mismatch", (event) => {
+    const vid = String(event?.payload?.vid || "");
+    if (vid) state.player._lenMismatchVid = vid;
+  });
+  await listen("tray-media-action", async (event) => {
+    const action = String(event?.payload?.action || "");
+    const useMusic = state.player.sourceContext === "music" || state.player.audioOnly;
+    const audio = useMusic ? _getAudioEl() : null;
+    const vjs = state.player.vjs;
+    if (action === "toggle") {
+      if (!_partyCanPlayPause()) return;
+      if (audio) { audio.paused ? audio.play().catch(() => {}) : audio.pause(); }
+      else if (vjs && !vjs.isDisposed()) { vjs.paused() ? vjs.play().catch(() => {}) : vjs.pause(); }
+    } else if (action === "next") {
+      if (_partyIsGuest()) return;
+      if (state.player.index < state.player.queue.length - 1) await loadWebPlayerItem(state.player.index + 1);
+      else await _onTrackEnded();
+    } else if (action === "prev") {
+      if (_partyIsGuest()) return;
+      if (state.player.index > 0) await loadWebPlayerItem(state.player.index - 1);
+    }
+  });
+  await listen("download-progress", (event) => {
+    const ev = event.payload || {};
+    const job = state.downloads.find((d) => d.id === ev.jobId);
+    if (job) {
+      job.status = ev.status ?? job.status;
+      job.progress = ev.progress ?? job.progress;
+      job.speed = ev.speed ?? job.speed;
+      job.eta = ev.eta ?? job.eta;
+      job.error = ev.error ?? job.error;
+      if (ev.path) job.path = ev.path;
+      job.updatedAt = ev.updatedAt ?? job.updatedAt;
+    }
+    if (state.view === "downloads") renderDownloads();
+    $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length || "";
+    if (ev.status === "done") {
+      refreshLists().catch(() => {});
+    }
+  });
+  await listen("sync-status", (event) => {
+    const ev = event.payload || {};
+    state.syncStatus = { ...(state.syncStatus || {}), ...ev };
+    if (!ev.running && ev.lastSuccess && ev.lastSuccess !== runtime._lastSeenSyncSuccess) {
+      runtime._lastSeenSyncSuccess = ev.lastSuccess;
+      refreshLists().catch(() => {});
+    }
+  });
+  await listen("auth-status", (event) => {
+    const ev = event.payload || {};
+    const wasOk = state.musicAuthState === "ok";
+    if (ev.authState) state.musicAuthState = ev.authState;
+    if (ev.accountName !== undefined) state.musicAccountName = ev.accountName;
+    renderAuthStatus();
+    if (ev.authState === "ok" && !wasOk) {
+      toast(ev.accountName ? `Conectado como ${ev.accountName}` : "Sesión iniciada.");
+    }
+    refreshLists().catch(() => {});
+  });
+  await listen("update-status", (event) => {
+    const prevStatus = state.updateStatus?.status || "";
+    const ev = event.payload || {};
+    state.updateStatus = ev;
+    if (state.view === "config") renderConfig();
+    if (ev.status === "available" && prevStatus !== "available") {
+      toast(`Nueva versión v${ev.latestVersion} encontrada. Descargando...`);
+    } else if (ev.status === "installing" && prevStatus !== "installing") {
+      toast(`Instalando Playzi v${ev.latestVersion}... La app se reiniciará.`);
+    } else if (ev.status === "up-to-date" && ev.manual && prevStatus === "checking") {
+      toast(`Playzi ya está actualizado (v${ev.currentVersion}).`);
+    } else if (ev.status === "error" && ev.manual && prevStatus !== "error") {
+      toast(`Error al actualizar: ${ev.error || "desconocido"}`);
+    }
+  });
+  await listen("player-state", (event) => {
+    const ev = event.payload || {};
+    if (ev.state) {
+      state.player.native = ev.state;
+      if (state.view === "watch") _updateWatchMeta();
+    }
+  });
+  await listen("party-state", (event) => {
+    if (event.payload) _onPartyStateUpdate(event.payload);
+  });
+  await listen("party-notice", (event) => {
+    const msg = event.payload?.message;
+    if (msg) toast(msg);
+  });
+  await listen("social-state", (event) => {
+    if (event.payload) _onSocialStateUpdate(event.payload);
+  });
+  await listen("social-notice", (event) => {
+    const msg = event.payload?.message;
+    if (msg) toast(msg);
+  });
+  await listen("social-join-approved", (event) => {
+    const ev = event.payload || {};
+    if (ev.roomCode && ev.hostUserId) {
+      _socialSentJoinReqs.delete(`${String(ev.roomCode).toUpperCase()}:${String(ev.hostUserId).toUpperCase()}`);
+      if (state.view === "party") renderParty();
+    }
+  });
+  await listen("discord-state", (event) => {
+    if (event.payload) _onDiscordStateUpdate(event.payload);
+  });
+  await listen("discord-notice", (event) => {
+    const msg = event.payload?.message;
+    if (msg) toast(msg);
+  });
+  await listen("playzi-deeplink", (event) => {
+    if (event.payload) {
+      window.__TAURI__?.core?.invoke("take_pending_deeplink").catch(() => {});
+      openDeepLinkMedia(event.payload).catch(() => {});
+    }
+  });
+}
+
+document.addEventListener("error", (ev) => {
+  const target = ev.target;
+  if (!(target instanceof HTMLImageElement)) return;
+  if (target.dataset.thumbFallback === "1") {
+    fallbackThumb(target);
+  } else if (target.dataset.hideOnError === "1") {
+    target.style.display = "none";
+  }
+}, true);
+
+document.addEventListener("load", (ev) => {
+  const target = ev.target;
+  if (target instanceof HTMLImageElement && target.dataset.musicArt === "1") {
+    onMusicArtLoad(target);
+  }
+}, true);

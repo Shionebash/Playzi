@@ -31,6 +31,7 @@ pub struct DiscordMediaState {
     pub channel: String,
     pub thumbnail: String,
     pub url: String,
+    pub playlist_url: String,
     pub is_playing: bool,
     pub is_audio: bool,
     pub position_secs: f64,
@@ -177,6 +178,7 @@ impl DiscordManager {
             channel: "Playzi".to_string(),
             thumbnail: String::new(),
             url: String::new(),
+            playlist_url: String::new(),
             is_playing: !state.paused,
             is_audio: false,
             position_secs: state.position_secs.max(0.0),
@@ -968,6 +970,126 @@ pub fn decode_join_secret(secret: &str) -> Option<(String, String)> {
     Some((room_code, invite_url))
 }
 
+fn is_valid_yt_id(id: &str, min_len: usize, max_len: usize) -> bool {
+    let len = id.len();
+    (min_len..=max_len).contains(&len)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+            | "www.youtu.be"
+    )
+}
+
+fn extract_youtube_video_id(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    if !is_youtube_host(host) {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "youtu.be" || host_lower == "www.youtu.be" {
+        let seg = parsed.path_segments()?.next()?.trim();
+        return is_valid_yt_id(seg, 6, 20).then(|| seg.to_string());
+    }
+    if let Some((_, v)) = parsed.query_pairs().find(|(k, _)| k == "v") {
+        let vid = v.trim();
+        if is_valid_yt_id(vid, 6, 20) {
+            return Some(vid.to_string());
+        }
+    }
+    let mut segs = parsed.path_segments()?;
+    let first = segs.next()?;
+    if matches!(first, "shorts" | "embed" | "live") {
+        let vid = segs.next()?.trim();
+        if is_valid_yt_id(vid, 6, 20) {
+            return Some(vid.to_string());
+        }
+    }
+    None
+}
+
+fn extract_youtube_playlist_id(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    if !is_youtube_host(host) {
+        return None;
+    }
+    let (_, list) = parsed.query_pairs().find(|(k, _)| k == "list")?;
+    let list_id = list.trim();
+    is_valid_yt_id(list_id, 6, 80).then(|| list_id.to_string())
+}
+
+fn build_media_buttons(cfg: &crate::config::AppConfig, m: &DiscordMediaState) -> Vec<Value> {
+    let mut buttons = Vec::new();
+    let hub_base = crate::social::normalize_hub_http_base(&cfg.social_hub_url);
+    let mode = if m.is_audio { "audio" } else { "video" };
+
+    // Button 1: current video or song
+    let item_url = if let Some(ref base) = hub_base
+        && let Some(vid) = extract_youtube_video_id(&m.url)
+    {
+        Some(format!("{base}/open?v={vid}&mode={mode}"))
+    } else {
+        let trimmed = m.url.trim();
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && trimmed.len() <= 512
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    };
+
+    if let Some(url) = item_url.filter(|u| u.len() <= 512) {
+        let label = if m.is_audio {
+            "Escuchar canción"
+        } else {
+            "Ver video"
+        };
+        buttons.push(json!({ "label": label, "url": url }));
+    }
+
+    // Button 2: active playlist (if public YouTube / YT Music playlist)
+    let playlist_id = extract_youtube_playlist_id(&m.playlist_url)
+        .or_else(|| extract_youtube_playlist_id(&m.url));
+    let playlist_url = if let Some(ref base) = hub_base
+        && let Some(list_id) = playlist_id
+    {
+        Some(format!("{base}/open?list={list_id}&mode={mode}"))
+    } else {
+        let trimmed = m.playlist_url.trim();
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && trimmed.len() <= 512
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    };
+
+    if let Some(url) = playlist_url.filter(|u| u.len() <= 512) {
+        let label = if m.is_audio {
+            "Escuchar playlist"
+        } else {
+            "Ver playlist"
+        };
+        buttons.push(json!({ "label": label, "url": url }));
+    }
+
+    buttons.truncate(2);
+    buttons
+}
+
 fn build_activity(
     cfg: &crate::config::AppConfig,
     media: Option<&DiscordMediaState>,
@@ -1101,6 +1223,11 @@ fn build_activity(
                 "large_image": m.thumbnail,
                 "large_text": clamp_discord_text(&m.title, 128),
             });
+        }
+
+        let buttons = build_media_buttons(cfg, m);
+        if !buttons.is_empty() {
+            act["buttons"] = Value::Array(buttons);
         }
 
         return (Some(act), false);
@@ -1270,13 +1397,15 @@ mod tests {
             title: "Rust Async Deep Dive".to_string(),
             channel: "Systems Channel".to_string(),
             thumbnail: "https://i.ytimg.com/vi/abc/hqdefault.jpg".to_string(),
-            url: "https://youtube.com/watch?v=abc".to_string(),
+            url: "https://youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            playlist_url: String::new(),
             is_playing: true,
             is_audio: false,
             position_secs: 30.0,
             duration_secs: 300.0,
         };
 
+        cfg.social_hub_url = "https://playzi-hub.vercel.app".to_string();
         let (act, invite_active) = build_activity(&cfg, Some(&video), None, 1_700_000_000_000);
         assert!(!invite_active);
         let act = act.expect("should produce activity");
@@ -1288,15 +1417,41 @@ mod tests {
             "https://i.ytimg.com/vi/abc/hqdefault.jpg"
         );
         assert!(act["timestamps"]["end"].as_i64().unwrap() > act["timestamps"]["start"].as_i64().unwrap());
+        assert_eq!(act["buttons"][0]["label"], "Ver video");
+        assert_eq!(
+            act["buttons"][0]["url"],
+            "https://playzi-hub.vercel.app/open?v=dQw4w9WgXcQ&mode=video"
+        );
 
         let mut music = video.clone();
         music.is_audio = true;
         music.is_playing = false;
+        music.playlist_url = "https://music.youtube.com/playlist?list=PL1234567890".to_string();
         let (act_m, _) = build_activity(&cfg, Some(&music), None, 1_700_000_000_000);
         let act_m = act_m.expect("should produce music activity");
         assert_eq!(act_m["type"], 2);
         assert_eq!(act_m["state"], "Systems Channel · Pausado");
         assert!(act_m.get("timestamps").is_none());
+        assert_eq!(act_m["buttons"][0]["label"], "Escuchar canción");
+        assert_eq!(
+            act_m["buttons"][0]["url"],
+            "https://playzi-hub.vercel.app/open?v=dQw4w9WgXcQ&mode=audio"
+        );
+        assert_eq!(act_m["buttons"][1]["label"], "Escuchar playlist");
+        assert_eq!(
+            act_m["buttons"][1]["url"],
+            "https://playzi-hub.vercel.app/open?list=PL1234567890&mode=audio"
+        );
+
+        // Fallback to direct URLs when no Social Hub URL is configured
+        cfg.social_hub_url.clear();
+        let (act_direct, _) = build_activity(&cfg, Some(&video), None, 1_700_000_000_000);
+        let act_direct = act_direct.expect("should produce direct activity");
+        assert_eq!(act_direct["buttons"][0]["label"], "Ver video");
+        assert_eq!(
+            act_direct["buttons"][0]["url"],
+            "https://youtube.com/watch?v=dQw4w9WgXcQ"
+        );
     }
 
     #[test]

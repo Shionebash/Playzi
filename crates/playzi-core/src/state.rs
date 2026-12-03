@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,38 +116,55 @@ impl AppState {
 struct InnerState {
     path: PathBuf,
     cache: Option<AppState>,
+    dirty: bool,
 }
 
 #[derive(Clone)]
 pub struct StateStore {
-    inner: Arc<Mutex<InnerState>>,
+    inner: Arc<RwLock<InnerState>>,
 }
 
 impl StateStore {
     pub fn new(state_file: impl AsRef<Path>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(InnerState {
+            inner: Arc::new(RwLock::new(InnerState {
                 path: state_file.as_ref().to_path_buf(),
                 cache: None,
+                dirty: false,
             })),
         }
     }
 
     pub fn path(&self) -> PathBuf {
-        self.inner.lock().expect("state lock poisoned").path.clone()
+        self.inner.read().expect("state lock poisoned").path.clone()
+    }
+
+    /// Borrow the cached state under a shared read lock without cloning the entire `AppState`.
+    pub fn read_with<F, R>(&self, reader: F) -> Result<R>
+    where
+        F: FnOnce(&AppState) -> R,
+    {
+        {
+            let guard = self.inner.read().expect("state lock poisoned");
+            if let Some(ref state) = guard.cache {
+                return Ok(reader(state));
+            }
+        }
+        let mut guard = self.inner.write().expect("state lock poisoned");
+        Self::ensure_loaded(&mut guard)?;
+        Ok(reader(guard.cache.as_ref().expect("state loaded")))
     }
 
     pub fn read(&self) -> Result<AppState> {
-        let mut guard = self.inner.lock().expect("state lock poisoned");
-        Self::ensure_loaded(&mut guard)?;
-        Ok(guard.cache.as_ref().cloned().unwrap_or_default())
+        self.read_with(Clone::clone)
     }
 
     pub fn write(&self, mut data: AppState) -> Result<()> {
-        let mut guard = self.inner.lock().expect("state lock poisoned");
+        let mut guard = self.inner.write().expect("state lock poisoned");
         data.trim();
         write_atomic(&guard.path, &data)?;
         guard.cache = Some(data);
+        guard.dirty = false;
         Ok(())
     }
 
@@ -155,14 +172,43 @@ impl StateStore {
     where
         F: FnOnce(&mut AppState) -> Result<R>,
     {
-        let mut guard = self.inner.lock().expect("state lock poisoned");
+        let mut guard = self.inner.write().expect("state lock poisoned");
         Self::ensure_loaded(&mut guard)?;
         let mut working = guard.cache.as_ref().cloned().unwrap_or_default();
         let outcome = mutator(&mut working)?;
         working.trim();
         write_atomic(&guard.path, &working)?;
         guard.cache = Some(working);
+        guard.dirty = false;
         Ok(outcome)
+    }
+
+    /// Mutate the in-memory state without immediately flushing to disk.
+    /// Call `flush()` (or a regular `update()`) to persist accumulated changes.
+    pub fn update_in_memory<F, R>(&self, mutator: F) -> Result<R>
+    where
+        F: FnOnce(&mut AppState) -> Result<R>,
+    {
+        let mut guard = self.inner.write().expect("state lock poisoned");
+        Self::ensure_loaded(&mut guard)?;
+        let state = guard.cache.get_or_insert_with(AppState::default);
+        let outcome = mutator(state)?;
+        state.trim();
+        guard.dirty = true;
+        Ok(outcome)
+    }
+
+    /// Persist pending in-memory changes to disk if the cache is dirty.
+    pub fn flush(&self) -> Result<()> {
+        let mut guard = self.inner.write().expect("state lock poisoned");
+        if !guard.dirty {
+            return Ok(());
+        }
+        if let Some(ref state) = guard.cache {
+            write_atomic(&guard.path, state)?;
+        }
+        guard.dirty = false;
+        Ok(())
     }
 
     fn ensure_loaded(guard: &mut InnerState) -> Result<()> {
@@ -173,6 +219,7 @@ impl StateStore {
             let default_state = AppState::default();
             write_atomic(&guard.path, &default_state)?;
             guard.cache = Some(default_state);
+            guard.dirty = false;
             return Ok(());
         }
         let raw = fs::read_to_string(&guard.path)?;
@@ -186,6 +233,7 @@ impl StateStore {
         };
         state.trim();
         guard.cache = Some(state);
+        guard.dirty = false;
         Ok(())
     }
 }
@@ -195,8 +243,78 @@ fn write_atomic(path: &Path, state: &AppState) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    let json = serde_json::to_string_pretty(state)?;
+    let json = serde_json::to_string(state)?;
     fs::write(&tmp, json)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn read_with_reads_without_cloning_and_persists_compact_json() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        let store = StateStore::new(&path);
+
+        store
+            .update(|s| {
+                s.music_account_name = "Tester".into();
+                s.history.push(json!({"id": "h1"}));
+                Ok(())
+            })
+            .unwrap();
+
+        let (name, count) = store
+            .read_with(|s| (s.music_account_name.clone(), s.history.len()))
+            .unwrap();
+        assert_eq!(name, "Tester");
+        assert_eq!(count, 1);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains('\n'), "state.json should be compact JSON");
+    }
+
+    #[test]
+    fn update_in_memory_batches_until_flush() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        let store = StateStore::new(&path);
+        let _ = store.read().unwrap();
+
+        store
+            .update_in_memory(|s| {
+                s.music_account_name = "Pending".into();
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.read_with(|s| s.music_account_name.clone()).unwrap(),
+            "Pending"
+        );
+        // Disk still has the initial state until flush()
+        let on_disk_before = StateStore::new(&path).read().unwrap();
+        assert_eq!(on_disk_before.music_account_name, "");
+
+        store.flush().unwrap();
+        let on_disk_after = StateStore::new(&path).read().unwrap();
+        assert_eq!(on_disk_after.music_account_name, "Pending");
+    }
+
+    #[test]
+    fn corrupt_state_json_is_backed_up_and_recovered() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, "{not valid json").unwrap();
+
+        let store = StateStore::new(&path);
+        let loaded = store.read().unwrap();
+        assert!(loaded.history.is_empty());
+        assert!(path.with_extension("json.bak").exists());
+    }
 }

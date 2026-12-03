@@ -1,0 +1,527 @@
+use super::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn detects_members_only_from_video_renderer_badges() {
+        let members_renderer = json!({
+            "videoId": "v5rmK9i1jI8",
+            "title": { "runs": [{ "text": "Exclusive stream" }] },
+            "badges": [
+                {
+                    "metadataBadgeRenderer": {
+                        "style": "BADGE_STYLE_TYPE_MEMBERS_ONLY",
+                        "label": "Members only",
+                        "icon": { "iconType": "SPONSORSHIP_STAR" }
+                    }
+                }
+            ]
+        });
+        let item = parse_video_renderer(&members_renderer, Some("Channel"), None, false)
+            .expect("should parse members video");
+        assert!(item.members_only);
+
+        let normal_renderer = json!({
+            "videoId": "dQw4w9WgXcQ",
+            "title": { "runs": [{ "text": "Members only reaction (public video)" }] },
+            "badges": []
+        });
+        let normal = parse_video_renderer(&normal_renderer, Some("Channel"), None, false)
+            .expect("should parse normal video");
+        assert!(!normal.members_only);
+    }
+
+    #[test]
+    fn detects_members_only_from_lockup_view_model() {
+        let data = json!({
+            "lockupViewModel": {
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "contentId": "v5rmK9i1jI8",
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": "Video exclusivo" },
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    { "metadataParts": [{ "text": { "content": "Canal" } }] },
+                                    {
+                                        "metadataParts": [{
+                                            "badgeViewModel": {
+                                                "badgeStyle": "BADGE_STYLE_TYPE_MEMBERS_ONLY",
+                                                "label": "Solo para miembros"
+                                            }
+                                        }]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let items = parse_lockup_videos(&data);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].members_only);
+    }
+
+    #[test]
+    fn extracts_duration_from_non_first_lockup_overlay_and_time_status_overlay() {
+        let lockup_data = json!({
+            "lockupViewModel": {
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "contentId": "abcDEF12345",
+                "contentImage": {
+                    "thumbnailViewModel": {
+                        "overlays": [
+                            { "thumbnailBottomOverlayViewModel": { "progressBar": { "percentDurationWatched": 40 } } },
+                            {
+                                "thumbnailOverlayBadgeViewModel": {
+                                    "thumbnailBadges": [
+                                        { "thumbnailBadgeViewModel": { "text": "HD" } },
+                                        { "thumbnailBadgeViewModel": { "text": "14:27" } }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": "Video con barra de progreso" }
+                    }
+                }
+            }
+        });
+        let lockups = parse_lockup_videos(&lockup_data);
+        assert_eq!(lockups.len(), 1);
+        assert_eq!(lockups[0].duration, Some(14 * 60 + 27));
+        assert_eq!(lockups[0].duration_text, "14:27");
+        assert_eq!(lockups[0].watched_percent, Some(40));
+
+        let overlay_only_renderer = json!({
+            "videoId": "xyz98765432",
+            "title": { "simpleText": "Grid video without lengthText" },
+            "thumbnailOverlays": [
+                {
+                    "thumbnailOverlayTimeStatusRenderer": {
+                        "text": { "simpleText": "1:02:05" },
+                        "style": "DEFAULT"
+                    }
+                }
+            ]
+        });
+        let item = parse_video_renderer(&overlay_only_renderer, None, None, false).unwrap();
+        assert_eq!(item.duration, Some(3725));
+        assert_eq!(item.duration_text, "1:02:05");
+    }
+
+    #[test]
+    fn filters_out_ads_from_search_and_lockup_feeds() {
+        let feed = json!({
+            "contents": [
+                {
+                    "adSlotRenderer": {
+                        "fulfillmentContent": {
+                            "fulfilledLayout": {
+                                "inFeedAdLayoutRenderer": {
+                                    "renderingContent": {
+                                        "lockupViewModel": {
+                                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                            "contentId": "ADvid000001",
+                                            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Sponsored Product" } } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "promotedVideoRenderer": {
+                        "videoId": "ADvid000002",
+                        "title": { "simpleText": "Promoted Ad" }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "ADvid000003",
+                        "title": { "simpleText": "Badged Ad" },
+                        "badges": [
+                            { "metadataBadgeRenderer": { "label": "Sponsored" } }
+                        ]
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "REALvid0001",
+                        "title": { "simpleText": "Real Video" },
+                        "lengthText": { "simpleText": "8:15" }
+                    }
+                }
+            ]
+        });
+
+        let search_items = parse_search_items(&feed, 20);
+        assert_eq!(search_items.len(), 1);
+        assert_eq!(search_items[0].id, "REALvid0001");
+        assert_eq!(search_items[0].duration_text, "8:15");
+
+        let lockup_items = parse_lockup_videos(&feed);
+        assert!(lockup_items.is_empty(), "adSlotRenderer lockup must be filtered out");
+    }
+
+    #[test]
+    fn extracts_channel_url_and_recommended_mixes_from_lockups() {
+        let feed = json!({
+            "contents": [
+                {
+                    "lockupViewModel": {
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "contentId": "dQw4w9WgXcQ",
+                        "contentImage": {
+                            "thumbnailViewModel": {
+                                "image": { "sources": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" }] }
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "Never Gonna Give You Up" },
+                                "image": {
+                                    "decoratedAvatarViewModel": {
+                                        "rendererContext": {
+                                            "commandContext": {
+                                                "onTap": {
+                                                    "innertubeCommand": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "UCuAXFkgsw1L7xaCfnd5JJOw",
+                                                            "canonicalBaseUrl": "/@RickAstleyYT"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [{
+                                            "metadataParts": [{ "text": { "content": "Rick Astley" } }]
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                        "contentId": "RDMM",
+                        "rendererContext": {
+                            "commandContext": {
+                                "onTap": {
+                                    "innertubeCommand": {
+                                        "watchEndpoint": {
+                                            "videoId": "dQw4w9WgXcQ",
+                                            "playlistId": "RDMM"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "contentImage": {
+                            "collectionThumbnailViewModel": {
+                                "primaryThumbnail": {
+                                    "thumbnailViewModel": {
+                                        "image": { "sources": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" }] }
+                                    }
+                                }
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "My Mix" },
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [{
+                                            "metadataParts": [{ "text": { "content": "Rick Astley, a-ha and more" } }]
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let videos = parse_lockup_videos(&feed);
+        assert_eq!(videos.len(), 1);
+        assert_eq!(
+            videos[0].channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw")
+        );
+
+        let mixes = parse_recommended_mixes(&feed);
+        assert_eq!(mixes.len(), 1);
+        assert_eq!(mixes[0].id, "RDMM");
+        assert_eq!(mixes[0].result_type.as_deref(), Some("mix"));
+        assert_eq!(mixes[0].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDMM");
+    }
+
+    #[test]
+    fn upgrades_low_res_music_thumbnails_and_picks_largest() {
+        assert_eq!(
+            upgrade_thumbnail_url("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"),
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+        );
+        assert_eq!(
+            upgrade_thumbnail_url("https://lh3.googleusercontent.com/abc=s88-c-k-no-rj"),
+            "https://lh3.googleusercontent.com/abc=s544-c-k-no-rj"
+        );
+        assert_eq!(
+            upgrade_thumbnail_url("https://lh3.googleusercontent.com/abc=w800-h800-l90-rj"),
+            "https://lh3.googleusercontent.com/abc=w800-h800-l90-rj"
+        );
+        // Non-square thumbnails keep their original aspect ratio
+        assert_eq!(
+            upgrade_thumbnail_url("https://lh3.googleusercontent.com/abc=w320-h180-l90-rj"),
+            "https://lh3.googleusercontent.com/abc=w320-h180-l90-rj"
+        );
+
+        let node = json!({
+            "thumbnails": [
+                {"url": "https://lh3.googleusercontent.com/xyz=w226-h226-l90-rj", "width": 226, "height": 226},
+                {"url": "https://lh3.googleusercontent.com/xyz=w60-h60-l90-rj", "width": 60, "height": 60}
+            ]
+        });
+        assert_eq!(
+            last_thumbnail_url(Some(&node)).as_deref(),
+            Some("https://lh3.googleusercontent.com/xyz=w544-h544-l90-rj")
+        );
+    }
+
+    #[test]
+    fn parses_chapters_from_description_timestamps() {
+        let desc = "Check out this video!\n0:00 Intro\n01:30 - Main Topic\n[05:45] Deep Dive\n1:02:10 Outro & Summary\n";
+        let chapters = parse_chapters_from_description(desc, Some(4000.0));
+        assert_eq!(chapters.len(), 4);
+        assert_eq!(chapters[0].title, "Intro");
+        assert_eq!(chapters[0].start_time, 0.0);
+        assert_eq!(chapters[0].end_time, Some(90.0));
+        assert_eq!(chapters[1].title, "Main Topic");
+        assert_eq!(chapters[1].start_time, 90.0);
+        assert_eq!(chapters[2].title, "Deep Dive");
+        assert_eq!(chapters[2].start_time, 345.0);
+        assert_eq!(chapters[3].title, "Outro & Summary");
+        assert_eq!(chapters[3].start_time, 3730.0);
+        assert_eq!(chapters[3].end_time, Some(4000.0));
+    }
+
+    #[test]
+    fn parses_youtube_storyboard_spec() {
+        let spec = "https://i.ytimg.com/sb/abc12345678/storyboard3_L$L/$N.jpg?sqp=test|48#27#100#10#10#0#default#rs1|80#45#100#10#10#2000#M$M#rs2|160#90#100#5#5#2000#M$M#rs3";
+        let sb = parse_storyboard_spec(spec, Some(200.0)).expect("storyboard parsed");
+        assert_eq!(sb.frame_width, 160);
+        assert_eq!(sb.frame_height, 90);
+        assert_eq!(sb.frame_count, 100);
+        assert_eq!(sb.cols, 5);
+        assert_eq!(sb.rows, 5);
+        assert_eq!(sb.interval_ms, 2000);
+        assert!(sb.template_url.contains("storyboard3_L2/M$M.jpg"));
+        assert!(sb.template_url.contains("sigh=rs3"));
+    }
+
+    #[test]
+    fn builds_safe_timedtext_vtt_url_with_translation() {
+        let url = build_timedtext_vtt_url(
+            "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=srv3",
+            Some("es"),
+        )
+        .expect("valid timedtext url");
+        assert!(url.contains("fmt=vtt"));
+        assert!(url.contains("tlang=es"));
+        assert!(!url.contains("fmt=srv3"));
+
+        assert!(build_timedtext_vtt_url("https://evil.example.com/api/timedtext?v=1", None).is_err());
+    }
+
+    #[test]
+    fn parses_modern_entity_comments_response() {
+        let resp = json!({
+            "onResponseReceivedEndpoints": [
+                {
+                    "reloadContinuationItemsCommand": {
+                        "continuationItems": [
+                            {
+                                "commentThreadRenderer": {
+                                    "commentViewModel": {
+                                        "commentViewModel": {
+                                            "commentKey": "ck_1",
+                                            "pinnedText": "Fijado por Creador"
+                                        }
+                                    },
+                                    "replies": {
+                                        "commentRepliesRenderer": {
+                                            "contents": [{
+                                                "continuationItemRenderer": {
+                                                    "continuationEndpoint": {
+                                                        "continuationCommand": { "token": "rep_tok_1" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "continuationItemRenderer": {
+                                    "continuationEndpoint": {
+                                        "continuationCommand": { "token": "next_page_tok" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "frameworkUpdates": {
+                "entityBatchUpdate": {
+                    "mutations": [
+                        {
+                            "entityKey": "ck_1",
+                            "payload": {
+                                "commentEntityPayload": {
+                                    "properties": {
+                                        "commentId": "Ugx123",
+                                        "content": { "content": "Excelente video 01:20!" },
+                                        "publishedTime": "hace 2 días",
+                                        "replyLevel": 0
+                                    },
+                                    "author": {
+                                        "displayName": "@tester",
+                                        "avatarThumbnailUrl": "https://yt3.ggpht.com/avatar.jpg",
+                                        "channelUrl": "/@tester",
+                                        "isCreator": true
+                                    },
+                                    "toolbar": {
+                                        "likeCountLiked": "42",
+                                        "likeCountNotliked": "41",
+                                        "replyCount": "3"
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let page = parse_comments_response(&resp);
+        assert_eq!(page.comments.len(), 1);
+        assert_eq!(page.comments[0].author, "@tester");
+        assert_eq!(page.comments[0].text, "Excelente video 01:20!");
+        assert!(page.comments[0].is_channel_owner);
+        assert!(page.comments[0].is_pinned);
+        assert_eq!(page.comments[0].like_count_text, "41");
+        assert_eq!(page.comments[0].reply_count, 3);
+        assert_eq!(page.comments[0].replies_continuation.as_deref(), Some("rep_tok_1"));
+        assert_eq!(page.next_continuation.as_deref(), Some("next_page_tok"));
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    #[test]
+    fn parses_fechannels_and_guide_subscriptions() {
+        let fechannels = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "shelfRenderer": {
+                                                    "content": {
+                                                        "expandedShelfContentsRenderer": {
+                                                            "items": [{
+                                                                "channelRenderer": {
+                                                                    "channelId": "UC1234567890abcdefghijkl",
+                                                                    "title": { "simpleText": "Veritasium" },
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": {
+                                                                            "browseId": "UC1234567890abcdefghijkl",
+                                                                            "canonicalBaseUrl": "/@veritasium"
+                                                                        }
+                                                                    },
+                                                                    "thumbnail": {
+                                                                        "thumbnails": [{
+                                                                            "url": "//yt3.googleusercontent.com/abc=s88-c-k-c0x00ffffff-no-rj",
+                                                                            "width": 88,
+                                                                            "height": 88
+                                                                        }]
+                                                                    },
+                                                                    "subscriberCountText": { "simpleText": "15M suscriptores" }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let parsed = parse_subscribed_channels(&fechannels);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].channel_id, "UC1234567890abcdefghijkl");
+        assert_eq!(parsed[0].name, "Veritasium");
+        assert_eq!(parsed[0].handle, "@veritasium");
+        assert_eq!(
+            parsed[0].url,
+            "https://www.youtube.com/channel/UC1234567890abcdefghijkl/videos"
+        );
+        assert!(parsed[0].thumbnail.starts_with("https://yt3.googleusercontent.com/"));
+        assert_eq!(parsed[0].subscriber_count.as_deref(), Some("15M suscriptores"));
+
+        let guide = json!({
+            "items": [{
+                "guideSubscriptionsSectionRenderer": {
+                    "items": [{
+                        "guideEntryRenderer": {
+                            "navigationEndpoint": {
+                                "browseEndpoint": {
+                                    "browseId": "UC9999999999abcdefghijkl",
+                                    "canonicalBaseUrl": "/@dotcsv"
+                                }
+                            },
+                            "formattedTitle": { "simpleText": "Dot CSV" },
+                            "thumbnail": {
+                                "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar.jpg" }]
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let guide_parsed = parse_guide_subscriptions(&guide);
+        assert_eq!(guide_parsed.len(), 1);
+        assert_eq!(guide_parsed[0].channel_id, "UC9999999999abcdefghijkl");
+        assert_eq!(guide_parsed[0].name, "Dot CSV");
+        assert_eq!(guide_parsed[0].handle, "@dotcsv");
+    }
+}

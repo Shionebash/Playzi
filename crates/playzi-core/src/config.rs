@@ -28,6 +28,13 @@ const ENV_KEY_ORDER: &[&str] = &[
     "DISCORD_SHOW_MEDIA",
     "DISCORD_SHOW_PARTY",
     "DISCORD_CLIENT_ID",
+    "CROSSFADE_SECS",
+    "SPONSORBLOCK_ENABLED",
+    "SPONSORBLOCK_CATEGORIES",
+    "MINIMIZE_TO_TRAY",
+    "GLOBAL_SHORTCUTS_ENABLED",
+    "HARDWARE_ACCELERATION",
+    "DYNAMIC_AMBIENT_LIGHT",
 ];
 
 /// Built-in default Social Hub URL injected at compile time from `SOCIAL_HUB_URL`
@@ -73,6 +80,13 @@ pub struct PublicConfig {
     pub discord_enabled: bool,
     pub discord_show_media: bool,
     pub discord_show_party: bool,
+    pub crossfade_secs: usize,
+    pub sponsorblock_enabled: bool,
+    pub sponsorblock_categories: Vec<String>,
+    pub minimize_to_tray: bool,
+    pub global_shortcuts_enabled: bool,
+    pub hardware_acceleration: bool,
+    pub dynamic_ambient_light: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -96,6 +110,13 @@ pub struct ConfigUpdate {
     pub discord_enabled: Option<bool>,
     pub discord_show_media: Option<bool>,
     pub discord_show_party: Option<bool>,
+    pub crossfade_secs: Option<usize>,
+    pub sponsorblock_enabled: Option<bool>,
+    pub sponsorblock_categories: Option<Vec<String>>,
+    pub minimize_to_tray: Option<bool>,
+    pub global_shortcuts_enabled: Option<bool>,
+    pub hardware_acceleration: Option<bool>,
+    pub dynamic_ambient_light: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +146,13 @@ pub struct AppConfig {
     pub discord_show_media: bool,
     pub discord_show_party: bool,
     pub discord_client_id: String,
+    pub crossfade_secs: usize,
+    pub sponsorblock_enabled: bool,
+    pub sponsorblock_categories: Vec<String>,
+    pub minimize_to_tray: bool,
+    pub global_shortcuts_enabled: bool,
+    pub hardware_acceleration: bool,
+    pub dynamic_ambient_light: bool,
 }
 
 impl AppConfig {
@@ -224,6 +252,48 @@ impl AppConfig {
             .map(|v| v.trim().trim_matches('"').to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.trim().to_string());
+        let crossfade_secs = get("CROSSFADE_SECS", "0")
+            .parse::<usize>()
+            .unwrap_or(0)
+            .clamp(0, 12);
+        let sponsorblock_enabled = matches!(
+            get("SPONSORBLOCK_ENABLED", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let sponsorblock_categories: Vec<String> = get(
+            "SPONSORBLOCK_CATEGORIES",
+            "sponsor,selfpromo,interaction,intro,outro,music_offtopic",
+        )
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+        let minimize_to_tray = matches!(
+            get("MINIMIZE_TO_TRAY", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let global_shortcuts_enabled = matches!(
+            get("GLOBAL_SHORTCUTS_ENABLED", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let hardware_acceleration = matches!(
+            get("HARDWARE_ACCELERATION", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let dynamic_ambient_light = matches!(
+            get("DYNAMIC_AMBIENT_LIGHT", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
 
         Self {
             root,
@@ -251,6 +321,13 @@ impl AppConfig {
             discord_show_media,
             discord_show_party,
             discord_client_id,
+            crossfade_secs,
+            sponsorblock_enabled,
+            sponsorblock_categories,
+            minimize_to_tray,
+            global_shortcuts_enabled,
+            hardware_acceleration,
+            dynamic_ambient_light,
         }
     }
 
@@ -285,6 +362,13 @@ impl AppConfig {
             discord_enabled: self.discord_enabled,
             discord_show_media: self.discord_show_media,
             discord_show_party: self.discord_show_party,
+            crossfade_secs: self.crossfade_secs,
+            sponsorblock_enabled: self.sponsorblock_enabled,
+            sponsorblock_categories: self.sponsorblock_categories.clone(),
+            minimize_to_tray: self.minimize_to_tray,
+            global_shortcuts_enabled: self.global_shortcuts_enabled,
+            hardware_acceleration: self.hardware_acceleration,
+            dynamic_ambient_light: self.dynamic_ambient_light,
         }
     }
 }
@@ -392,6 +476,48 @@ impl ConfigStore {
                 if v { "true" } else { "false" }.to_string(),
             );
         }
+        if let Some(n) = patch.crossfade_secs {
+            env_map.insert("CROSSFADE_SECS".to_string(), n.clamp(0, 12).to_string());
+        }
+        if let Some(v) = patch.sponsorblock_enabled {
+            env_map.insert(
+                "SPONSORBLOCK_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(cats) = patch.sponsorblock_categories {
+            let joined = cats
+                .into_iter()
+                .map(|c| sanitize_env_value(&c).to_ascii_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            env_map.insert("SPONSORBLOCK_CATEGORIES".to_string(), joined);
+        }
+        if let Some(v) = patch.minimize_to_tray {
+            env_map.insert(
+                "MINIMIZE_TO_TRAY".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.global_shortcuts_enabled {
+            env_map.insert(
+                "GLOBAL_SHORTCUTS_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.hardware_acceleration {
+            env_map.insert(
+                "HARDWARE_ACCELERATION".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.dynamic_ambient_light {
+            env_map.insert(
+                "DYNAMIC_AMBIENT_LIGHT".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
 
         write_env_map(&cfg.env_file, &env_map)?;
         let refreshed = AppConfig::from_env_map(cfg.root.clone(), cfg.env_file.clone(), &env_map);
@@ -470,4 +596,32 @@ fn write_env_map(path: &Path, values: &BTreeMap<String, String>) -> Result<()> {
     fs::write(&tmp, body)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_and_ambient_defaults_and_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::load_from_root(dir.path());
+        let initial = store.public_config();
+        assert!(initial.hardware_acceleration);
+        assert!(!initial.dynamic_ambient_light);
+
+        let updated = store
+            .update(ConfigUpdate {
+                hardware_acceleration: Some(false),
+                dynamic_ambient_light: Some(true),
+                ..Default::default()
+            })
+            .expect("config update");
+        assert!(!updated.hardware_acceleration);
+        assert!(updated.dynamic_ambient_light);
+
+        let reloaded = AppConfig::load_from_root(dir.path());
+        assert!(!reloaded.hardware_acceleration);
+        assert!(reloaded.dynamic_ambient_light);
+    }
 }

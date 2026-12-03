@@ -1,0 +1,35 @@
+import { api } from "./api.js";
+import { loadAll } from "./auth.js";
+import { bindEvents, bindTauriEvents, scheduleNextPoll } from "./events.js";
+import { _refreshDiscordStatus, _refreshPartyStatus, _refreshSocialStatus } from "./party.js";
+import { openDeepLinkMedia, refreshNativePlayerStatus } from "./player/engine.js";
+import { IS_TAURI, state } from "./state.js";
+import { applySidebarState } from "./theme.js";
+import { renderConfig } from "./views/library.js";
+
+async function main() {
+  applySidebarState();
+  bindEvents();
+  await bindTauriEvents();
+  if (IS_TAURI) {
+    refreshNativePlayerStatus().catch(() => {});
+    _refreshPartyStatus().catch(() => {});
+    _refreshSocialStatus().catch(() => {});
+    _refreshDiscordStatus().catch(() => {});
+    api.get("/api/update/status").then((st) => {
+      state.updateStatus = st;
+      if (state.view === "config") renderConfig();
+    }).catch(() => {});
+  }
+  await loadAll();
+  if (IS_TAURI && window.__TAURI__?.core?.invoke) {
+    window.__TAURI__.core.invoke("take_pending_deeplink")
+      .then((pending) => {
+        if (pending) return openDeepLinkMedia(pending);
+      })
+      .catch(() => {});
+  }
+  scheduleNextPoll();
+}
+
+main();

@@ -1,0 +1,817 @@
+import { _isMembersOnlyError, api } from "../api.js";
+import { _hasCookiesConfigured, _musicAuthBanner, refreshSection } from "../auth.js";
+import { _getWatchedPercent } from "../player/engine.js";
+import {
+  $,
+  COLOR_PRESETS,
+  IS_TAURI,
+  MOON_SVG,
+  SUN_SVG,
+  runtime,
+  state,
+} from "../state.js";
+import { setView, syncNotice } from "../theme.js";
+import {
+  _isMixUrlOrItem,
+  _isRecommendedMix,
+  _isShort,
+  _renderChannelMetaHtml,
+  _resolveItemChannelUrl,
+  _uniqueByUrl,
+  actionLabel,
+  deriveThumbnail,
+  empty,
+  escapeHtml,
+  sourceLabel,
+  thumbAttrs,
+  thumbSrc,
+  toast,
+} from "../utils.js";
+
+let _dragSrc = null;
+
+export function renderLibrary() {
+  const visible = state.library.slice(0, runtime._libraryLimit);
+  const hasMore = state.library.length > runtime._libraryLimit;
+  $("#view-library").innerHTML = `
+    <div class="section-hdr">
+      <span class="section-title">Biblioteca ${state.offlineMode ? `<span class="party-pill party-pill--ok" style="margin-left:6px">Offline</span>` : ""}</span>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span class="meta">${state.library.length} archivos</span>
+        ${state.library.length ? `<button class="btn btn-primary btn-sm" type="button" data-play-offline-all="1">▶ Reproducir todo</button>` : ""}
+      </div>
+    </div>
+    ${visible.length ? `<div class="grid">${visible.map(libraryCard).join("")}</div>` : empty("Biblioteca vacía", "Los archivos descargados aparecerán aquí.")}
+    ${hasMore ? `<div style="text-align:center;padding:16px 0"><button class="btn btn-ghost" type="button" data-action="library-load-more">Ver más (${state.library.length - runtime._libraryLimit} restantes)</button></div>` : ""}
+  `;
+}
+
+export function renderMusic() {
+  const hasCookies = _hasCookiesConfigured();
+  const expired = state.musicAuthState === "expired";
+  const local = state.library.filter((item) => item.kind === "audio" || ["MP3", "OPUS", "M4A"].includes(String(item.format || "").toUpperCase()));
+  const musicMixes = _uniqueByUrl(state.musicRecommendations.filter(_isRecommendedMix));
+  const musicTracks = _uniqueByUrl(state.musicRecommendations.filter((item) => !_isRecommendedMix(item)));
+  $("#view-music").innerHTML = `
+    <div class="section-hdr">
+      <span class="section-title">YT Music — Recomendadas ${state.musicRecomLastSync ? `<span class="meta" style="font-size:10px;margin-left:6px">· ${escapeHtml(state.musicRecomLastSync)}</span>` : ""}</span>
+      <button class="btn btn-primary" type="button" id="refreshMusicRecom">Actualizar</button>
+    </div>
+    ${!hasCookies ? `<div class="url-banner" style="margin-bottom:16px"><strong>⚙</strong><div style="min-width:0;flex:1"><div class="url-banner-title">Cookies requeridas</div><div class="url-banner-sub">Configura el navegador en Configuración.</div></div><button class="btn btn-ghost" type="button" data-view-go="config">Configurar</button></div>` : ""}
+    ${_musicAuthBanner()}
+    ${hasCookies && !expired ? syncNotice("musicRecommendations") : ""}
+    ${!expired && musicMixes.length ? `
+      <div class="section-hdr" style="margin-top:4px;margin-bottom:12px">
+        <span class="section-title">Mixes y playlists para ti</span>
+        <span class="meta">${musicMixes.length} mixes</span>
+      </div>
+      <div class="grid" style="margin-bottom:28px">${musicMixes.map(videoCard).join("")}</div>
+    ` : ""}
+    ${expired
+      ? `<div style="margin-bottom:32px">${empty("Contenido no personalizado", "Inicia sesión arriba para cargar tus recomendaciones reales.")}</div>`
+      : musicTracks.length
+      ? `<div class="grid" style="margin-bottom:32px">${musicTracks.map(videoCard).join("")}</div>`
+      : (!musicMixes.length && hasCookies) ? `<div style="margin-bottom:32px">${
+          state.musicRecomLastSync
+            ? empty("Sin recomendaciones", "El sync no devolvió contenido. Intenta de nuevo con Actualizar.")
+            : empty("Recomendaciones no cargadas", "Haz clic en Actualizar para cargar tu feed de YouTube Music.")
+        }</div>` : ""}
+
+    <div class="section-hdr" style="margin-top:8px">
+      <span class="section-title">Mis Playlists ${state.musicPlaylistsLastSync ? `<span class="meta" style="font-size:10px;margin-left:6px">· ${escapeHtml(state.musicPlaylistsLastSync)}</span>` : ""}</span>
+      <button class="btn btn-ghost" type="button" id="refreshMusicPlaylists">Actualizar</button>
+    </div>
+    ${hasCookies ? syncNotice("musicPlaylists") : ""}
+    ${state.musicPlaylists.length
+      ? `<div class="collection-grid" style="margin-bottom:32px">
+          ${state.musicPlaylists.map((p) => `
+            <div style="position:relative">
+              <button class="collection-card" type="button" data-music-playlist="${escapeHtml(p.url)}" data-music-playlist-title="${escapeHtml(p.title)}" style="width:100%">
+                ${p.thumbnail ? `<img src="${escapeHtml(thumbSrc(p.thumbnail))}" style="width:38px;height:38px;border-radius:8px;object-fit:cover" data-hide-on-error="1">` : `<span>♪</span>`}
+                <strong>${escapeHtml(p.title)}</strong>
+                <small>${p.count ? `${escapeHtml(p.count)} canciones` : "Playlist"}</small>
+              </button>
+              <button class="btn btn-ghost playlist-card-dl" type="button"
+                data-download-playlist-url="${escapeHtml(p.url)}"
+                data-download-playlist-title="${escapeHtml(p.title)}"
+                data-download-playlist-count="${escapeHtml(p.count || "")}"
+                title="Descargar playlist">⬇</button>
+            </div>`).join("")}
+         </div>`
+      : hasCookies ? `<div style="margin-bottom:32px">${empty("Sin playlists", "Playzi las cargará automáticamente cuando el sync termine.")}</div>` : ""}
+
+    <div class="section-hdr" style="margin-top:8px">
+      <span class="section-title">Biblioteca local</span>
+      <span class="meta">${local.length} audios</span>
+    </div>
+    ${local.length ? `<div class="grid">${local.map(libraryCard).join("")}</div>` : empty("Sin música guardada", "Descarga como Audio para llenar esta sección.")}
+  `;
+}
+
+export function renderDownloads() {
+  const activeCount = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length;
+  const finishedCount = state.downloads.length - activeCount;
+
+  // Group downloads by batchId while preserving display order.
+  const entries = [];
+  const batchMap = new Map();
+  for (const item of state.downloads) {
+    if (item.batchId) {
+      let group = batchMap.get(item.batchId);
+      if (!group) {
+        group = { batchId: item.batchId, title: item.batchTitle || item.collection || "Playlist", items: [] };
+        batchMap.set(item.batchId, group);
+        entries.push({ type: "batch", group });
+      }
+      group.items.push(item);
+    } else {
+      entries.push({ type: "single", item });
+    }
+  }
+
+  const bodyHtml = entries.map((entry) => {
+    if (entry.type === "single") return downloadItem(entry.item);
+    const { batchId, title, items } = entry.group;
+    const total = items.length;
+    const done = items.filter((i) => i.status === "done").length;
+    const failed = items.filter((i) => i.status === "error").length;
+    const cancelled = items.filter((i) => i.status === "cancelled").length;
+    const active = total - done - failed - cancelled;
+    const avgPct = total
+      ? Math.round(items.reduce((acc, i) => acc + (i.status === "done" ? 100 : Number(i.progress || 0)), 0) / total)
+      : 0;
+    const statusParts = [`${done}/${total} completadas`];
+    if (active > 0) statusParts.push(`${active} en curso`);
+    if (failed > 0) statusParts.push(`${failed} con error`);
+    if (cancelled > 0) statusParts.push(`${cancelled} canceladas`);
+
+    return `
+      <details class="dl-batch" ${active > 0 ? "open" : ""}>
+        <summary class="dl-batch-summary">
+          <div class="dl-batch-hdr">
+            <div class="dl-info">
+              <div class="dl-batch-title">♫ ${escapeHtml(title)}</div>
+              <div class="dl-batch-meta">${escapeHtml(statusParts.join(" · "))}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+              <span class="dl-status">${avgPct}%</span>
+              ${active > 0 ? `<button class="btn btn-ghost" type="button" data-cancel-batch="${escapeHtml(batchId)}" style="padding:4px 9px;font-size:11.5px">Cancelar lote</button>` : ""}
+            </div>
+          </div>
+          <div class="track"><div class="fill" style="width:${avgPct}%"></div></div>
+        </summary>
+        <div class="dl-batch-list">
+          ${items.map(downloadItem).join("")}
+        </div>
+      </details>
+    `;
+  }).join("");
+
+  $("#view-downloads").innerHTML = `
+    <div class="section-hdr">
+      <span class="section-title">Descargas</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="meta">${state.downloads.length} tareas${activeCount ? ` · ${activeCount} activas` : ""}</span>
+        ${finishedCount > 0 ? `<button class="btn btn-ghost" type="button" data-clear-downloads style="padding:5px 10px;font-size:12px">Limpiar terminadas</button>` : ""}
+      </div>
+    </div>
+    ${state.downloads.length ? bodyHtml : empty("Sin descargas", "Inicia una descarga desde Buscar, Para ti, YT Music o Playlists.")}
+  `;
+}
+
+export function playlistGrid(playlists) {
+  return `
+    <div class="collection-grid">
+      ${playlists.map((pl) => `
+        <div style="position:relative">
+          <button class="collection-card" type="button" data-playlist-id="${escapeHtml(pl.id)}" style="width:100%">
+            ${pl.thumbnail ? `<img class="collection-thumb" ${thumbAttrs(pl.thumbnail)}>` : `<span>▶</span>`}
+            <strong>${escapeHtml(pl.name)}</strong>
+            <small>${Number(pl.itemCount || pl.items?.length || 0)} items · ${escapeHtml(sourceLabel(pl.source || "playzi"))}${pl.importMode === "linked" ? " · vinculada" : ""}</small>
+          </button>
+          ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;left:8px;padding:3px 7px;font-size:11px" title="Sincronizar">Sync</button>` : ""}
+          <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:38px;padding:3px 7px;font-size:11px" title="Descargar playlist">⬇</button>
+          <button class="btn btn-danger" type="button" data-delete-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar playlist">✕</button>
+        </div>`).join("")}
+      ${playlists.length === 0 ? `<p class="meta" style="padding:8px 0">Sin playlists. Crea una, importa una o usa "+ Lista" en cualquier video.</p>` : ""}
+    </div>
+  `;
+}
+
+export function renderCollections() {
+  $("#view-collections").innerHTML = `
+    <div class="section-hdr">
+      <span class="section-title">Playlists</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="meta">${state.playlists.length} playlists</span>
+        <button class="btn btn-primary" type="button" data-open-import-playlist>Importar</button>
+      </div>
+    </div>
+    <form class="inline-form" id="playlistForm">
+      <input class="form-input" name="name" placeholder="Nueva playlist..." required>
+      <button class="btn btn-primary" type="submit">Crear</button>
+    </form>
+    ${playlistGrid(state.playlists)}
+    <hr style="margin:24px 0; border-color: var(--br)">
+    <div class="section-hdr"><span class="section-title">Colecciones (descargados)</span><span class="meta">${state.collections.length} colecciones</span></div>
+    <form class="inline-form" id="collectionForm">
+      <input class="form-input" name="name" placeholder="Nueva colección" required>
+      <button class="btn btn-primary" type="submit">Crear</button>
+    </form>
+    <div class="collection-grid">
+      ${state.collections.map((c) => `
+        <div style="position:relative">
+          <button class="collection-card" type="button" data-collection="${escapeHtml(c.name)}" style="width:100%">
+            <span>▥</span>
+            <strong>${escapeHtml(c.name)}</strong>
+            <small>${Number(c.count || 0)} archivos</small>
+          </button>
+          <button class="btn btn-danger" type="button" data-delete-collection="${escapeHtml(c.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar colección">✕</button>
+        </div>`).join("")}
+    </div>
+  `;
+}
+
+export function historyCard(item) {
+  const url = item.url || item.target || "";
+  const isRemoteUrl = /^https?:\/\//i.test(item.url || "");
+  const canPlay = Boolean(url);
+  const thumb = item.thumbnail || deriveThumbnail(url);
+  return `
+    <div class="hist-item hist-item--rich">
+      ${thumb ? `<img class="mini-thumb" ${thumbAttrs(thumb)}>` : `<div class="mini-thumb mini-thumb--empty"></div>`}
+      <div class="hist-info">
+        <div class="hist-title">${escapeHtml(item.title || item.target || item.url || "Sin titulo")}</div>
+        <div class="meta">
+          <span class="tag">${escapeHtml(actionLabel(item.action || item.kind || "evento"))}</span>
+          <span class="tag tag-muted">${escapeHtml(sourceLabel(item.source || ""))}</span>
+          ${escapeHtml(item.channel || item.player || "")} ${escapeHtml(item.date || item.createdAt || "")}
+        </div>
+      </div>
+      <div class="hist-actions">
+        ${canPlay ? `<button class="btn btn-primary" type="button" data-history-play="${escapeHtml(url)}" data-history-title="${escapeHtml(item.title || "")}">▶ Reproducir</button>` : ""}
+        ${isRemoteUrl ? `<button class="btn btn-ghost" type="button" data-download-history="audio" data-history-id="${escapeHtml(item.id)}">Audio</button>` : ""}
+        ${isRemoteUrl ? `<button class="btn btn-ghost" type="button" data-add-history-playlist="${escapeHtml(item.id)}">+ Lista</button>` : ""}
+        ${isRemoteUrl ? `<a class="btn btn-ghost" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Abrir</a>` : ""}
+        <button class="btn btn-danger" type="button" data-delete-history="${escapeHtml(item.id)}">Eliminar</button>
+      </div>
+    </div>
+  `;
+}
+
+export function renderHistory() {
+  const visible = state.history.slice(0, runtime._historyLimit);
+  const hasMore = state.history.length > runtime._historyLimit;
+  $("#view-history").innerHTML = `
+    <div class="section-hdr"><span class="section-title">Historial</span><span class="meta">${state.history.length} eventos</span></div>
+    <div class="history-list">
+      ${visible.length ? visible.map(historyCard).join("") : empty("Sin historial", "Las descargas y reproducciones aparecerán aquí.")}
+    </div>
+    ${hasMore ? `<div style="text-align:center;padding:16px 0"><button class="btn btn-ghost" type="button" data-action="history-load-more">Ver más (${state.history.length - runtime._historyLimit} restantes)</button></div>` : ""}
+  `;
+}
+
+function _formatUpdateStatusHtml() {
+  if (!IS_TAURI) return "";
+  const u = state.updateStatus || {};
+  const curVer = u.currentVersion ? `v${escapeHtml(u.currentVersion)}` : "Desconocida";
+  const latestVer = u.latestVersion ? `v${escapeHtml(u.latestVersion)}` : "";
+  const busy = u.status === "checking" || u.status === "downloading" || u.status === "installing";
+  let msg = "Las actualizaciones se revisan e instalan automáticamente al iniciar.";
+  if (u.status === "checking") msg = "Buscando nuevas versiones en GitHub Releases...";
+  else if (u.status === "up-to-date") msg = `Tienes la última versión disponible (${curVer}).`;
+  else if (u.status === "available") msg = `Nueva versión ${latestVer} disponible. Preparando descarga...`;
+  else if (u.status === "downloading") msg = `Descargando ${latestVer} (${Math.round(u.progress || 0)}%)...`;
+  else if (u.status === "installing") msg = `Instalando ${latestVer}... La aplicación se reiniciará automáticamente.`;
+  else if (u.status === "error") msg = `Error al revisar actualizaciones: ${escapeHtml(u.error || "desconocido")}`;
+
+  const progressBar = u.status === "downloading" ? `
+    <div style="margin-top:10px;height:6px;background:var(--bg3);border-radius:999px;overflow:hidden">
+      <div style="height:100%;width:${Math.min(100, Math.max(0, Number(u.progress || 0)))}%;background:var(--accent);transition:width .2s ease"></div>
+    </div>` : "";
+
+  return `
+    <div class="config-panel">
+      <div class="config-card-hdr"><span class="section-title">Actualizaciones</span></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div style="font-weight:600;margin-bottom:4px">Playzi ${curVer}</div>
+          <div style="font-size:13px;color:var(--tx2)">${msg}</div>
+        </div>
+        <button type="button" class="btn btn-primary" data-action="check-app-updates" ${busy ? "disabled" : ""}>
+          ${busy ? "Actualizando..." : "Buscar actualizaciones"}
+        </button>
+      </div>
+      ${progressBar}
+    </div>
+  `;
+}
+
+export async function checkForAppUpdates() {
+  if (!IS_TAURI) return;
+  try {
+    const status = await api.post("/api/update/check", { autoInstall: true });
+    state.updateStatus = status;
+    if (state.view === "config") renderConfig();
+  } catch (err) {
+    toast(err?.message || String(err));
+  }
+}
+
+function _formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export async function refreshStorageStats(silent = false) {
+  try {
+    state.storageStats = await api.get("/api/storage/stats");
+    if (state.view === "config") _renderStoragePanelBody();
+  } catch (err) {
+    if (!silent) toast(err.message);
+  }
+}
+
+function _storagePanelBodyHtml() {
+  const s = state.storageStats;
+  if (!s) {
+    return `<div class="meta">Calculando uso de almacenamiento...</div>`;
+  }
+  const total = Math.max(1, Number(s.totalBytes) || 1);
+  const row = (label, bucket, clearTarget) => {
+    const bytes = Number(bucket?.bytes) || 0;
+    const files = Number(bucket?.files) || 0;
+    const pct = Math.min(100, Math.round((bytes / total) * 100));
+    return `
+      <div class="storage-row">
+        <div class="storage-row-hdr">
+          <span><strong>${escapeHtml(label)}</strong> <span class="meta">(${files} arch.)</span></span>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="meta">${_formatBytes(bytes)}</span>
+            ${clearTarget ? `<button class="btn btn-ghost btn-sm" type="button" data-storage-clear="${clearTarget}" ${bytes === 0 ? "disabled" : ""}>Limpiar</button>` : ""}
+          </div>
+        </div>
+        <div class="storage-bar"><div class="storage-bar-fill" style="width:${pct}%"></div></div>
+      </div>`;
+  };
+  return `
+    <div class="storage-grid">
+      ${row("Descargas (Biblioteca)", s.downloads, null)}
+      ${row("Miniaturas en caché", s.thumbs, "thumbs")}
+      ${row("Caché de reproducción y letras", s.cache, "cache")}
+      ${row("Logs del reproductor", s.logs, "logs")}
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;flex-wrap:wrap">
+      <span class="meta">Total ocupado: <strong>${_formatBytes(s.totalBytes)}</strong></span>
+      <div style="display:flex;gap:8px">
+        <button class="btn btn-ghost btn-sm" type="button" data-storage-refresh="1">Actualizar</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-storage-clear="all_temp">Limpiar toda la caché</button>
+      </div>
+    </div>`;
+}
+
+function _renderStoragePanelBody() {
+  const el = $("#storagePanelBody");
+  if (el) el.innerHTML = _storagePanelBodyHtml();
+}
+
+export function renderConfig() {
+  const c = state.config || {};
+  const playbackQuality = c.playbackQuality || "best";
+  const queuePrefetchCount = Number.isFinite(Number(c.queuePrefetchCount)) ? Number(c.queuePrefetchCount) : 1;
+  const queuePrefetchDelaySecs = Number.isFinite(Number(c.queuePrefetchDelaySecs)) ? Number(c.queuePrefetchDelaySecs) : 30;
+  const curColor = document.documentElement.dataset.color || "pink";
+  const updateCardHtml = _formatUpdateStatusHtml();
+  $("#view-config").innerHTML = `
+    <div class="config-layout">
+      <div class="config-top-row${updateCardHtml ? "" : " config-top-row--single"}">
+        ${updateCardHtml}
+        <div class="config-panel">
+          <div class="config-card-hdr"><span class="section-title">Apariencia</span></div>
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:18px;flex-wrap:wrap">
+            <div>
+              <div class="section-title" style="margin-bottom:10px">Tema</div>
+              <div style="display:flex;gap:8px">
+                <button type="button" class="btn ${state.theme === "dark" ? "btn-primary" : "btn-ghost"}" data-set-theme="dark" style="gap:7px">${MOON_SVG} Oscuro</button>
+                <button type="button" class="btn ${state.theme === "light" ? "btn-primary" : "btn-ghost"}" data-set-theme="light" style="gap:7px">${SUN_SVG} Claro</button>
+              </div>
+            </div>
+            <div>
+              <div class="section-title" style="margin-bottom:10px">Color de acento</div>
+              <div style="display:flex;gap:14px;flex-wrap:wrap">
+                ${COLOR_PRESETS.map(([id, label]) => `
+                  <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+                    <button class="color-dot${curColor === id ? " active" : ""}" data-color-preset="${id}" style="width:36px;height:36px"></button>
+                    <span style="font-size:11px;color:var(--tx2)">${label}</span>
+                  </div>`).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <form class="config-form-layout" id="configForm">
+        <div class="config-panel">
+          <div class="config-card-hdr"><span class="section-title">Configuración general</span></div>
+          <div class="edit-config">
+            <label>MEDIA_ROOT<input class="form-input" name="mediaRoot" value="${escapeHtml(c.mediaRoot || "")}"></label>
+            <label>Reproductor por defecto
+              <select class="form-input" name="defaultPlayer">
+                <option value="mpv" ${c.defaultPlayer === "mpv" ? "selected" : ""}>mpv</option>
+                <option value="vlc" ${c.defaultPlayer === "vlc" ? "selected" : ""}>VLC</option>
+              </select>
+            </label>
+            <label>Ruta mpv<input class="form-input" name="mpvPath" value="${escapeHtml(c.players?.mpv || "")}"></label>
+            <label>Ruta VLC<input class="form-input" name="vlcPath" value="${escapeHtml(c.players?.vlc || "")}"></label>
+            <label>Ruta ffmpeg<input class="form-input" name="ffmpegPath" value="${escapeHtml(c.ffmpeg || "")}"></label>
+            <label>Formato audio
+              <select class="form-input" name="audioFormat">
+                ${["opus", "mp3", "m4a"].map((fmt) => `<option value="${fmt}" ${c.audioFormat === fmt ? "selected" : ""}>${fmt}</option>`).join("")}
+              </select>
+            </label>
+            <label>Calidad reproducción
+              <select class="form-input" name="playbackQuality">
+                ${["best", "2160p", "1440p", "1080p", "720p", "480p", "360p"].map((q) => `<option value="${q}" ${playbackQuality === q ? "selected" : ""}>${q}</option>`).join("")}
+              </select>
+            </label>
+            <label>Límite búsqueda<input class="form-input" name="searchLimit" type="number" min="1" max="50" value="${escapeHtml(c.searchLimit || 12)}"></label>
+            <label>Navegador para cookies automáticas
+              <select class="form-input" name="cookiesBrowser">
+                ${["", "playzi", "dia", "zen", "firefox", "chrome", "edge", "brave", "chromium", "opera", "opera-gx", "vivaldi"].map((b) => {
+                  const labels = {
+                    "": "Ninguno",
+                    playzi: "Navegador predeterminado (automático)",
+                    dia: "Dia",
+                    zen: "Zen Browser",
+                    firefox: "Firefox",
+                    chrome: "Chrome",
+                    edge: "Edge",
+                    brave: "Brave",
+                    chromium: "Chromium",
+                    opera: "Opera",
+                    "opera-gx": "Opera GX",
+                    vivaldi: "Vivaldi",
+                  };
+                  return `<option value="${b}" ${(c.cookiesBrowser || "") === b ? "selected" : ""}>${labels[b] || b}</option>`;
+                }).join("")}
+              </select>
+            </label>
+            <label>Archivo cookies.txt (alternativo; carpeta cookies/ de Playzi)
+              <input class="form-input" name="cookiesFile" value="${escapeHtml(c.cookiesFile || "")}" placeholder="C:\\ruta\\cookies.txt">
+            </label>
+          </div>
+          <div class="config-toggles-grid">
+            <label class="config-toggle">
+              <input type="checkbox" name="volumeNormalization" ${c.volumeNormalization !== false ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Normalizar volumen (estilo YouTube)</div>
+                <div class="config-toggle-sub">Nivela automáticamente canciones y videos muy fuertes usando la referencia de sonoridad de YouTube (-14 LUFS) para mantener un volumen parejo.</div>
+              </div>
+            </label>
+            <label class="config-toggle">
+              <input type="checkbox" name="showShorts" ${c.showShorts ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Mostrar sección de YouTube Shorts</div>
+                <div class="config-toggle-sub">Por defecto los Shorts se ocultan y se separan de los videos normales. Activa esta opción para ver la sección de Shorts.</div>
+              </div>
+            </label>
+            <label class="config-toggle">
+              <input type="checkbox" name="minimizeToTray" ${c.minimizeToTray ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Minimizar a la bandeja del sistema al cerrar</div>
+                <div class="config-toggle-sub">Al cerrar la ventana, Playzi seguirá reproduciendo en segundo plano desde el icono de la bandeja (Tray).</div>
+              </div>
+            </label>
+            <label class="config-toggle">
+              <input type="checkbox" name="globalShortcutsEnabled" ${c.globalShortcutsEnabled !== false ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Atajos globales del sistema (Ctrl+Alt+Espacio / ← / →)</div>
+                <div class="config-toggle-sub">Permite pausar o cambiar de pista incluso cuando Playzi está minimizado o en segundo plano.</div>
+              </div>
+            </label>
+            <label class="config-toggle">
+              <input type="checkbox" name="hardwareAcceleration" ${c.hardwareAcceleration !== false ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Aceleración por hardware (GPU) para video</div>
+                <div class="config-toggle-sub">Prioriza la GPU (D3D11) para decodificar y renderizar video con menor uso de CPU. Requiere reiniciar Playzi al cambiar esta opción.</div>
+              </div>
+            </label>
+            <label class="config-toggle">
+              <input type="checkbox" name="dynamicAmbientLight" ${c.dynamicAmbientLight ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Modo Ambiente dinámico en video (muestreo de frames)</div>
+                <div class="config-toggle-sub">Actualiza el resplandor de fondo en tiempo real desde el video (5 fps). Desactivado por defecto para mantener el video en hardware overlay de GPU con 0% CPU extra.</div>
+              </div>
+            </label>
+          </div>
+          <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+              <span>Crossfade música (seg.):</span>
+              <input class="form-input" name="crossfadeSecs" type="number" min="0" max="12" value="${escapeHtml(c.crossfadeSecs ?? 0)}" style="width:76px">
+            </label>
+            <button class="btn btn-ghost btn-sm" type="button" data-eq-open="1">Abrir Ecualizador (10 bandas)</button>
+          </div>
+        </div>
+
+        <div class="config-side-stack">
+          <div class="config-panel">
+            <div class="config-card-hdr"><span class="section-title">SponsorBlock (YouTube)</span></div>
+            <label class="config-toggle" style="margin-bottom:10px">
+              <input type="checkbox" name="sponsorblockEnabled" ${c.sponsorblockEnabled !== false ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Saltar segmentos automáticamente</div>
+                <div class="config-toggle-sub">Omite patrocinios, intros, outros y partes sin música usando SponsorBlock (con opción de Deshacer).</div>
+              </div>
+            </label>
+            <div class="sb-cats-grid">
+              ${[
+                ["sponsor", "Patrocinios"],
+                ["selfpromo", "Autopromoción"],
+                ["interaction", "Recordatorios"],
+                ["intro", "Intros"],
+                ["outro", "Outros"],
+                ["music_offtopic", "Sin música"],
+              ].map(([cat, label]) => {
+                const activeCats = Array.isArray(c.sponsorblockCategories) ? c.sponsorblockCategories : ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
+                return `<label class="sb-cat-chip"><input type="checkbox" name="sbCat" value="${cat}" ${activeCats.includes(cat) ? "checked" : ""}><span>${label}</span></label>`;
+              }).join("")}
+            </div>
+          </div>
+          <div class="config-panel">
+            <div class="config-card-hdr"><span class="section-title">Caché de cola</span></div>
+            <div class="edit-config">
+              <label>Videos en cola a cachear
+                <input class="form-input" name="queuePrefetchCount" type="number" min="0" max="10" value="${escapeHtml(queuePrefetchCount)}">
+              </label>
+              <label>Inicio de caché (segundos)
+                <input class="form-input" name="queuePrefetchDelaySecs" type="number" min="0" max="600" value="${escapeHtml(queuePrefetchDelaySecs)}">
+              </label>
+            </div>
+            <div class="config-field-hint">
+              Precarga por adelantado las peticiones de los próximos videos en cola (0 para desactivar). Los videos añadidos a la cola durante la reproducción esperan 5 segundos antes de cachearse para evitar precargar elementos sumados por error.
+            </div>
+          </div>
+
+          <div class="config-panel">
+            <div class="config-card-hdr">
+              <span class="section-title">Integración con Discord</span>
+              <div style="display:flex;align-items:center;gap:8px">
+                ${(() => {
+                  const d = state.discord || {};
+                  if (!c.discordEnabled) return `<span class="party-pill">Desactivado</span>`;
+                  if (d.connected) {
+                    const label = d.globalName || d.username || "Conectado";
+                    return `<span class="party-pill party-pill--ok">Conectado: ${escapeHtml(label)}</span>`;
+                  }
+                  if (d.configured === false) return `<span class="party-pill party-pill--warn">No disponible</span>`;
+                  return `<span class="party-pill party-pill--warn">Desconectado</span>`;
+                })()}
+                <button class="btn btn-ghost" type="button" data-discord-reconnect="1" style="padding:4px 10px;font-size:.78rem">Reconectar</button>
+              </div>
+            </div>
+            ${state.discord?.lastError && c.discordEnabled ? `<div class="muted" style="font-size:.8rem;color:#fbbf24;margin-bottom:10px">${escapeHtml(state.discord.lastError)}</div>` : ""}
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <label class="config-toggle">
+                <input type="checkbox" name="discordEnabled" ${c.discordEnabled !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Activar integración con Discord (Rich Presence)</div>
+                  <div class="config-toggle-sub">Conecta Playzi con tu aplicación de escritorio de Discord para mostrar tu actividad y habilitar invitaciones.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="discordShowMedia" ${c.discordShowMedia !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Mostrar en el perfil lo que estás viendo o escuchando</div>
+                  <div class="config-toggle-sub">Muestra el título, canal/artista, miniatura y progreso de reproducción en tu perfil de Discord.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="discordShowParty" ${c.discordShowParty !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Mostrar sala activa y permitir invitaciones / solicitudes de unión</div>
+                  <div class="config-toggle-sub">Muestra que estás en una sala con tus amigos, habilita el botón de invitar (+) en Discord y permite recibir solicitudes de "Pedir unirse".</div>
+                </div>
+              </label>
+            </div>
+          </div>
+          <div class="config-panel">
+            <div class="config-card-hdr"><span class="section-title">Almacenamiento y caché</span></div>
+            <div id="storagePanelBody">${_storagePanelBodyHtml()}</div>
+          </div>
+        </div>
+
+        <div class="config-form-actions">
+          <button class="btn btn-primary" type="submit">Guardar configuración</button>
+        </div>
+      </form>
+    </div>
+  `;
+  if (!state.storageStats) {
+    refreshStorageStats(true);
+  }
+}
+
+// ── Watch view ────────────────────────────────────────────────────────────────
+
+export function videoCard(item) {
+  const id = escapeHtml(item.feedId || item.id || item.url);
+  const isPlaylist = _isRecommendedMix(item);
+  const isArtist = item.resultType === "artist";
+  const isAlbum = item.resultType === "album";
+  const channelName = item.sourceChannelName
+    || (item.sourceChannelId ? state.channels.find((c) => c.id === item.sourceChannelId)?.name : null)
+    || (item.channel !== "YouTube" ? item.channel : null)
+    || item.channel || "";
+
+  let channelBtn = "";
+  if (item.sourceChannelId) {
+    channelBtn = `<button class="btn btn-ghost" type="button" data-view-channel="${escapeHtml(item.sourceChannelId)}">Ver canal</button>`;
+  } else if (item.channelUrl) {
+    channelBtn = `<button class="btn btn-ghost" type="button" data-add-channel="${escapeHtml(item.channelUrl)}" data-add-channel-name="${escapeHtml(channelName)}" title="Suscribirse al canal">＋ Canal</button>`;
+  }
+
+  const resolvedChannelUrl = _resolveItemChannelUrl(item);
+  const channelNameHtml = _renderChannelMetaHtml(channelName, resolvedChannelUrl, !isPlaylist);
+
+  const isShort = _isShort(item);
+  const watchedPct = _getWatchedPercent(item);
+  return `
+    <article class="card${isShort ? " card--short" : ""}">
+      <div class="thumb">
+        ${item.thumbnail ? `<img ${thumbAttrs(item.thumbnail)}>` : ""}
+        ${item.membersOnly ? `<span class="badge-members" title="Video exclusivo para miembros del canal">★ Solo miembros</span>` : ""}
+        ${watchedPct >= 80 ? `<span class="badge-watched" title="Ya viste este video">Visto</span>` : ""}
+        <span class="duration">${escapeHtml(item.durationText || (isShort ? "Short" : "--:--"))}</span>
+        ${watchedPct > 0 ? `<div class="thumb-watched-bar" title="${watchedPct}% visto"><span class="thumb-watched-fill" style="width:${watchedPct}%"></span></div>` : ""}
+      </div>
+      <div class="card-body">
+        <div class="card-title">${escapeHtml(item.title)}</div>
+        <div class="meta"><span class="tag ${isShort ? "tag-short" : "tag-muted"}">${escapeHtml(isShort ? "Short" : sourceLabel(item.source || (String(item.url || "").includes("music.youtube.com") ? "music" : "youtube")))}</span> ${item.membersOnly ? `<span class="tag tag-members" title="Requiere membresía activa del canal en YouTube">Solo miembros</span> ` : ""}${channelNameHtml}${item.viewCount ? ` · ${Number(item.viewCount).toLocaleString()} vistas` : ""}</div>
+      </div>
+      <div class="card-actions">
+        ${(!isArtist && !isAlbum) ? `<button class="btn btn-primary" type="button" data-play-default data-id="${id}">▶ Reproducir</button>` : ""}
+        ${(isAlbum && item.url) ? `<button class="btn btn-primary" type="button" data-album-play="${escapeHtml(item.url)}">▶ Reproducir</button>` : ""}
+        ${isArtist ? `<button class="btn btn-ghost" type="button" data-open-artist="${escapeHtml(item.id || "")}" data-open-artist-name="${escapeHtml(item.title || "")}">Ver artista</button>` : ""}
+        ${isPlaylist ? `<button class="btn btn-ghost" type="button" data-import-result-playlist="${escapeHtml(item.url || "")}">Importar</button>` : ""}
+        ${isPlaylist ? `<button class="btn btn-ghost" type="button" data-download-playlist-url="${escapeHtml(item.url || "")}" data-download-playlist-title="${escapeHtml(item.title || "")}" data-download-playlist-mix="${_isMixUrlOrItem(item) ? "1" : ""}">Descargar</button>` : ""}
+        ${(!isPlaylist && !isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-download="video" data-id="${id}">Descargar</button>` : ""}
+        ${(!isPlaylist && !isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-download="audio" data-id="${id}">Audio</button>` : ""}
+        ${(!isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-add-to-queue data-id="${id}" title="Añadir al final de la cola">+ Cola</button>` : ""}
+        ${(!isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button"
+          data-add-to-playlist="${escapeHtml(item.url || item.feedId || '')}"
+          data-playlist-title="${escapeHtml(item.title || '')}"
+          data-playlist-thumb="${escapeHtml(item.thumbnail || '')}"
+          data-playlist-channel="${escapeHtml(typeof channelName === 'string' ? channelName : '')}"
+          data-playlist-duration="${escapeHtml(item.durationText || '')}">+ Lista</button>` : ""}
+        ${channelBtn}
+      </div>
+    </article>
+  `;
+}
+
+function resultLabel(item) {
+  if (item.source === "music") {
+    return ({
+      track: "YT Music - Cancion",
+      video: "YT Music - Video",
+      artist: "YT Music - Artista",
+      playlist: "YT Music - Playlist",
+      album: "YT Music - Album",
+    }[item.resultType] || "YT Music");
+  }
+  return sourceLabel(item.source || (String(item.url || "").includes("music.youtube.com") ? "music" : "youtube"));
+}
+
+export function libraryCard(item) {
+  return `
+    <article class="card">
+      <div class="thumb">
+        ${item.thumbnail ? `<img ${thumbAttrs(item.thumbnail)}>` : ""}
+        <span class="duration">${escapeHtml(item.durationText || item.format || "")}</span>
+      </div>
+      <div class="card-body">
+        <div class="card-title">${escapeHtml(item.title)}</div>
+        <div class="meta"><span class="tag">${escapeHtml(item.format || item.kind)}</span> ${escapeHtml(item.size || "")} ${item.collection ? ` · ${escapeHtml(item.collection)}` : ""}</div>
+      </div>
+      <div class="card-actions">
+        <button class="btn btn-primary" type="button" data-local-play-default data-path="${escapeHtml(item.path)}">▶ Reproducir</button>
+        ${item.mediaUrl && (/^(\/|https?:\/\/)/i.test(String(item.mediaUrl).trim())) ? `<a class="btn btn-ghost" href="${escapeHtml(item.mediaUrl)}" target="_blank" rel="noopener noreferrer">Navegador</a>` : ""}
+      </div>
+    </article>
+  `;
+}
+
+function downloadItem(item) {
+  const done = item.status === "done";
+  const failed = item.status === "error";
+  const cancelled = item.status === "cancelled";
+  const active = ["queued", "starting", "downloading", "processing"].includes(item.status);
+  const statusLabel = done ? "Listo" : failed ? "Error" : cancelled ? "Cancelado" : escapeHtml(item.status || "queued");
+  const membersErr = failed && _isMembersOnlyError(item.error);
+  return `
+    <div class="dl-item">
+      <div class="dl-header">
+        ${item.thumbnail ? `<img class="mini-thumb" ${thumbAttrs(item.thumbnail)}>` : `<div class="mini-thumb"></div>`}
+        <div class="dl-info">
+          <div class="dl-title">${escapeHtml(item.title)}</div>
+          <div class="meta">${escapeHtml(item.kind)}${item.quality ? ` · ${escapeHtml(item.quality)}` : ""} · ${escapeHtml(item.channel || "")}</div>
+        </div>
+        <div class="dl-status">${statusLabel}</div>
+      </div>
+      <div class="track"><div class="fill" style="width:${Number(item.progress || 0)}%"></div></div>
+      <div class="prog-labels"><span>${Math.round(item.progress || 0)}%</span><span>${escapeHtml(item.speed || "")} ${escapeHtml(item.eta || "")}</span></div>
+      ${failed ? (membersErr ? `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px"><span class="tag tag-members">★ Solo miembros</span><span>Este video es exclusivo para miembros del canal.</span></div>` : `<div class="error-text">${escapeHtml(item.error)}</div>`) : ""}
+      <div style="display:flex;gap:7px;margin-top:8px">
+        ${active ? `<button class="btn btn-ghost" type="button" data-cancel-download="${escapeHtml(item.id)}">Cancelar</button>` : ""}
+        ${(done || failed || cancelled) ? `<button class="btn btn-danger" type="button" data-delete-download="${escapeHtml(item.id)}">Eliminar</button>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+export function _renderPlaylistDetail(plId) {
+  const pl = state.playlists.find((p) => p.id === plId);
+  if (!pl) { renderCollections(); return; }
+  if (state.view !== "collections") setView("collections");
+  const root = $("#view-collections");
+  root.innerHTML = `
+    <div class="section-hdr">
+      <span class="section-title">▶ ${escapeHtml(pl.name)}</span>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <button class="btn btn-ghost" type="button" data-rename-playlist="${escapeHtml(pl.id)}" title="Cambiar nombre">✎ Renombrar</button>
+        <button class="btn btn-ghost" type="button" data-add-song-to-playlist="${escapeHtml(pl.id)}">＋ Agregar</button>
+        ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}">↺ Sync</button>` : ""}
+        <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" title="Descargar todas las canciones">⬇ Descargar</button>
+        <button class="btn btn-primary" type="button" data-play-playlist-id="${escapeHtml(pl.id)}">▶ Reproducir todo</button>
+        <button class="btn btn-ghost" type="button" data-action="render-collections">← Volver</button>
+      </div>
+    </div>
+    ${pl.items?.length ? `
+      <p class="meta" style="padding:4px 0 10px;font-size:11px">Arrastra ⠿ para reordenar · ${pl.items.length} canciones</p>
+      <div class="playlist-item-list" id="plDetailList">
+        ${pl.items.map((item, idx) => `
+          <div class="queue-item pl-draggable" draggable="true" data-drag-idx="${idx}" data-drag-pl="${escapeHtml(plId)}">
+            <span class="drag-handle" title="Arrastrar para reordenar">⠿</span>
+            <span class="queue-idx">${idx + 1}</span>
+            ${item.thumbnail ? `<img class="queue-thumb" src="${escapeHtml(thumbSrc(item.thumbnail))}" alt="" loading="lazy">` : `<div class="queue-thumb"></div>`}
+            <div class="queue-info">
+              <div class="queue-title">${escapeHtml(item.title || item.url)}</div>
+              <div class="queue-meta">${escapeHtml(item.channel || "")}${item.durationText ? ` · ${escapeHtml(item.durationText)}` : ""}</div>
+            </div>
+            <button class="btn btn-ghost" type="button" style="padding:3px 8px;font-size:11px;flex-shrink:0"
+              data-remove-from-playlist="${escapeHtml(plId)}"
+              data-remove-item-url="${escapeHtml(item.url || '')}">✕</button>
+          </div>
+        `).join("")}
+      </div>
+    ` : `<p class="meta" style="padding:12px 0">Playlist vacía. Usa ＋ Agregar para añadir canciones.</p>`}
+  `;
+  _bindPlaylistDnD(plId);
+}
+
+function _bindPlaylistDnD(plId) {
+  const list = document.getElementById("plDetailList");
+  if (!list) return;
+  list.querySelectorAll(".pl-draggable").forEach((row) => {
+    row.addEventListener("dragstart", (ev) => {
+      _dragSrc = Number(row.dataset.dragIdx);
+      ev.dataTransfer.effectAllowed = "move";
+      row.classList.add("dragging");
+    });
+    row.addEventListener("dragend", () => {
+      row.classList.remove("dragging");
+      list.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+    });
+    row.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+      list.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+      if (_dragSrc !== null && Number(row.dataset.dragIdx) !== _dragSrc) row.classList.add("drag-over");
+    });
+    row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
+    row.addEventListener("drop", async (ev) => {
+      ev.preventDefault();
+      row.classList.remove("drag-over");
+      const destIdx = Number(row.dataset.dragIdx);
+      if (_dragSrc === null || _dragSrc === destIdx) { _dragSrc = null; return; }
+      const pl = state.playlists.find((p) => p.id === plId);
+      if (!pl) { _dragSrc = null; return; }
+      const items = [...pl.items];
+      const [moved] = items.splice(_dragSrc, 1);
+      items.splice(destIdx, 0, moved);
+      pl.items = items;
+      _dragSrc = null;
+      _renderPlaylistDetail(plId);
+      try {
+        await api.post(`/api/playlists/${plId}/items/reorder`, { urls: items.map((i) => i.url) });
+        await refreshSection("playlists", "/api/playlists");
+        _renderPlaylistDetail(plId);
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  });
+}

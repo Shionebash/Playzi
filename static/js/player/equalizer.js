@@ -1,0 +1,272 @@
+import { api } from "../api.js";
+import { $, state } from "../state.js";
+import { escapeHtml, toast } from "../utils.js";
+
+const _EQ_STORAGE_KEY = "playzi-eq-v1";
+
+export const EQ_BANDS = [
+  { freq: 32,    label: "32",  type: "lowshelf" },
+  { freq: 64,    label: "64",  type: "peaking" },
+  { freq: 125,   label: "125", type: "peaking" },
+  { freq: 250,   label: "250", type: "peaking" },
+  { freq: 500,   label: "500", type: "peaking" },
+  { freq: 1000,  label: "1k",  type: "peaking" },
+  { freq: 2000,  label: "2k",  type: "peaking" },
+  { freq: 4000,  label: "4k",  type: "peaking" },
+  { freq: 8000,  label: "8k",  type: "peaking" },
+  { freq: 16000, label: "16k", type: "highshelf" },
+];
+
+export const EQ_PRESETS = {
+  flat:       { label: "Plano (Flat)",  gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  bass_boost: { label: "Bass Boost",    gains: [6, 5, 4, 2, 0, 0, 0, 1, 2, 2] },
+  vocal:      { label: "Vocal",         gains: [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1] },
+  rock:       { label: "Rock",          gains: [4, 3, 1, -1, -2, 0, 2, 3, 4, 4] },
+  pop:        { label: "Pop",           gains: [-1, 1, 3, 4, 3, 0, -1, 1, 2, 2] },
+  electronic: { label: "Electrónica",   gains: [5, 4, 2, 0, -1, 1, 2, 4, 5, 4] },
+  acoustic:   { label: "Acústico",      gains: [2, 2, 1, 0, 1, 2, 3, 3, 2, 1] },
+  late_night: { label: "Noche suave",   gains: [-3, -2, 0, 1, 2, 2, 1, 0, -2, -3] },
+};
+
+const _activeEqChains = new Set();
+
+function _clampDb(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-12, Math.min(12, Math.round(n * 2) / 2));
+}
+
+function _loadEqState() {
+  try {
+    const raw = localStorage.getItem(_EQ_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const gains = Array.isArray(parsed.gains) && parsed.gains.length === EQ_BANDS.length
+        ? parsed.gains.map(_clampDb)
+        : EQ_PRESETS.flat.gains.slice();
+      return {
+        enabled: Boolean(parsed.enabled),
+        preset: typeof parsed.preset === "string" ? parsed.preset : "flat",
+        gains,
+      };
+    }
+  } catch (_) {}
+  return { enabled: false, preset: "flat", gains: EQ_PRESETS.flat.gains.slice() };
+}
+
+const _eqState = _loadEqState();
+
+function _saveEqState() {
+  try {
+    localStorage.setItem(_EQ_STORAGE_KEY, JSON.stringify(_eqState));
+  } catch (_) {}
+}
+
+export function getEqState() {
+  return {
+    enabled: _eqState.enabled,
+    preset: _eqState.preset,
+    gains: _eqState.gains.slice(),
+  };
+}
+
+export function isEqEnabled() {
+  return Boolean(_eqState.enabled);
+}
+
+export function createEqFilterChain(ctx) {
+  const filters = EQ_BANDS.map((band, idx) => {
+    const node = ctx.createBiquadFilter();
+    node.type = band.type;
+    node.frequency.value = band.freq;
+    if (band.type === "peaking") node.Q.value = 1.4;
+    node.gain.value = _eqState.enabled ? _eqState.gains[idx] : 0;
+    return node;
+  });
+  for (let i = 0; i < filters.length - 1; i++) {
+    filters[i].connect(filters[i + 1]);
+  }
+  const entry = { ctx, filters };
+  _activeEqChains.add(entry);
+  return { input: filters[0], output: filters[filters.length - 1], filters };
+}
+
+export function applyEqToAllGraphs() {
+  for (const entry of _activeEqChains) {
+    if (!entry.ctx || entry.ctx.state === "closed") {
+      _activeEqChains.delete(entry);
+      continue;
+    }
+    const now = entry.ctx.currentTime;
+    entry.filters.forEach((f, idx) => {
+      const target = _eqState.enabled ? _eqState.gains[idx] : 0;
+      try {
+        f.gain.setTargetAtTime(target, now, 0.02);
+      } catch (_) {
+        f.gain.value = target;
+      }
+    });
+  }
+  document.querySelectorAll("[data-eq-open]").forEach((btn) => {
+    btn.classList.toggle("btn-player-ctrl-on", _eqState.enabled);
+    btn.setAttribute("aria-pressed", _eqState.enabled ? "true" : "false");
+  });
+}
+
+export function setEqEnabled(enabled) {
+  _eqState.enabled = Boolean(enabled);
+  _saveEqState();
+  applyEqToAllGraphs();
+}
+
+export function setEqPreset(presetKey) {
+  const preset = EQ_PRESETS[presetKey];
+  if (!preset) return;
+  _eqState.preset = presetKey;
+  _eqState.gains = preset.gains.slice();
+  _eqState.enabled = presetKey !== "flat" ? true : _eqState.enabled;
+  _saveEqState();
+  applyEqToAllGraphs();
+}
+
+export function setEqBandGain(index, db) {
+  if (index < 0 || index >= EQ_BANDS.length) return;
+  _eqState.gains[index] = _clampDb(db);
+  _eqState.preset = "custom";
+  _eqState.enabled = true;
+  _saveEqState();
+  applyEqToAllGraphs();
+}
+
+export function openEqualizerModal() {
+  const root = $("#modalRoot");
+  if (!root) return;
+  const crossfade = Number(state.config?.crossfadeSecs || 0);
+  const normOn = state.config?.volumeNormalization !== false;
+  const curDb = state.player.currentLoudnessDb;
+  const normLabel = !normOn
+    ? "Desactivada"
+    : (Number.isFinite(Number(curDb)) ? `Activa (${Number(curDb) > 0 ? "-" : "+"}${Math.abs(Number(curDb)).toFixed(1)} dB ref.)` : "Activa (-14 LUFS)");
+
+  const renderInner = () => {
+    const presetOptions = Object.entries(EQ_PRESETS)
+      .map(([k, v]) => `<option value="${k}" ${_eqState.preset === k ? "selected" : ""}>${escapeHtml(v.label)}</option>`)
+      .join("") + `<option value="custom" ${_eqState.preset === "custom" ? "selected" : ""}>Personalizado</option>`;
+
+    return `
+      <div class="modal-backdrop" id="eqModal">
+        <div class="modal" style="max-width:620px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
+            <h3 style="margin:0">Audio avanzado y Ecualizador</h3>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+              <input type="checkbox" id="eqEnabledToggle" ${_eqState.enabled ? "checked" : ""}>
+              <span>Activar EQ</span>
+            </label>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap">
+            <label style="font-size:13px;color:var(--tx2)">Preset:</label>
+            <select class="form-input" id="eqPresetSelect" style="width:auto;min-width:170px">${presetOptions}</select>
+            <button class="btn btn-ghost btn-sm" type="button" id="eqResetBtn">Restablecer</button>
+          </div>
+
+          <div class="eq-bands-grid">
+            ${EQ_BANDS.map((b, i) => `
+              <div class="eq-band-col">
+                <span class="eq-val" data-eq-val="${i}">${_eqState.gains[i] > 0 ? "+" : ""}${_eqState.gains[i]}</span>
+                <input class="eq-slider" type="range" min="-12" max="12" step="0.5" value="${_eqState.gains[i]}" data-eq-band="${i}" orient="vertical" aria-label="${b.label} Hz">
+                <span class="eq-freq">${b.label}</span>
+              </div>
+            `).join("")}
+          </div>
+
+          <div class="eq-extra-box">
+            <div class="eq-extra-row">
+              <div>
+                <div style="font-weight:600;font-size:13px">Crossfade entre canciones (Música)</div>
+                <div class="meta">Transición suave al final de cada pista (0 = desactivado).</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px">
+                <input type="range" id="eqCrossfadeRange" min="0" max="12" step="1" value="${crossfade}" style="width:110px">
+                <span id="eqCrossfadeVal" class="meta" style="min-width:34px;text-align:right">${crossfade}s</span>
+              </div>
+            </div>
+            <div class="eq-extra-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+              <div>
+                <div style="font-weight:600;font-size:13px">Normalización de volumen</div>
+                <div class="meta">${escapeHtml(normLabel)}</div>
+              </div>
+              <span class="party-pill ${normOn ? "party-pill--ok" : ""}">${normOn ? "ON" : "OFF"}</span>
+            </div>
+          </div>
+
+          <div class="modal-actions" style="margin-top:16px">
+            <button class="btn btn-primary" type="button" id="eqCloseBtn">Listo</button>
+          </div>
+        </div>
+      </div>`;
+  };
+
+  root.innerHTML = renderInner();
+  const close = () => { root.innerHTML = ""; };
+  $("#eqCloseBtn").onclick = close;
+  $("#eqModal").onclick = (ev) => { if (ev.target.id === "eqModal") close(); };
+
+  $("#eqEnabledToggle").onchange = (ev) => {
+    setEqEnabled(ev.target.checked);
+  };
+  $("#eqPresetSelect").onchange = (ev) => {
+    const val = ev.target.value;
+    if (val !== "custom") {
+      setEqPreset(val);
+      $("#eqEnabledToggle").checked = _eqState.enabled;
+      root.querySelectorAll("[data-eq-band]").forEach((inp) => {
+        const idx = Number(inp.dataset.eqBand);
+        inp.value = String(_eqState.gains[idx]);
+        const lbl = root.querySelector(`[data-eq-val="${idx}"]`);
+        if (lbl) lbl.textContent = `${_eqState.gains[idx] > 0 ? "+" : ""}${_eqState.gains[idx]}`;
+      });
+    }
+  };
+  $("#eqResetBtn").onclick = () => {
+    setEqPreset("flat");
+    setEqEnabled(false);
+    $("#eqEnabledToggle").checked = false;
+    $("#eqPresetSelect").value = "flat";
+    root.querySelectorAll("[data-eq-band]").forEach((inp) => {
+      const idx = Number(inp.dataset.eqBand);
+      inp.value = "0";
+      const lbl = root.querySelector(`[data-eq-val="${idx}"]`);
+      if (lbl) lbl.textContent = "0";
+    });
+  };
+  root.querySelectorAll("[data-eq-band]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const idx = Number(inp.dataset.eqBand);
+      const val = Number(inp.value);
+      setEqBandGain(idx, val);
+      $("#eqEnabledToggle").checked = true;
+      $("#eqPresetSelect").value = "custom";
+      const lbl = root.querySelector(`[data-eq-val="${idx}"]`);
+      if (lbl) lbl.textContent = `${val > 0 ? "+" : ""}${val}`;
+    });
+  });
+
+  const cfRange = $("#eqCrossfadeRange");
+  const cfVal = $("#eqCrossfadeVal");
+  if (cfRange) {
+    cfRange.addEventListener("input", () => {
+      if (cfVal) cfVal.textContent = `${cfRange.value}s`;
+    });
+    cfRange.addEventListener("change", async () => {
+      const secs = Number(cfRange.value) || 0;
+      try {
+        const updated = await api.post("/api/config", { crossfadeSecs: secs });
+        state.config = updated;
+        toast(secs > 0 ? `Crossfade ajustado a ${secs}s.` : "Crossfade desactivado.");
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
+}

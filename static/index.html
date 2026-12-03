@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <script src="/static/playzi-theme-init.js"></script>
   <link rel="stylesheet" href="/static/vendor/video-js.min.css">
-  <link rel="stylesheet" href="/static/styles.css?v=17">
+  <link rel="stylesheet" href="/static/styles.css?v=20">
 </head>
 <body>
   <canvas id="ambientBackdrop" class="ambient-backdrop" width="32" height="18" aria-hidden="true"></canvas>
@@ -45,10 +45,19 @@
           <button type="button" id="clearSearch" class="icon-btn" title="Limpiar">×</button>
         </div>
         <button type="button" id="directPlay" class="btn btn-primary">▶ Reproducir</button>
+        <button type="button" id="offlineToggleBtn" class="btn btn-ghost" title="Modo Offline: reproduce y busca solo contenido descargado">Offline</button>
+        <button type="button" id="cmdPaletteBtn" class="btn btn-ghost" title="Paleta de comandos (Ctrl+K)">⌘K</button>
         <button type="button" class="btn btn-ghost" data-party-action="open-view" title="Hostear o unirse a una sesión compartida">◈ Sesión</button>
       </header>
 
       <section class="content">
+        <div id="offlineBanner" class="offline-banner hidden">
+          <span><strong>Modo Offline activo</strong> — Mostrando y reproduciendo solo contenido descargado.</span>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-primary btn-sm" data-play-offline-all="1">▶ Reproducir descargados</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="offlineExitBtn">Salir de Offline</button>
+          </div>
+        </div>
         <div id="view-home" class="view"></div>
         <div id="view-search" class="view hidden"></div>
         <div id="view-watch" class="view hidden"></div>
@@ -72,6 +81,6 @@
   <div id="playerRoot"></div>
   <div id="toast" class="toast hidden"></div>
   <script defer src="/static/vendor/video.min.js"></script>
-  <script defer src="/static/app.js?v=17"></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

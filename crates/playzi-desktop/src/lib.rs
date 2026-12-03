@@ -1,6 +1,8 @@
 pub mod commands;
+pub mod deeplink;
 pub mod media_controls;
 pub mod runtime;
+pub mod tray;
 pub mod updater;
 
 use std::time::Duration;
@@ -14,6 +16,20 @@ use crate::updater::DesktopUpdater;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let root = resolve_playzi_root();
+    let startup_deeplink = deeplink::extract_deeplink_from_args();
+    if let Some(ref raw_url) = startup_deeplink
+        && deeplink::try_forward_to_running_instance(&root, raw_url)
+    {
+        return;
+    }
+    let initial_deeplink = startup_deeplink
+        .as_deref()
+        .and_then(deeplink::parse_playzi_deeplink);
+    let root_for_deeplink = root.clone();
+
+    let initial_cfg = playzi_core::config::AppConfig::load_from_root(&root);
+    configure_webview_gpu_args(initial_cfg.hardware_acceleration);
+
     let app_runtime = AppRuntime::initialize(root).expect("failed to initialize Playzi core runtime");
     let desktop_updater = DesktopUpdater::new();
     let thumbs_for_proto = app_runtime.thumbs.clone();
@@ -22,8 +38,11 @@ pub fn run() {
         .expect("failed to initialize stream proxy HTTP client");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_runtime.clone())
         .manage(desktop_updater.clone())
+        .manage(tray::PipWindowState::default())
+        .manage(deeplink::PendingDeepLink::new(initial_deeplink))
         .register_asynchronous_uri_scheme_protocol("playzi-thumb", move |_ctx, request, responder| {
             let thumbs = thumbs_for_proto.clone();
             let req_uri = request.uri().to_string();
@@ -594,7 +613,7 @@ pub fn run() {
                 }
             });
         })
-        .setup(|app| {
+        .setup(move |app| {
             let runtime = app.state::<AppRuntime>().inner().clone();
 
             // Start periodic background auto-sync scheduler inside Tauri's Tokio runtime
@@ -849,6 +868,16 @@ pub fn run() {
                 }
             });
 
+            // Register playzi:// URI scheme and start loopback deep-link listener
+            tauri::async_runtime::spawn_blocking(deeplink::register_playzi_uri_scheme);
+            deeplink::start_deeplink_listener(root_for_deeplink.clone(), app.handle().clone());
+
+            // System Tray + Global Media Shortcuts
+            if let Err(err) = tray::setup_tray(app) {
+                eprintln!("[playzi-tray] init skipped: {err}");
+            }
+            tray::setup_global_shortcuts(app);
+
             // Automatic background release check & self-update on startup
             let disable_auto_update = std::env::var("PLAYZI_DISABLE_AUTO_UPDATE")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -868,24 +897,15 @@ pub fn run() {
             if window.label() == "main"
                 && let tauri::WindowEvent::CloseRequested { api, .. } = event
             {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                static CLOSING: AtomicBool = AtomicBool::new(false);
-                if !CLOSING.swap(true, Ordering::SeqCst) {
+                let app_handle = window.app_handle().clone();
+                let runtime = app_handle.state::<AppRuntime>().inner().clone();
+                if runtime.config.snapshot().minimize_to_tray && !tray::is_force_quitting() {
                     api.prevent_close();
-                    let app_handle = window.app_handle().clone();
-                    let win = window.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let runtime = app_handle.state::<AppRuntime>().inner().clone();
-                        let _ = tokio::time::timeout(Duration::from_secs(3), async {
-                            runtime.player.shutdown().await;
-                            runtime.discord.shutdown().await;
-                            runtime.party.leave_or_stop().await;
-                            runtime.social.shutdown_notify().await;
-                        })
-                        .await;
-                        let _ = win.destroy();
-                    });
+                    let _ = window.hide();
+                    return;
                 }
+                api.prevent_close();
+                tray::request_graceful_quit(app_handle);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -897,8 +917,10 @@ pub fn run() {
             commands::player_status,
             commands::player_control,
             commands::get_main_window_hwnd,
+            commands::set_pip_mode,
             commands::get_update_status,
             commands::check_for_updates,
+            commands::take_pending_deeplink,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Playzi desktop application");
@@ -912,5 +934,81 @@ fn allowed_webview_origin() -> &'static str {
     #[cfg(not(windows))]
     {
         "tauri://localhost"
+    }
+}
+
+const WEBVIEW_GPU_ENABLE_FLAGS: &[&str] = &[
+    "--ignore-gpu-blocklist",
+    "--enable-gpu-rasterization",
+    "--enable-zero-copy",
+    "--use-angle=d3d11",
+    "--enable-accelerated-video-decode",
+];
+
+const WEBVIEW_GPU_DISABLE_FLAGS: &[&str] = &[
+    "--disable-accelerated-video-decode",
+    "--disable-gpu-rasterization",
+];
+
+fn merge_webview_gpu_args(existing: &str, enable_gpu: bool) -> String {
+    let mut parts: Vec<String> = existing
+        .split_whitespace()
+        .map(ToString::to_string)
+        .collect();
+    let flags = if enable_gpu {
+        WEBVIEW_GPU_ENABLE_FLAGS
+    } else {
+        WEBVIEW_GPU_DISABLE_FLAGS
+    };
+    for &flag in flags {
+        let key = flag.split('=').next().unwrap_or(flag);
+        let already_set = parts
+            .iter()
+            .any(|p| p == flag || p.split('=').next() == Some(key));
+        if !already_set {
+            parts.push(flag.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
+#[cfg(windows)]
+fn configure_webview_gpu_args(enable_gpu: bool) {
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let merged = merge_webview_gpu_args(&existing, enable_gpu);
+    // SAFETY: Called once at the very start of `run()` before Tauri or Tokio spawns worker threads.
+    unsafe {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_webview_gpu_args(_enable_gpu: bool) {}
+
+#[cfg(test)]
+mod gpu_args_tests {
+    use super::merge_webview_gpu_args;
+
+    #[test]
+    fn enables_gpu_flags_by_default_without_duplicates() {
+        let args = merge_webview_gpu_args("", true);
+        assert!(args.contains("--ignore-gpu-blocklist"));
+        assert!(args.contains("--enable-gpu-rasterization"));
+        assert!(args.contains("--enable-zero-copy"));
+        assert!(args.contains("--use-angle=d3d11"));
+        assert!(args.contains("--enable-accelerated-video-decode"));
+
+        let preserved = merge_webview_gpu_args("--use-angle=gl --custom-flag", true);
+        assert!(preserved.contains("--use-angle=gl"));
+        assert!(!preserved.contains("--use-angle=d3d11"));
+        assert!(preserved.contains("--custom-flag"));
+    }
+
+    #[test]
+    fn disables_gpu_flags_when_opted_out() {
+        let args = merge_webview_gpu_args("", false);
+        assert!(args.contains("--disable-accelerated-video-decode"));
+        assert!(args.contains("--disable-gpu-rasterization"));
+        assert!(!args.contains("--ignore-gpu-blocklist"));
     }
 }

@@ -1,0 +1,342 @@
+import { _autoTriggerMusicSync, _enrichMusicRecomDurationsIfNeeded, renderAuthStatus } from "./auth.js";
+import { _ensurePartyViewPolling, _syncPartyViewNow, _updatePartyBadge, renderParty } from "./party.js";
+import { _getVideoMediaEl } from "./player/audio.js";
+import { _destroyPlayer } from "./player/engine.js";
+import { _hideMiniPlayer, _showMiniPlayer, renderWatch } from "./player/watch_ui.js";
+import {
+  $,
+  $$,
+  MOON_SVG,
+  PLAYER_ICONS,
+  SUN_SVG,
+  state,
+} from "./state.js";
+import { _shortsEnabled, escapeHtml, thumbSrc } from "./utils.js";
+import { renderArtistView, renderChannelView, renderChannels } from "./views/channels.js";
+import { renderHome, renderRecom, renderSearch, renderShorts } from "./views/home.js";
+import {
+  renderCollections,
+  renderConfig,
+  renderDownloads,
+  renderHistory,
+  renderLibrary,
+  renderMusic,
+} from "./views/library.js";
+
+export function applyShortsVisibility() {
+  const enabled = _shortsEnabled();
+  const navBtn = $("#navShorts");
+  if (navBtn) navBtn.classList.toggle("hidden", !enabled);
+  if (!enabled && state.view === "shorts") {
+    setView("home");
+  }
+}
+
+export function setView(view) {
+  if (view === "shorts" && !_shortsEnabled()) {
+    view = "home";
+  }
+  if (state.view === "watch" && view !== "watch") {
+    if (state.player.current) {
+      // keep player alive — show mini player
+      _showMiniPlayer();
+    } else {
+      _destroyPlayer();
+      $("#view-watch").innerHTML = "";
+    }
+  }
+  if (view === "watch") _hideMiniPlayer();
+  state.view = view;
+  $$(".view").forEach((el) => el.classList.add("hidden"));
+  $(`#view-${view}`).classList.remove("hidden");
+  $$(".nav-item[data-view]").forEach((el) => el.classList.toggle("active", el.dataset.view === view));
+  render();
+  _syncAmbientState();
+  _ensurePartyViewPolling();
+  if (view === "party") {
+    _syncPartyViewNow();
+  }
+  if (view === "music") _autoTriggerMusicSync();
+  if (view === "recom" || view === "music") _enrichMusicRecomDurationsIfNeeded();
+}
+
+export function applySidebarState() {
+  document.body.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+  const toggleBtn = $("#sidebarToggle");
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", String(!state.sidebarCollapsed));
+    toggleBtn.title = state.sidebarCollapsed ? "Expandir barra lateral" : "Colapsar barra lateral";
+  }
+}
+
+export function toggleSidebar() {
+  state.sidebarCollapsed = !state.sidebarCollapsed;
+  localStorage.setItem("playzi-sidebar-collapsed", state.sidebarCollapsed ? "1" : "0");
+  applySidebarState();
+}
+
+// ── Low-power Ambient Light Engine (32x18 video @ 5fps, 0-CPU static draw for music) ──
+export const _ambient = {
+  timer: null,
+  corsBlocked: false,
+  hasDrawnFrame: false,
+  fallbackThumbKey: "",
+};
+
+function _ambientPrefersReducedMotion() {
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+function _ambientIsEnabled() {
+  return Boolean(state.player.ambientLight) && !_ambientPrefersReducedMotion();
+}
+
+function _ambientUsesDynamicVideo() {
+  return Boolean(state.config?.dynamicAmbientLight);
+}
+
+function _ambientHiddenByVideoPip() {
+  const useMusicLayout = state.player.sourceContext === "music" || state.player.audioOnly;
+  return Boolean(state.player.pipMode && !useMusicLayout);
+}
+
+function _ambientCanvasEl() {
+  return document.getElementById("ambientBackdrop");
+}
+
+function _ambientSetActive(active) {
+  const canvas = _ambientCanvasEl();
+  if (canvas) canvas.classList.toggle("is-active", Boolean(active));
+  document.body.classList.toggle("ambient-active", Boolean(active));
+}
+
+export function _ambientClear() {
+  const canvas = _ambientCanvasEl();
+  _ambientSetActive(false);
+  if (canvas) {
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }
+  _ambient.hasDrawnFrame = false;
+  _ambient.fallbackThumbKey = "";
+}
+
+export function _ambientStop() {
+  if (_ambient.timer) {
+    clearInterval(_ambient.timer);
+    _ambient.timer = null;
+  }
+}
+
+export function _ambientDrawImage(img) {
+  const canvas = _ambientCanvasEl();
+  if (!canvas) return;
+  if (!_ambientIsEnabled() || !img || !img.complete || img.naturalWidth === 0) {
+    _ambientSetActive(false);
+    return;
+  }
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) return;
+  try {
+    ctx.globalAlpha = 1;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    _ambient.hasDrawnFrame = true;
+    _ambientSetActive(true);
+  } catch (_) {
+    _ambientSetActive(false);
+  }
+}
+
+export function _ambientDrawStaticThumb(url) {
+  const canvas = _ambientCanvasEl();
+  if (!canvas || !_ambientIsEnabled() || !url) return;
+  const src = thumbSrc(url, false);
+  if (!src || _ambient.fallbackThumbKey === src) {
+    if (_ambient.hasDrawnFrame) _ambientSetActive(true);
+    return;
+  }
+  _ambient.fallbackThumbKey = src;
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    if (_ambient.fallbackThumbKey === src && _ambientIsEnabled()) {
+      _ambientDrawImage(img);
+    }
+  };
+  img.src = src;
+}
+
+export function _ambientTickVideo(immediate = false) {
+  const canvas = _ambientCanvasEl();
+  if (!canvas || !_ambientIsEnabled() || _ambientHiddenByVideoPip() || !state.player.current) {
+    _ambientStop();
+    _ambientSetActive(false);
+    return;
+  }
+  if (document.hidden || document.fullscreenElement || state.player.native?.active) {
+    _ambientStop();
+    return;
+  }
+  if (!_ambientUsesDynamicVideo()) {
+    _ambientStop();
+    if (state.player.current?.thumbnail) _ambientDrawStaticThumb(state.player.current.thumbnail);
+    return;
+  }
+  const player = state.player.vjs;
+  const video = player && !player.isDisposed() ? _getVideoMediaEl(player) : document.getElementById("webPlayerVideo");
+  if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+  if (_ambient.corsBlocked) {
+    _ambientStop();
+    _ambientDrawStaticThumb(state.player.current?.thumbnail);
+    return;
+  }
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) return;
+  try {
+    ctx.globalAlpha = (immediate || !_ambient.hasDrawnFrame) ? 1 : 0.22;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    _ambient.hasDrawnFrame = true;
+    _ambientSetActive(true);
+  } catch (_) {
+    // Graceful fallback to static thumbnail if stream host blocks canvas read
+    _ambient.corsBlocked = true;
+    _ambientStop();
+    _ambientDrawStaticThumb(state.player.current?.thumbnail);
+  }
+}
+
+export function _syncAmbientState() {
+  const canvas = _ambientCanvasEl();
+  if (!canvas || !state.player.current) {
+    _ambientStop();
+    _ambientSetActive(false);
+    return;
+  }
+  if (!_ambientIsEnabled() || _ambientHiddenByVideoPip()) {
+    _ambientStop();
+    _ambientSetActive(false);
+    return;
+  }
+  if (document.hidden || document.fullscreenElement || state.player.native?.active) {
+    _ambientStop();
+    return;
+  }
+  const useMusicLayout = state.player.sourceContext === "music" || state.player.audioOnly;
+  if (useMusicLayout) {
+    _ambientStop();
+    const artEl = document.getElementById("musicArt");
+    if (artEl && artEl.style.display !== "none" && artEl.complete && artEl.naturalWidth > 0) {
+      _ambientDrawImage(artEl);
+    } else if (state.player.current?.thumbnail) {
+      _ambientDrawStaticThumb(state.player.current.thumbnail);
+    }
+    return;
+  }
+  if (!_ambientUsesDynamicVideo()) {
+    _ambientStop();
+    if (state.player.current?.thumbnail) {
+      _ambientDrawStaticThumb(state.player.current.thumbnail);
+    }
+    return;
+  }
+  _ambient.fallbackThumbKey = "";
+  const player = state.player.vjs;
+  const video = player && !player.isDisposed() ? _getVideoMediaEl(player) : document.getElementById("webPlayerVideo");
+  if (!video) {
+    _ambientStop();
+    if (state.player.current?.thumbnail) _ambientDrawStaticThumb(state.player.current.thumbnail);
+    return;
+  }
+  if (_ambient.corsBlocked) {
+    _ambientStop();
+    _ambientDrawStaticThumb(state.player.current?.thumbnail);
+    return;
+  }
+  if (video.readyState >= 2 && video.videoWidth > 0) {
+    _ambientTickVideo(!_ambient.hasDrawnFrame);
+  } else if (state.player.current?.thumbnail) {
+    _ambientDrawStaticThumb(state.player.current.thumbnail);
+  }
+  if (!video.paused && !video.ended) {
+    if (!_ambient.timer) {
+      _ambient.timer = setInterval(() => _ambientTickVideo(false), 200);
+    }
+  } else {
+    _ambientStop();
+  }
+}
+
+export function toggleAmbientLight() {
+  state.player.ambientLight = !state.player.ambientLight;
+  localStorage.setItem("playzi-ambient-light", state.player.ambientLight ? "1" : "0");
+  document.querySelectorAll("#toggleAmbientLight").forEach((btn) => {
+    btn.classList.toggle("btn-player-ctrl-on", state.player.ambientLight);
+    btn.setAttribute("aria-pressed", state.player.ambientLight ? "true" : "false");
+    btn.title = state.player.ambientLight ? "Modo ambiente: activo" : "Modo ambiente: inactivo";
+  });
+  _syncAmbientState();
+}
+
+document.addEventListener("visibilitychange", _syncAmbientState);
+
+document.addEventListener("fullscreenchange", _syncAmbientState);
+
+export function _volIconSvg(vol, muted = false, size = 18) {
+  if (muted || vol <= 0) return PLAYER_ICONS.volMute(size);
+  if (vol < 0.5) return PLAYER_ICONS.volLow(size);
+  return PLAYER_ICONS.volHigh(size);
+}
+
+export function updateThemeBtn() {
+  const el = $("#themeIcon");
+  if (el) el.innerHTML = state.theme === "dark" ? MOON_SVG : SUN_SVG;
+}
+
+export function setTheme(t) {
+  state.theme = t;
+  document.documentElement.dataset.theme = t;
+  localStorage.setItem("playzi-theme", t);
+  updateThemeBtn();
+  if (state.view === "config") renderConfig();
+}
+
+export function render() {
+  $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length || "";
+  _updatePartyBadge();
+  applyShortsVisibility();
+  renderAuthStatus();
+  if (state.view === "home") renderHome();
+  if (state.view === "search") renderSearch();
+  if (state.view === "recom") renderRecom();
+  if (state.view === "shorts") renderShorts();
+  if (state.view === "channels") renderChannels();
+  if (state.view === "library") renderLibrary();
+  if (state.view === "music") renderMusic();
+  if (state.view === "collections") renderCollections();
+  if (state.view === "downloads") renderDownloads();
+  if (state.view === "history") renderHistory();
+  if (state.view === "party") renderParty();
+  if (state.view === "config") renderConfig();
+  if (state.view === "watch") renderWatch();
+  if (state.view === "channel") renderChannelView();
+  if (state.view === "artist") renderArtistView();
+}
+
+export function syncNotice(section) {
+  const status = state.syncStatus || {};
+  const sectionStatus = status.sections?.[section] || {};
+  if (status.running && status.section === section) {
+    return `<div class="url-banner" style="margin-bottom:16px"><strong>...</strong><div style="min-width:0;flex:1"><div class="url-banner-title">Actualizando automáticamente</div><div class="url-banner-sub">Playzi está sincronizando esta sección.</div></div></div>`;
+  }
+  const warning = sectionStatus.warning || (status.section === section ? status.warning : "");
+  if (warning) {
+    return `<div class="url-banner" style="margin-bottom:16px"><strong>!</strong><div style="min-width:0;flex:1"><div class="url-banner-title">Cookies en cache</div><div class="url-banner-sub">${escapeHtml(warning)}</div></div></div>`;
+  }
+  if (sectionStatus.lastError) {
+    return `<div class="url-banner" style="margin-bottom:16px"><strong>!</strong><div style="min-width:0;flex:1"><div class="url-banner-title">No se pudo sincronizar automáticamente</div><div class="url-banner-sub">${escapeHtml(sectionStatus.lastError)}</div></div></div>`;
+  }
+  return "";
+}

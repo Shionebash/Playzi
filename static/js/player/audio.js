@@ -1,0 +1,502 @@
+import { _logWebPlayer } from "../api.js";
+import { _onLocalMediaEvent, _partyCanPlayPause, _partyCanSeek } from "../party.js";
+import { _getAudioEl, loadWebPlayerItem } from "../player/engine.js";
+import { createEqFilterChain } from "../player/equalizer.js";
+import { syncLyricsTime } from "../player/lyrics.js";
+import { _maybePrefetchNextItem } from "../player/prefetch.js";
+import { checkSponsorBlockTime, renderSponsorBlockMarkers } from "../player/sponsorblock.js";
+import {
+  $,
+  IS_TAURI,
+  PLAYER_ICONS,
+  runtime,
+  state,
+} from "../state.js";
+import { _volIconSvg } from "../theme.js";
+import { _formatTime, isUrl, toast } from "../utils.js";
+
+const _VOL_KEY = "playzi-volume";
+
+const _MUTE_KEY = "playzi-muted";
+
+const _LOUDNESS_MIN_GAIN = 0.15;
+
+const _LOUDNESS_MAX_BOOST_GAIN = 2.82; // +9 dB makeup gain cap for quiet tracks (protected by limiter)
+
+export const _mediaAudioGraphs = new WeakMap();
+
+function _markProgrammaticVolumeApply(ms = 150) {
+  runtime._suppressVolumeSaveUntil = Math.max(runtime._suppressVolumeSaveUntil, performance.now() + ms);
+}
+
+export function _clampVolume(v, fallback = 1) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(1, n));
+}
+
+function _clampGain(v, fallback = 1) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(_LOUDNESS_MAX_BOOST_GAIN, n));
+}
+
+// Perceptual quadratic curve so low slider positions match human logarithmic hearing
+// consistently across both music and video players.
+export function _sliderToLinearVolume(sliderVal) {
+  const s = _clampVolume(sliderVal, 1);
+  return Math.round(s * s * 10000) / 10000;
+}
+
+function _linearToSliderVolume(linearVal) {
+  const g = _clampVolume(linearVal, 1);
+  return Math.round(Math.sqrt(g) * 100) / 100;
+}
+
+// Loudness normalization toward -14 LUFS reference.
+// loudnessDb > 0 attenuates loud tracks; loudnessDb < 0 applies capped makeup gain
+// (+9 dB max) when routed through Web Audio GainNode + anti-clipping limiter.
+function _isVolumeNormalizationEnabled() {
+  return state.config?.volumeNormalization !== false;
+}
+
+export function _setCurrentLoudnessDb(loudnessDb) {
+  if (loudnessDb === null || loudnessDb === undefined || loudnessDb === "") {
+    state.player.currentLoudnessDb = null;
+    return;
+  }
+  const db = Number(loudnessDb);
+  state.player.currentLoudnessDb = Number.isFinite(db) ? db : null;
+}
+
+export function _getLoudnessGainFactor(loudnessDb = state.player.currentLoudnessDb, allowBoost = false) {
+  if (!_isVolumeNormalizationEnabled()) return 1;
+  if (loudnessDb === null || loudnessDb === undefined || loudnessDb === "") return 1;
+  const db = Number(loudnessDb);
+  if (!Number.isFinite(db) || db === 0) return 1;
+  if (db > 0) {
+    return Math.max(_LOUDNESS_MIN_GAIN, Math.min(1, Math.pow(10, -db / 20)));
+  }
+  if (!allowBoost) return 1;
+  return Math.max(1, Math.min(_LOUDNESS_MAX_BOOST_GAIN, Math.pow(10, -db / 20)));
+}
+
+export function _getVideoMediaEl(player, fallbackEl = null) {
+  if (fallbackEl && fallbackEl.tagName === "VIDEO") return fallbackEl;
+  const techEl = player && !player.isDisposed()
+    ? player.tech?.({ IWillNotUseThisInPlugins: true })?.el?.()
+    : null;
+  if (techEl && techEl.tagName === "VIDEO") return techEl;
+  const apiEl = document.getElementById("webPlayerVideo_html5_api");
+  if (apiEl && apiEl.tagName === "VIDEO") return apiEl;
+  const rawEl = document.getElementById("webPlayerVideo");
+  return rawEl && rawEl.tagName === "VIDEO" ? rawEl : null;
+}
+
+function _ensureMediaAudioGraph(mediaEl) {
+  if (!mediaEl || (mediaEl.tagName !== "VIDEO" && mediaEl.tagName !== "AUDIO")) return null;
+  if (_mediaAudioGraphs.has(mediaEl)) return _mediaAudioGraphs.get(mediaEl);
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaElementSource(mediaEl);
+    const eq = createEqFilterChain(ctx);
+    const gain = ctx.createGain();
+    let tail = gain;
+    let limiter = null;
+    if (typeof ctx.createDynamicsCompressor === "function") {
+      limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.12;
+      gain.connect(limiter);
+      tail = limiter;
+    }
+    source.connect(eq.input);
+    eq.output.connect(gain);
+    tail.connect(ctx.destination);
+    const graph = { ctx, source, eq, gain, limiter };
+    _mediaAudioGraphs.set(mediaEl, graph);
+    return graph;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function _setGraphGain(graph, value) {
+  if (!graph) return;
+  const target = _clampGain(value, 0);
+  try {
+    if (target === 0 || graph.ctx.state !== "running") {
+      graph.gain.gain.setValueAtTime(target, graph.ctx.currentTime);
+    } else {
+      graph.gain.gain.setTargetAtTime(target, graph.ctx.currentTime, 0.015);
+    }
+  } catch (_) {
+    graph.gain.gain.value = target;
+  }
+}
+
+export function _resumeMediaAudioGraph(mediaEl) {
+  const graph = mediaEl ? _mediaAudioGraphs.get(mediaEl) : null;
+  if (graph && graph.ctx.state === "suspended") {
+    graph.ctx.resume().catch(() => {});
+  }
+}
+
+export function _resumeVideoAudioGraph(player) {
+  _resumeMediaAudioGraph(_getVideoMediaEl(player));
+}
+
+export function _resumeMusicAudioGraph() {
+  _resumeMediaAudioGraph(_getAudioEl());
+}
+
+export function _closeMediaAudioGraph(mediaEl) {
+  if (!mediaEl) return;
+  const graph = _mediaAudioGraphs.get(mediaEl);
+  if (!graph) return;
+  _mediaAudioGraphs.delete(mediaEl);
+  try { graph.source?.disconnect(); } catch (_) {}
+  try { graph.gain?.disconnect(); } catch (_) {}
+  try { graph.limiter?.disconnect(); } catch (_) {}
+  if (graph.ctx && graph.ctx.state !== "closed") {
+    graph.ctx.close().catch(() => {});
+  }
+}
+
+function _getSavedVolumeState() {
+  const rawVol = localStorage.getItem(_VOL_KEY);
+  const volume = rawVol !== null ? _clampVolume(parseFloat(rawVol), 1) : 1;
+  const rawMuted = localStorage.getItem(_MUTE_KEY);
+  const muted = rawMuted === "1" || (rawMuted === null && volume === 0);
+  return { volume, muted };
+}
+
+export function _saveVolumeState(volume, muted) {
+  const v = _clampVolume(volume, 1);
+  const m = Boolean(muted);
+  if (!m && v > 0) {
+    localStorage.setItem(_VOL_KEY, String(v));
+  } else if (localStorage.getItem(_VOL_KEY) === null) {
+    localStorage.setItem(_VOL_KEY, String(v > 0 ? v : 0.5));
+  }
+  localStorage.setItem(_MUTE_KEY, (m || v === 0) ? "1" : "0");
+}
+
+function _syncMusicVolumeUi(volume, muted) {
+  const sliderVal = muted ? 0 : _linearToSliderVolume(volume);
+  const volSlider = $("#musicVolume");
+  const volIcon = $("#musicVolIcon");
+  if (volSlider) {
+    volSlider.value = String(sliderVal);
+    volSlider.title = `Volumen: ${Math.round(sliderVal * 100)}%`;
+  }
+  if (volIcon) {
+    volIcon.innerHTML = _volIconSvg(sliderVal, muted || volume === 0, 18);
+    volIcon.title = (muted || volume === 0) ? "Activar sonido" : "Silenciar";
+  }
+}
+
+export function _applySavedVolumeToMusic() {
+  const { volume, muted } = _getSavedVolumeState();
+  const sliderVal = _linearToSliderVolume(volume);
+  const audio = _getAudioEl();
+  const graph = _ensureMediaAudioGraph(audio);
+  const normGain = _getLoudnessGainFactor(undefined, Boolean(graph));
+  _markProgrammaticVolumeApply();
+  if (graph) {
+    _setGraphGain(graph, muted ? 0 : sliderVal * normGain);
+    if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
+      state.player.audioVjs.muted(muted);
+      state.player.audioVjs.volume(sliderVal);
+    }
+    if (audio) {
+      audio.muted = muted;
+      audio.volume = sliderVal;
+    }
+  } else {
+    const effectiveVol = muted ? 0 : _clampVolume(volume * normGain, 0);
+    if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
+      state.player.audioVjs.muted(muted);
+      state.player.audioVjs.volume(effectiveVol);
+    }
+    if (audio) {
+      audio.muted = muted;
+      audio.volume = effectiveVol;
+    }
+  }
+  _syncMusicVolumeUi(volume, muted);
+}
+
+export function _applySavedVolumeToVideo(player, videoEl = null) {
+  const { volume, muted } = _getSavedVolumeState();
+  const sliderVal = _linearToSliderVolume(volume);
+  const mediaEl = _getVideoMediaEl(player, videoEl);
+  const graph = _ensureMediaAudioGraph(mediaEl);
+  const normGain = _getLoudnessGainFactor(undefined, Boolean(graph));
+  _markProgrammaticVolumeApply();
+  if (graph) {
+    // Keep Video.js slider at the perceptual position s while the GainNode applies
+    // (s * normGain) + DynamicsCompressorNode limiter, giving total amplitude s^2 * normGain
+    // — identical to music mode without moving the Video.js volume bar per track.
+    _setGraphGain(graph, muted ? 0 : sliderVal * normGain);
+    if (mediaEl) {
+      mediaEl.muted = muted;
+      mediaEl.volume = sliderVal;
+    }
+    if (player && !player.isDisposed()) {
+      player.muted(muted);
+      player.volume(sliderVal);
+    }
+  } else {
+    const effectiveVol = muted ? 0 : _clampVolume(volume * normGain, 0);
+    if (mediaEl) {
+      mediaEl.muted = muted;
+      mediaEl.volume = effectiveVol;
+    }
+    if (player && !player.isDisposed()) {
+      player.muted(muted);
+      player.volume(effectiveVol);
+    }
+  }
+}
+
+let _musicStallWatchdog = null;
+
+let _musicStallAnchorTime = null;
+
+let _crossfadeTriggeredUrl = "";
+
+let _crossfadeFadeInPending = false;
+
+function _clearMusicStallWatchdog() {
+  if (_musicStallWatchdog) {
+    clearTimeout(_musicStallWatchdog);
+    _musicStallWatchdog = null;
+  }
+  _musicStallAnchorTime = null;
+}
+
+export function _onMusicTimeProgress(currentTime) {
+  if (_musicStallWatchdog && _musicStallAnchorTime !== null && Math.abs(currentTime - _musicStallAnchorTime) > 0.2) {
+    _setMusicBuffering(false);
+  }
+}
+
+export function _setMusicBuffering(active) {
+  state.player.buffering = Boolean(active);
+  const btn = $("#musicPlayPause");
+  if (btn) {
+    btn.classList.toggle("is-buffering", Boolean(active));
+    btn.setAttribute("aria-busy", active ? "true" : "false");
+  }
+  if (!active) {
+    _clearMusicStallWatchdog();
+  }
+}
+
+export function _armMusicStallWatchdog(getCurrentTime, isPaused) {
+  if (!IS_TAURI || _musicStallWatchdog) return;
+  _musicStallAnchorTime = Number(getCurrentTime() || 0);
+  _musicStallWatchdog = setTimeout(() => {
+    const anchor = _musicStallAnchorTime;
+    _musicStallWatchdog = null;
+    _musicStallAnchorTime = null;
+    if (state.player.loading || isPaused()) return;
+    const nowTime = Number(getCurrentTime() || 0);
+    if (anchor !== null && Math.abs(nowTime - anchor) > 0.2) return;
+    const curUrl = state.player.current?.url || "";
+    const recoverKey = `audio|${curUrl}`;
+    if (curUrl && isUrl(curUrl) && state.player._autoRecoverKey !== recoverKey) {
+      state.player._autoRecoverKey = recoverKey;
+      _logWebPlayer("audio_stall_recover", {
+        url: curUrl,
+        t: nowTime.toFixed(2),
+        anchor: anchor !== null ? anchor.toFixed(2) : "",
+      });
+      toast("Reconectando stream de audio...");
+      loadWebPlayerItem(state.player.index, {
+        forceRefresh: true,
+        isAutoRecovery: true,
+        resumeTime: Number.isFinite(nowTime) && nowTime > 1 ? nowTime : 0,
+      });
+    }
+  }, 15000);
+}
+
+export function _setupMusicListeners(sig) {
+  const audio = $("#webPlayerAudio");
+  if (!audio) return;
+
+  _applySavedVolumeToMusic();
+
+  const volSlider = $("#musicVolume");
+  const volIcon = $("#musicVolIcon");
+
+  if (volSlider) {
+    volSlider.addEventListener("input", () => {
+      _resumeMusicAudioGraph();
+      const s = _clampVolume(parseFloat(volSlider.value), 0);
+      const linear = _sliderToLinearVolume(s);
+      _saveVolumeState(linear, s === 0);
+      _applySavedVolumeToMusic();
+    }, sig);
+  }
+  if (volIcon) {
+    volIcon.addEventListener("click", () => {
+      _resumeMusicAudioGraph();
+      const { volume, muted } = _getSavedVolumeState();
+      if (muted || volume === 0) {
+        const restoreVol = volume > 0 ? volume : _sliderToLinearVolume(0.7);
+        _saveVolumeState(restoreVol, false);
+      } else {
+        _saveVolumeState(volume, true);
+      }
+      _applySavedVolumeToMusic();
+    }, sig);
+  }
+
+  audio.addEventListener("timeupdate", () => {
+    const fill = $("#musicProgressFill");
+    const cur = $("#musicCurrent");
+    if (fill && audio.duration) fill.style.width = `${(audio.currentTime / audio.duration) * 100}%`;
+    if (cur) cur.textContent = _formatTime(audio.currentTime);
+    _onMusicTimeProgress(audio.currentTime);
+    _maybePrefetchNextItem(audio.currentTime);
+    syncLyricsTime(audio.currentTime);
+    checkSponsorBlockTime(audio.currentTime, (t) => { audio.currentTime = t; });
+
+    const cfSecs = Number(state.config?.crossfadeSecs || 0);
+    const curUrl = state.player.current?.url || "";
+    if (
+      cfSecs > 0
+      && curUrl
+      && _crossfadeTriggeredUrl !== curUrl
+      && !audio.paused
+      && !state.player.loading
+      && !state.party?.active
+      && state.player.repeat !== "one"
+      && Number.isFinite(audio.duration)
+      && audio.duration > cfSecs + 4
+      && (audio.duration - audio.currentTime) <= cfSecs
+      && state.player.index < state.player.queue.length - 1
+    ) {
+      _crossfadeTriggeredUrl = curUrl;
+      _crossfadeFadeInPending = true;
+      const graph = _mediaAudioGraphs.get(audio);
+      const fadeDur = Math.max(0.6, Math.min(cfSecs, audio.duration - audio.currentTime));
+      if (graph && graph.ctx.state === "running") {
+        try {
+          const now = graph.ctx.currentTime;
+          graph.gain.gain.cancelScheduledValues(now);
+          graph.gain.gain.setValueAtTime(graph.gain.gain.value, now);
+          graph.gain.gain.linearRampToValueAtTime(0.001, now + fadeDur);
+        } catch (_) {}
+      }
+      setTimeout(() => {
+        if (state.player.current?.url === curUrl && !audio.paused) {
+          loadWebPlayerItem(state.player.index + 1);
+        }
+      }, Math.round(fadeDur * 850));
+    }
+  }, sig);
+
+  audio.addEventListener("loadstart", () => {
+    _crossfadeTriggeredUrl = "";
+    _applySavedVolumeToMusic();
+  }, sig);
+
+  audio.addEventListener("loadedmetadata", () => {
+    _applySavedVolumeToMusic();
+    const dur = $("#musicDuration");
+    if (dur) dur.textContent = _formatTime(audio.duration);
+    renderSponsorBlockMarkers(audio.duration);
+  }, sig);
+
+  audio.addEventListener("waiting", () => {
+    if (!audio.paused) {
+      _setMusicBuffering(true);
+      _armMusicStallWatchdog(() => audio.currentTime, () => audio.paused);
+    }
+  }, sig);
+
+  audio.addEventListener("stalled", () => {
+    if (!audio.paused) {
+      _setMusicBuffering(true);
+      _armMusicStallWatchdog(() => audio.currentTime, () => audio.paused);
+    }
+  }, sig);
+
+  audio.addEventListener("playing", () => {
+    _resumeMusicAudioGraph();
+    _setMusicBuffering(false);
+    if (_crossfadeFadeInPending) {
+      _crossfadeFadeInPending = false;
+      const graph = _mediaAudioGraphs.get(audio);
+      const cfSecs = Math.min(3, Math.max(0.8, Number(state.config?.crossfadeSecs || 2)));
+      if (graph && graph.ctx.state === "running") {
+        const { volume, muted } = _getSavedVolumeState();
+        const sliderVal = _linearToSliderVolume(volume);
+        const normGain = _getLoudnessGainFactor(undefined, true);
+        const target = muted ? 0 : _clampGain(sliderVal * normGain, 0);
+        try {
+          const now = graph.ctx.currentTime;
+          graph.gain.gain.cancelScheduledValues(now);
+          graph.gain.gain.setValueAtTime(0.001, now);
+          graph.gain.gain.linearRampToValueAtTime(target, now + cfSecs);
+        } catch (_) {}
+      }
+    }
+  }, sig);
+
+  audio.addEventListener("canplay", () => {
+    _setMusicBuffering(false);
+  }, sig);
+
+  audio.addEventListener("play", () => {
+    _resumeMusicAudioGraph();
+    const btn = $("#musicPlayPause");
+    if (btn) btn.innerHTML = PLAYER_ICONS.pause(23);
+    if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
+    _onLocalMediaEvent("play");
+  }, sig);
+
+  audio.addEventListener("pause", () => {
+    _setMusicBuffering(false);
+    const btn = $("#musicPlayPause");
+    if (btn) btn.innerHTML = PLAYER_ICONS.play(23);
+    if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
+    _onLocalMediaEvent("pause");
+  }, sig);
+
+  audio.addEventListener("ended", () => {
+    _setMusicBuffering(false);
+  }, sig);
+
+  audio.addEventListener("seeked", () => {
+    _onLocalMediaEvent("seeked");
+  }, sig);
+
+  const wrap = $("#musicProgressWrap");
+  if (wrap) {
+    wrap.addEventListener("click", (ev) => {
+      if (!_partyCanSeek()) return;
+      if (!audio.duration) return;
+      const rect = wrap.getBoundingClientRect();
+      audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) * audio.duration;
+    }, sig);
+  }
+
+  const playBtn = $("#musicPlayPause");
+  if (playBtn) {
+    playBtn.addEventListener("click", () => {
+      if (!_partyCanPlayPause()) return;
+      if (audio.paused) audio.play().catch(() => {});
+      else audio.pause();
+    }, sig);
+  }
+}

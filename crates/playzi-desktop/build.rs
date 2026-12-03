@@ -29,6 +29,9 @@ fn main() {
     let static_dir = Path::new("../../static");
     let dist_dir = Path::new("dist");
     if static_dir.exists() {
+        if dist_dir.exists() {
+            fs::remove_dir_all(dist_dir).expect("failed to clean stale dist directory");
+        }
         copy_dir_recursive(static_dir, dist_dir);
     } else {
         fs::create_dir_all(dist_dir).expect("failed to create fallback dist dir");

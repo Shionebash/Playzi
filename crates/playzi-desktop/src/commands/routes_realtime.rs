@@ -1,0 +1,459 @@
+use super::*;
+
+pub(super) async fn dispatch_realtime_routes(
+    runtime: &AppRuntime,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: Value,
+) -> Result<RouteDispatch, String> {
+    let res = match (method, path) {
+        ("POST", "/api/play") => {
+            let req: PlayRequest = serde_json::from_value(body).map_err(|e| e.to_string())?;
+            let player = runtime.player.clone();
+            let resp = tokio::task::spawn_blocking(move || player.play(req))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        ("GET", "/api/player/status") => Ok(json!({
+            "state": runtime.player.playback_state(),
+            "capabilities": runtime.player.capabilities(),
+        })),
+        ("POST", "/api/player/control") => {
+            let cmd: PlayerControlCommand =
+                serde_json::from_value(body).map_err(|e| e.to_string())?;
+            let st = runtime.player.control(cmd).map_err(|e| e.to_string())?;
+            serde_json::to_value(st).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/player/stop") => {
+            let st = runtime.player.stop().map_err(|e| e.to_string())?;
+            serde_json::to_value(st).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/player/log") => {
+            let event = body
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or("event");
+            let details = body
+                .get("details")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            runtime.player.log_web_player("ui", event, details);
+            Ok(json!({ "ok": true }))
+        }
+        ("GET", "/api/player/info") => {
+            let url = query.get("url").cloned().unwrap_or_default();
+            let quality = query.get("quality").map(String::as_str);
+            let audio_lang = query
+                .get("audio_lang")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let force_refresh = matches!(
+                query.get("refresh").map(String::as_str),
+                Some("1" | "true")
+            );
+            let is_prefetch = matches!(
+                query.get("prefetch").map(String::as_str),
+                Some("1" | "true")
+            );
+            let info = runtime
+                .player
+                .resolve_stream_with_prefetch(
+                    &url,
+                    quality,
+                    false,
+                    force_refresh,
+                    audio_lang,
+                    is_prefetch,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(info).map_err(|e| e.to_string())
+        }
+        ("GET", "/api/player/audio") => {
+            let url = query.get("url").cloned().unwrap_or_default();
+            let force_refresh = matches!(
+                query.get("refresh").map(String::as_str),
+                Some("1" | "true")
+            );
+            let is_prefetch = matches!(
+                query.get("prefetch").map(String::as_str),
+                Some("1" | "true")
+            );
+            runtime
+                .player
+                .resolve_audio_with_options(&url, force_refresh, is_prefetch)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        ("GET", "/api/player/audio-tracks") => {
+            let url = query.get("url").cloned().unwrap_or_default();
+            let tracks = runtime
+                .player
+                .resolve_audio_tracks(&url)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "tracks": tracks }))
+        }
+        ("POST", "/api/player/playlist") => {
+            let url = body
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0)
+                .map(|v| v as usize);
+            let items = resolve_playlist_or_mix_for_api(runtime, &url, limit).await?;
+            Ok(json!({ "items": items, "requiresLogin": false }))
+        }
+        ("GET", "/api/profile") => {
+            let prof = ensure_user_profile(&runtime.state).map_err(|e| e.to_string())?;
+            Ok(prof.public_json())
+        }
+        ("POST", "/api/profile") => {
+            let req: ProfileUpdateRequest = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid profile payload: {e}"))?;
+            let prof = update_user_profile(&runtime.state, req).map_err(|e| e.to_string())?;
+            runtime
+                .social
+                .send_profile_update(&prof.display_name, &prof.google_account_name)
+                .await;
+            Ok(prof.public_json())
+        }
+        ("GET", "/api/friends") => {
+            let items = list_friends(&runtime.state).map_err(|e| e.to_string())?;
+            Ok(json!({ "items": items }))
+        }
+        ("POST", "/api/friends") => {
+            let req: FriendUpsertRequest = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid friend payload: {e}"))?;
+            let items = upsert_friend(&runtime.state, req).map_err(|e| e.to_string())?;
+            Ok(json!({ "items": items }))
+        }
+        ("GET", "/api/party/status") => {
+            let snap = runtime.party.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/host") => {
+            let req: StartHostRequest = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid host request: {e}"))?;
+            let snap = runtime
+                .party
+                .start_host(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            let current_title = snap
+                .playback
+                .current_index
+                .and_then(|idx| snap.queue.get(idx))
+                .map(|q| q.title.clone())
+                .unwrap_or_default();
+            let room_info = playzi_core::social::PublishedRoomInfo {
+                room_code: snap.room_code.clone(),
+                invite_url: if !snap.public_ws_url.is_empty() {
+                    snap.public_ws_url.clone()
+                } else {
+                    snap.invite_url.clone()
+                },
+                room_access: snap.room_access.clone(),
+                participants_count: snap.participants.len(),
+                current_title,
+            };
+            runtime.social.publish_room_presence(Some(room_info)).await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/tunnel") => {
+            let snap = runtime
+                .party
+                .start_cloudflare_tunnel()
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/public-host") => {
+            let public_host = body
+                .get("publicHost")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let snap = runtime
+                .party
+                .set_public_host(public_host)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/join") => {
+            let req: JoinSessionRequest = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid join request: {e}"))?;
+            let snap = runtime
+                .party
+                .join_session(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            runtime.social.force_clear_room_presence().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/leave") => {
+            let snap = runtime.party.leave_or_stop().await;
+            runtime.social.force_clear_room_presence().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/queue/add") => {
+            let play_next = body
+                .get("playNext")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let item_val = body.get("item").cloned().unwrap_or(body);
+            let item: AddQueueItemInput = serde_json::from_value(item_val)
+                .map_err(|e| format!("Invalid queue item: {e}"))?;
+            let snap = runtime
+                .party
+                .add_to_queue(item, play_next)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/queue/remove") => {
+            let index = body
+                .get("index")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "Missing index".to_string())? as usize;
+            let snap = runtime
+                .party
+                .remove_queue_item(index)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/playback") => {
+            let update: PlaybackSyncUpdate = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid playback update: {e}"))?;
+            let snap = runtime
+                .party
+                .sync_playback(update)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/policy") => {
+            let req: PolicyUpdateRequest = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid policy update: {e}"))?;
+            let snap = runtime
+                .party
+                .update_policy(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/permissions") => {
+            let req: ParticipantPermissionsUpdateRequest = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid permissions update: {e}"))?;
+            let snap = runtime
+                .party
+                .update_participant_permissions(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/kick") => {
+            let user_id = body
+                .get("userId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let snap = runtime
+                .party
+                .kick_participant(&user_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/party/room-access") => {
+            let room_access = body
+                .get("roomAccess")
+                .and_then(Value::as_str)
+                .unwrap_or("request")
+                .to_string();
+            let snap = runtime
+                .party
+                .set_room_access(room_access)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("GET", "/api/social/status") => {
+            let snap = runtime.social.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/sync") => {
+            runtime.social.request_sync().await;
+            let snap = runtime.social.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/config") => {
+            let hub_url = body
+                .get("socialHubUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let _ = runtime
+                .config
+                .update(ConfigUpdate {
+                    social_hub_url: Some(hub_url),
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            runtime.social.reconnect();
+            let snap = runtime.social.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/friends/request") => {
+            let user_id = body.get("userId").and_then(Value::as_str).unwrap_or("");
+            let snap = runtime
+                .social
+                .send_friend_request(user_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/friends/respond") => {
+            let request_id = body.get("requestId").and_then(Value::as_str).unwrap_or("");
+            let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+            let snap = runtime
+                .social
+                .respond_friend_request(request_id, accept)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/friends/cancel") => {
+            let request_id = body.get("requestId").and_then(Value::as_str).unwrap_or("");
+            let snap = runtime
+                .social
+                .cancel_friend_request(request_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/friends/remove") => {
+            let user_id = body.get("userId").and_then(Value::as_str).unwrap_or("");
+            let snap = runtime
+                .social
+                .remove_friend(user_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/room/invite") => {
+            let user_id = body.get("userId").and_then(Value::as_str).unwrap_or("");
+            let party_snap = runtime.party.status().await;
+            let room_code = body
+                .get("roomCode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&party_snap.room_code);
+            let fallback_url = if !party_snap.public_ws_url.is_empty() {
+                &party_snap.public_ws_url
+            } else {
+                &party_snap.invite_url
+            };
+            let invite_url = body
+                .get("inviteUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_url);
+            runtime
+                .social
+                .invite_friend_to_room(user_id, room_code, invite_url)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        ("POST", "/api/social/room/join-request") => {
+            let user_id = body.get("userId").and_then(Value::as_str).unwrap_or("");
+            let room_code = body.get("roomCode").and_then(Value::as_str);
+            runtime
+                .social
+                .request_join_friend_room(user_id, room_code)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        ("POST", "/api/social/room/join-respond") => {
+            let request_id = body.get("requestId").and_then(Value::as_str).unwrap_or("");
+            let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+            let party_snap = runtime.party.status().await;
+            let is_active_host =
+                party_snap.active && party_snap.role == playzi_core::party::PartyRole::Host;
+            let invite_url = if !is_active_host {
+                None
+            } else if !party_snap.public_ws_url.is_empty() {
+                Some(party_snap.public_ws_url.as_str())
+            } else if !party_snap.invite_url.is_empty() {
+                Some(party_snap.invite_url.as_str())
+            } else {
+                None
+            };
+            if accept && (!is_active_host || invite_url.is_none()) {
+                let _ = runtime
+                    .social
+                    .respond_join_request(request_id, false, None)
+                    .await;
+                return Err(
+                    "No tienes una sesión activa para aceptar esta solicitud.".to_string(),
+                );
+            }
+            let snap = runtime
+                .social
+                .respond_join_request(request_id, accept, invite_url)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/social/room/invite/dismiss") => {
+            let invite_id = body.get("inviteId").and_then(Value::as_str).unwrap_or("");
+            let snap = runtime.social.dismiss_room_invite(invite_id).await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("GET", "/api/discord/status") => {
+            let snap = runtime.discord.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/discord/presence") => {
+            let media: playzi_core::discord::DiscordMediaState = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid Discord presence payload: {e}"))?;
+            if media.active && !media.title.trim().is_empty() {
+                runtime.discord.update_media(Some(media)).await;
+            } else {
+                runtime.discord.update_media(None).await;
+            }
+            Ok(json!({ "ok": true }))
+        }
+        ("POST", "/api/discord/join-respond") => {
+            let user_id = body.get("userId").and_then(Value::as_str).unwrap_or("");
+            let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+            let snap = runtime
+                .discord
+                .respond_join_request(user_id, accept)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/discord/reconnect") => {
+            runtime.discord.reconnect().await;
+            let snap = runtime.discord.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+
+        _ => return Ok(RouteDispatch::Unmatched(body)),
+    };
+    Ok(RouteDispatch::Matched(res?))
+}
