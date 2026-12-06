@@ -261,7 +261,8 @@ async function _applySubtitleSelection(player, track, tlang = null, label = "") 
     if (tlang) qs.set("tlang", tlang);
     const data = await api.get(`/api/youtube/subtitle?${qs.toString()}`);
     if (player.isDisposed() || reqSeq !== _subtitleReqSeq || loadId !== state.player._loadingId) return;
-    const vtt = data?.vtt || "WEBVTT\n\n";
+    const vtt = String(data?.vtt || "").trim();
+    if (!vtt) throw new Error("Subtítulos vacíos");
     _clearPlayerSubtitles(player);
     const blob = new Blob([vtt], { type: "text/vtt;charset=utf-8" });
     const blobUrl = URL.createObjectURL(blob);
@@ -278,7 +279,7 @@ async function _applySubtitleSelection(player, track, tlang = null, label = "") 
       srclang: tlang || track.languageCode || "es",
       label: displayLabel,
       default: true,
-    }, false);
+    }, true);
     if (trackEl?.track) trackEl.track.mode = "showing";
     const tracks = player.textTracks?.();
     if (tracks) {

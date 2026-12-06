@@ -19,7 +19,11 @@ import {
   _syncDiscordMediaPresence,
   renderParty,
 } from "./party.js";
-import { _applySavedVolumeToMusic, _applySavedVolumeToVideo } from "./player/audio.js";
+import {
+  _applySavedVolumeToMusic,
+  _applySavedVolumeToVideo,
+  notifyAudioStreamLenMismatch,
+} from "./player/audio.js";
 import {
   _currentPlaybackPosition,
   _getAudioEl,
@@ -30,6 +34,7 @@ import {
   cycleRepeat,
   directPlay,
   loadWebPlayerItem,
+  notifyStreamLenMismatch,
   openDeepLinkMedia,
   openWatchQueue,
   playTarget,
@@ -1043,7 +1048,11 @@ export async function bindTauriEvents() {
   const { listen } = window.__TAURI__.event;
   await listen("playzi://stream-len-mismatch", (event) => {
     const vid = String(event?.payload?.vid || "");
-    if (vid) state.player._lenMismatchVid = vid;
+    if (!vid) return;
+    notifyStreamLenMismatch(vid);
+    if (state.player.sourceContext === "music" || state.player.audioOnly) {
+      notifyAudioStreamLenMismatch(vid);
+    }
   });
   await listen("tray-media-action", async (event) => {
     const action = String(event?.payload?.action || "");

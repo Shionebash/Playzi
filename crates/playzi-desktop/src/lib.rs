@@ -388,7 +388,8 @@ pub fn run() {
                                             ),
                                         );
                                     }
-                                    Some(_) => {
+                                    Some(latest_entry) => {
+                                        effective_entry = latest_entry;
                                         player.log_web_player(
                                             "proxy",
                                             "yt_stream_403_no_new_url",
@@ -414,17 +415,23 @@ pub fn run() {
                                     );
                                 }
                             }
-                        } else if entry.upgraded && !entry.len_mismatch && proxied.status == 403 {
+                        }
+                        if let Ok(ref current_proxied) = proxied_res
+                            && current_proxied.status == 403
+                            && effective_entry.upgraded
+                            && !effective_entry.len_mismatch
+                        {
                             // Freshly upgraded yt-dlp URLs can hit a transient edge 403 right after
-                            // swap; one short retry prevents VHS from dropping the segment and
-                            // stalling ~40s later when the initial buffer drains.
+                            // swap (either on the immediate post-upgrade retry or on later chunks);
+                            // one short retry prevents VHS from dropping the segment and stalling
+                            // ~40s later when the initial buffer drains.
                             tokio::time::sleep(Duration::from_millis(350)).await;
                             proxied_res = playzi_core::player::fetch_proxied_stream_with_ua(
                                 &client,
-                                &entry.url,
+                                &effective_entry.url,
                                 effective_range,
                                 &proxy_prefix,
-                                entry.user_agent.as_deref(),
+                                effective_entry.user_agent.as_deref(),
                             )
                             .await;
                             let retry_outcome = match &proxied_res {

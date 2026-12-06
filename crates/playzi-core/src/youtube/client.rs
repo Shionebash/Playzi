@@ -1455,6 +1455,34 @@ impl YouTubeClient {
         })
     }
 
+    async fn post_innertube_android_player(&self, video_id: &str) -> Result<Value> {
+        let url = format!("{}/youtubei/v1/player?prettyPrint=false", self.base_url);
+        let body = json!({
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "androidSdkVersion": 34,
+                    "hl": self.hl,
+                    "gl": self.gl,
+                }
+            }
+        });
+        let resp = self
+            .http
+            .post(url)
+            .header(
+                USER_AGENT,
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
+            )
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.json::<Value>().await?)
+    }
+
     /// Fetches rich watch-page video details (description, publish date, relative time,
     /// chapters, caption tracks, storyboard spec, and comments continuation) via InnerTube.
     pub async fn fetch_video_details(
@@ -1470,13 +1498,14 @@ impl YouTubeClient {
             return Ok(cached);
         }
 
-        let (player_res, next_res) = tokio::join!(
+        let (player_res, android_player_res, next_res) = tokio::join!(
             self.post_innertube_with_cookies_and_user(
                 "player",
                 json!({ "videoId": video_id }),
                 cookies,
                 auth_user,
             ),
+            self.post_innertube_android_player(&video_id),
             self.post_innertube_with_cookies_and_user(
                 "next",
                 json!({ "videoId": video_id }),
@@ -1486,14 +1515,34 @@ impl YouTubeClient {
         );
 
         let player_data = player_res.unwrap_or(Value::Null);
+        let android_player_data = android_player_res.unwrap_or(Value::Null);
         let next_data = next_res.unwrap_or(Value::Null);
-        if player_data.is_null() && next_data.is_null() {
+        if player_data.is_null() && android_player_data.is_null() && next_data.is_null() {
             return Err(CoreError::External(format!(
                 "Could not fetch video details for {video_id}"
             )));
         }
 
-        let details = parse_video_details(&video_id, &player_data, &next_data);
+        let mut details = parse_video_details(&video_id, &player_data, &next_data);
+        // Prefer ANDROID player caption tracks because WEB timedtext URLs frequently
+        // return empty bodies without a PO token (pot) or fail with UNPLAYABLE.
+        if !android_player_data.is_null() {
+            let (android_tracks, android_langs) = parse_caption_tracks(&android_player_data);
+            if !android_tracks.is_empty() {
+                details.caption_tracks = android_tracks;
+                if !android_langs.is_empty() {
+                    details.translation_languages = android_langs;
+                }
+            }
+            if details.storyboard.is_none() {
+                let android_details =
+                    parse_video_details(&video_id, &android_player_data, &Value::Null);
+                details.storyboard = android_details.storyboard;
+                if details.description.is_empty() {
+                    details.description = android_details.description;
+                }
+            }
+        }
         self.details_cache.set(video_id, details.clone());
         Ok(details)
     }
@@ -1547,7 +1596,9 @@ impl YouTubeClient {
             return Ok(vtt);
         }
         if trimmed.is_empty() {
-            return Ok("WEBVTT\n\n".to_string());
+            return Err(CoreError::External(
+                "YouTube returned empty subtitles".into(),
+            ));
         }
         Err(CoreError::External(
             "Unsupported subtitle format returned by YouTube".into(),

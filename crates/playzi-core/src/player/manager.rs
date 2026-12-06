@@ -933,20 +933,26 @@ impl PlayerManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             let _permit = mgr.bg_upgrade_sem.clone().acquire_owned().await.ok();
+            // Re-check after waiting on the semaphore: a foreground 403 refresh may have
+            // already upgraded this video or marked it len_mismatch while we were queued.
+            if !mgr.has_unupgraded_stream_for_video(&video_id) {
+                return;
+            }
             let _ = mgr.ensure_yt_stream_upgraded(&video_id, &original_url).await;
         });
+    }
+
+    pub(super) fn has_unupgraded_stream_for_video(&self, video_id: &str) -> bool {
+        let map = self.stream_urls.lock().expect("stream_urls lock");
+        map.iter().any(|((vid, _), e)| {
+            vid == video_id && !e.upgraded && !e.len_mismatch && !e.is_expired()
+        })
     }
 
     /// Triggers a background `yt-dlp` upgrade if a previously prefetched video is now being played
     /// and still has un-upgraded stream entries.
     pub(super) fn maybe_spawn_bg_upgrade_for_video(&self, video_id: &str, original_url: &str) {
-        let needs_upgrade = {
-            let map = self.stream_urls.lock().expect("stream_urls lock");
-            map.iter().any(|((vid, _), e)| {
-                vid == video_id && !e.upgraded && !e.len_mismatch && !e.is_expired()
-            })
-        };
-        if !needs_upgrade {
+        if !self.has_unupgraded_stream_for_video(video_id) {
             return;
         }
         let already_in_flight = self

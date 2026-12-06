@@ -175,9 +175,14 @@ function _drainQueuePrefetch() {
 
     let req;
     if (IS_TAURI) {
+      // Allow background yt-dlp upgrade only for the immediate next item in the queue so
+      // sequential playback starts already upgraded (avoiding 10-27s early-403 stalls and
+      // mid-video len_mismatch), while deeper queue items and hover prefetch stay IOS-only.
+      const isImmediateNext = state.player.queue[state.player.index + 1]?.url === item.url;
+      const prefetchSuffix = isImmediateNext ? "" : "&prefetch=1";
       const endpoint = isAudio
-        ? `/api/player/audio?url=${encodeURIComponent(item.url)}&prefetch=1`
-        : `/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}&prefetch=1`;
+        ? `/api/player/audio?url=${encodeURIComponent(item.url)}${prefetchSuffix}`
+        : `/api/player/info?url=${encodeURIComponent(item.url)}&quality=${quality}${prefetchSuffix}`;
       req = api.get(endpoint);
     } else {
       const endpoint = isAudio

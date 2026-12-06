@@ -13,7 +13,7 @@ import {
   state,
 } from "../state.js";
 import { _volIconSvg } from "../theme.js";
-import { _formatTime, isUrl, toast } from "../utils.js";
+import { _extractVideoIdFromUrl, _formatTime, isUrl, toast } from "../utils.js";
 
 const _VOL_KEY = "playzi-volume";
 
@@ -269,9 +269,17 @@ let _musicStallWatchdog = null;
 
 let _musicStallAnchorTime = null;
 
+let _musicStallWatchdogArgs = null;
+
 let _crossfadeTriggeredUrl = "";
 
 let _crossfadeFadeInPending = false;
+
+function _isCurrentAudioLenMismatch() {
+  const mismatchVid = state.player._lenMismatchVid || "";
+  if (!mismatchVid) return false;
+  return _extractVideoIdFromUrl(state.player.current?.url || "") === mismatchVid;
+}
 
 function _clearMusicStallWatchdog() {
   if (_musicStallWatchdog) {
@@ -279,6 +287,17 @@ function _clearMusicStallWatchdog() {
     _musicStallWatchdog = null;
   }
   _musicStallAnchorTime = null;
+  _musicStallWatchdogArgs = null;
+}
+
+export function notifyAudioStreamLenMismatch(vid) {
+  const cleanVid = String(vid || "");
+  if (!cleanVid || !_musicStallWatchdog || !_musicStallWatchdogArgs) return;
+  if (_extractVideoIdFromUrl(state.player.current?.url || "") !== cleanVid) return;
+  const { getCurrentTime, isPaused } = _musicStallWatchdogArgs;
+  if (state.player.loading || isPaused()) return;
+  _clearMusicStallWatchdog();
+  _armMusicStallWatchdog(getCurrentTime, isPaused, 1500);
 }
 
 export function _onMusicTimeProgress(currentTime) {
@@ -299,13 +318,16 @@ export function _setMusicBuffering(active) {
   }
 }
 
-export function _armMusicStallWatchdog(getCurrentTime, isPaused) {
+export function _armMusicStallWatchdog(getCurrentTime, isPaused, delayMs = null) {
   if (!IS_TAURI || _musicStallWatchdog) return;
+  const timeoutMs = Number.isFinite(delayMs) ? delayMs : (_isCurrentAudioLenMismatch() ? 1500 : 15000);
   _musicStallAnchorTime = Number(getCurrentTime() || 0);
+  _musicStallWatchdogArgs = { getCurrentTime, isPaused };
   _musicStallWatchdog = setTimeout(() => {
     const anchor = _musicStallAnchorTime;
     _musicStallWatchdog = null;
     _musicStallAnchorTime = null;
+    _musicStallWatchdogArgs = null;
     if (state.player.loading || isPaused()) return;
     const nowTime = Number(getCurrentTime() || 0);
     if (anchor !== null && Math.abs(nowTime - anchor) > 0.2) return;
@@ -325,7 +347,7 @@ export function _armMusicStallWatchdog(getCurrentTime, isPaused) {
         resumeTime: Number.isFinite(nowTime) && nowTime > 1 ? nowTime : 0,
       });
     }
-  }, 15000);
+  }, timeoutMs);
 }
 
 export function _setupMusicListeners(sig) {

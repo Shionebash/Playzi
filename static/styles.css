@@ -2150,6 +2150,7 @@ body.pip-mode .watch-layout--video .watch-video-wrap {
 /* Keep Video.js controls uncluttered in small PiP window */
 body.pip-mode .video-js .vjs-playback-rate,
 body.pip-mode .video-js .vjs-subs-caps-button,
+body.pip-mode .video-js .vjs-subtitles-menu-button,
 body.pip-mode .video-js .vjs-chapters-button,
 body.pip-mode .video-js .vjs-descriptions-button,
 body.pip-mode .video-js .vjs-audio-lang-button,

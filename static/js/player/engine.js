@@ -1020,7 +1020,6 @@ async function _loadVideoItem(item, loadId, opts = {}) {
           audioBtn.update();
         }
       }
-      if (state.player.details) _applyVideoDetailsToPlayer(state.player.details);
       const isHls = rawSrc.includes(".m3u8") || rawSrc.includes("hls_playlist") || rawSrc.includes("/manifest/hls");
       const videoHasAudio = Boolean(info.video?.acodec && info.video.acodec !== "none");
       const hlsAudioUrl = info.hlsAudio?.url || "";
@@ -1046,6 +1045,7 @@ async function _loadVideoItem(item, loadId, opts = {}) {
       _setLoadingStage("Cargando video en búfer...");
       _applySavedVolumeToVideo(player);
       player.src({ src: proxiedSrc, type: mimeType });
+      if (state.player.details) _applyVideoDetailsToPlayer(state.player.details);
       let initBufferTimer = null;
       const clearInitBufferTimer = () => {
         if (initBufferTimer) {
@@ -1166,6 +1166,17 @@ async function _loadVideoItem(item, loadId, opts = {}) {
   _updateMediaSession();
 }
 
+let _onStreamLenMismatch = null;
+
+export function notifyStreamLenMismatch(vid) {
+  const cleanVid = String(vid || "");
+  if (!cleanVid) return;
+  state.player._lenMismatchVid = cleanVid;
+  if (typeof _onStreamLenMismatch === "function") {
+    _onStreamLenMismatch(cleanVid);
+  }
+}
+
 async function ensureVideoPlayer() {
   if (!window.videojs) throw new Error("Video.js no está cargado.");
   if (state.player.vjs && !state.player.vjs.isDisposed()) return;
@@ -1184,6 +1195,7 @@ async function ensureVideoPlayer() {
     preload: "auto",
     fill: true,
     playbackRates: [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2],
+    controlBar: { subsCapsButton: false },
     html5: { vhs: { overrideNative: true } },
     userActions: {
       click: () => {
@@ -1347,6 +1359,14 @@ async function ensureVideoPlayer() {
       }
     }, delayMs);
   };
+  _onStreamLenMismatch = (vid) => {
+    if (!vid || player.isDisposed() || state.player.loading || player.paused()) return;
+    if (_extractVideoIdFromUrl(state.player.current?.url || "") !== vid) return;
+    if (_videoStallWatchdog && _forwardBufferSecs() < 2.0) {
+      _clearVideoStallWatchdog();
+      _armVideoStallWatchdog(1500);
+    }
+  };
   const _showBufferPill = (isStalledEvent = false) => {
     if (state.player.loading || player.isDisposed() || player.paused()) return;
     // WebView2/MSE frequently fires `stalled` during normal DASH pacing while buffer is healthy.
@@ -1367,7 +1387,7 @@ async function ensureVideoPlayer() {
       const pill = $("#webPlayerBufferPill");
       if (pill) pill.classList.remove("hidden");
     }, 450);
-    _armVideoStallWatchdog(_isCurrentLenMismatch() && _forwardBufferSecs() < 0.5 ? 1500 : 16000);
+    _armVideoStallWatchdog(_isCurrentLenMismatch() && _forwardBufferSecs() < 2.0 ? 1500 : 16000);
   };
   const _hideBufferPill = () => {
     if (_bufferPillTimer) { clearTimeout(_bufferPillTimer); _bufferPillTimer = null; }

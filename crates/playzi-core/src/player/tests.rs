@@ -1398,3 +1398,63 @@ async fn force_refresh_clears_len_mismatch_and_reuses_fresh_ytdlp_cache() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn has_unupgraded_stream_for_video_skips_upgraded_and_len_mismatch_entries() {
+    let tmp = std::env::temp_dir().join(format!("playzi_unupgraded_test_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = ConfigStore::load_from_root(&tmp);
+    let st = StateStore::new(cfg.snapshot().state_file.clone());
+    let mgr = PlayerManager::new(st, cfg);
+
+    let vid_ok = "UnupgOk1234";
+    let vid_mm = "UnupgMm1234";
+    let base_fmt = StreamFormat {
+        format_id: "137".into(),
+        url: "https://rr1.googlevideo.com/videoplayback?itag=137&c=IOS".into(),
+        ext: "mp4".into(),
+        vcodec: "avc1.640028".into(),
+        acodec: "none".into(),
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(30.0),
+        tbr: Some(4000.0),
+        abr: None,
+        language: None,
+        language_name: None,
+        mime_type: Some("video/mp4".into()),
+        init_range: Some("0-740".into()),
+        index_range: Some("741-1480".into()),
+        asr: None,
+        audio_channels: None,
+        content_length: Some(50_000_000),
+        http_headers: HashMap::new(),
+    };
+
+    assert!(!mgr.has_unupgraded_stream_for_video(vid_ok));
+
+    // Fresh IOS entry needs background upgrade.
+    mgr.register_stream_urls(vid_ok, &[base_fmt.clone()], false);
+    assert!(mgr.has_unupgraded_stream_for_video(vid_ok));
+
+    // Once upgraded with matching content_length, background upgrade is no longer needed.
+    let upgraded_fmt = StreamFormat {
+        url: "https://rr1.googlevideo.com/videoplayback?itag=137&c=TVHTML5".into(),
+        ..base_fmt.clone()
+    };
+    mgr.register_stream_urls(vid_ok, &[upgraded_fmt], true);
+    assert!(!mgr.has_unupgraded_stream_for_video(vid_ok));
+
+    // Once marked len_mismatch, background upgrade must not re-run.
+    mgr.register_stream_urls(vid_mm, &[base_fmt.clone()], false);
+    assert!(mgr.has_unupgraded_stream_for_video(vid_mm));
+    let mismatch_fmt = StreamFormat {
+        url: "https://rr1.googlevideo.com/videoplayback?itag=137&c=WEB_SAFARI".into(),
+        content_length: Some(49_999_000),
+        ..base_fmt
+    };
+    mgr.register_stream_urls(vid_mm, &[mismatch_fmt], true);
+    assert!(!mgr.has_unupgraded_stream_for_video(vid_mm));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

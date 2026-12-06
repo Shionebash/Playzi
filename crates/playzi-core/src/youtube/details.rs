@@ -822,6 +822,10 @@ pub fn build_timedtext_vtt_url(base_url: &str, tlang: Option<&str>) -> Result<St
 
 pub(super) fn convert_xml_subtitles_to_vtt(xml: &str) -> Option<String> {
     static TEXT_RE: OnceLock<Regex> = OnceLock::new();
+    static SRV3_P_RE: OnceLock<Regex> = OnceLock::new();
+    static SRV3_D_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+
     let re = TEXT_RE.get_or_init(|| {
         Regex::new(r#"(?s)<text\s+start="([0-9.]+)"(?:\s+dur="([0-9.]+)")?[^>]*>(.*?)</text>"#)
             .unwrap()
@@ -843,6 +847,39 @@ pub(super) fn convert_xml_subtitles_to_vtt(xml: &str) -> Option<String> {
             "{} --> {}\n{}\n\n",
             format_vtt_ts(start),
             format_vtt_ts(start + dur.max(0.2)),
+            clean.trim()
+        ));
+        count += 1;
+    }
+    if count > 0 {
+        return Some(out);
+    }
+
+    // Fallback for YouTube timedtext format="3" (srv3): <p t="ms" d="ms">...</p>
+    let p_re = SRV3_P_RE.get_or_init(|| {
+        Regex::new(r#"(?s)<p\s+[^>]*t="([0-9]+)"[^>]*>(.*?)</p>"#).unwrap()
+    });
+    let d_re = SRV3_D_RE.get_or_init(|| Regex::new(r#"\bd="([0-9]+)""#).unwrap());
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    for cap in p_re.captures_iter(xml) {
+        let full_match = cap.get(0)?.as_str();
+        let start_ms: f64 = cap.get(1)?.as_str().parse().ok()?;
+        let dur_ms: f64 = d_re
+            .captures(full_match)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(2500.0);
+        let inner = tag_re.replace_all(cap.get(2)?.as_str(), "");
+        let clean = decode_xml_entities(&inner);
+        if clean.trim().is_empty() {
+            continue;
+        }
+        let start = start_ms / 1000.0;
+        let dur = (dur_ms / 1000.0).max(0.2);
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_ts(start),
+            format_vtt_ts(start + dur),
             clean.trim()
         ));
         count += 1;

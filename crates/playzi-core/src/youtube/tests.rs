@@ -350,6 +350,21 @@ mod tests {
     }
 
     #[test]
+    fn converts_srv1_and_srv3_xml_subtitles_to_vtt() {
+        let srv1 = r#"<transcript><text start="1.5" dur="2.0">Hola &amp; mundo</text></transcript>"#;
+        let vtt1 = convert_xml_subtitles_to_vtt(srv1).expect("srv1 vtt");
+        assert!(vtt1.starts_with("WEBVTT"));
+        assert!(vtt1.contains("00:00:01.500 --> 00:00:03.500"));
+        assert!(vtt1.contains("Hola & mundo"));
+
+        let srv3 = r#"<?xml version="1.0" encoding="utf-8" ?><timedtext format="3"><body><p t="18640" d="3240"><s>Hola</s><s t="200"> mundo</s></p></body></timedtext>"#;
+        let vtt3 = convert_xml_subtitles_to_vtt(srv3).expect("srv3 vtt");
+        assert!(vtt3.starts_with("WEBVTT"));
+        assert!(vtt3.contains("00:00:18.640 --> 00:00:21.880"));
+        assert!(vtt3.contains("Hola mundo"));
+    }
+
+    #[test]
     fn parses_modern_entity_comments_response() {
         let resp = json!({
             "onResponseReceivedEndpoints": [
