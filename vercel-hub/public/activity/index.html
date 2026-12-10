@@ -8,13 +8,13 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=4" />
+  <link rel="stylesheet" href="/styles.css?v=5" />
 </head>
 <body>
   <main class="player-stage" id="video-wrap">
-    <div id="yt-player"></div>
+    <video id="video-player" class="video-player hidden" muted autoplay playsinline preload="auto"></video>
 
-    <!-- Visual fallback if YouTube iframe is blocked by Discord CSP or loading -->
+    <!-- Visual fallback while video loads or if /media tunnel is unavailable -->
     <div id="visual-stage" class="visual-stage hidden">
       <img id="stage-art" class="stage-art hidden" alt="" />
       <div class="stage-scrim"></div>
@@ -59,7 +59,6 @@
     </div>
   </main>
 
-  <script src="https://www.youtube.com/iframe_api" async></script>
-  <script type="module" src="/app.js?v=4"></script>
+  <script type="module" src="/app.js?v=5"></script>
 </body>
 </html>

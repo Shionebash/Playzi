@@ -185,6 +185,23 @@ body.sidebar-collapsed .nav-item b { display: none; }
   display: flex; flex-direction: column; gap: 4px;
 }
 
+.nav-item.nav-donate > span:first-child { color: var(--accent); }
+.nav-item.nav-donate:hover { color: var(--tx); }
+
+.donate-panel-copy {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--tx2);
+}
+.donate-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.btn-donate { gap: 6px; }
+
 .nav-item.auth-status > .auth-dot {
   width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0;
   background: var(--tx3); margin: 0 6px;

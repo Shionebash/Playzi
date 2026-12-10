@@ -126,6 +126,70 @@ fn validate_resolved_stream_url(stream_url: &str) -> Result<()> {
     Ok(())
 }
 
+async fn resolve_ytdlp_stream(
+    state: &BotState,
+    canonical_url: &str,
+    format_selector: &str,
+) -> Result<ResolvedAudioStream> {
+    let output = tokio::process::Command::new(&state.config.ytdlp_path)
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            format_selector,
+            "-j",
+            "--",
+            canonical_url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .with_context(|| format!("No se pudo ejecutar yt-dlp en '{}'", state.config.ytdlp_path))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "yt-dlp falló al resolver stream ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with('{'))
+        .ok_or_else(|| anyhow!("yt-dlp no devolvió metadatos JSON válidos"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(json_line).context("Error al parsear JSON de yt-dlp")?;
+
+    let stream_url = value
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("yt-dlp no devolvió una URL de stream directa"))?
+        .to_string();
+    validate_resolved_stream_url(&stream_url)?;
+
+    let http_headers: HashMap<String, String> = value
+        .get("http_headers")
+        .and_then(|v| v.as_object())
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ResolvedAudioStream {
+        stream_url,
+        http_headers,
+        expires_at: Instant::now() + Duration::from_secs(20 * 60),
+    })
+}
+
 /// Resolves a direct ffmpeg-compatible audio stream URL via the bot's `.venv` `yt-dlp`.
 /// Uses the OS default IP family (no `--force-ipv4`) so `yt-dlp` and `ffmpeg` bind the same
 /// IPv4/IPv6 address and avoid YouTube `403 Forbidden` IP-mismatch rejections.
@@ -144,63 +208,7 @@ pub async fn resolve_direct_audio_stream(
         }
     }
 
-    let output = tokio::process::Command::new(&state.config.ytdlp_path)
-        .args([
-            "--no-playlist",
-            "--no-warnings",
-            "-f",
-            "bestaudio/best",
-            "-j",
-            "--",
-            &canonical_url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("No se pudo ejecutar yt-dlp en '{}'", state.config.ytdlp_path))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!(
-            "yt-dlp falló al resolver audio ({}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let json_line = stdout
-        .lines()
-        .find(|line| line.trim_start().starts_with('{'))
-        .ok_or_else(|| anyhow!("yt-dlp no devolvió metadatos JSON válidos"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(json_line).context("Error al parsear JSON de yt-dlp")?;
-
-    let stream_url = value
-        .get("url")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| anyhow!("yt-dlp no devolvió una URL de audio directa"))?
-        .to_string();
-    validate_resolved_stream_url(&stream_url)?;
-
-    let http_headers: HashMap<String, String> = value
-        .get("http_headers")
-        .and_then(|v| v.as_object())
-        .map(|map| {
-            map.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let resolved = ResolvedAudioStream {
-        stream_url,
-        http_headers,
-        expires_at: Instant::now() + Duration::from_secs(20 * 60),
-    };
+    let resolved = resolve_ytdlp_stream(state, &canonical_url, "bestaudio/best").await?;
 
     {
         let mut cache = state.resolved_streams.write().await;
@@ -211,6 +219,42 @@ pub async fn resolve_direct_audio_stream(
     }
 
     Ok(resolved)
+}
+
+/// Resolves a browser-playable H.264/MP4 video stream URL (<=720p) for the Discord Activity
+/// HTML5 `<video>` player. Shares the host's IP with `video_proxy_handler` to avoid 403s.
+pub async fn resolve_direct_video_stream(
+    state: &BotState,
+    video_id: &str,
+) -> Result<ResolvedAudioStream> {
+    let canonical_url =
+        canonicalize_youtube_track_url(&format!("https://www.youtube.com/watch?v={video_id}"))?;
+    let now = Instant::now();
+    {
+        let cache = state.resolved_videos.read().await;
+        if let Some(entry) = cache.get(video_id) {
+            if entry.expires_at > now {
+                return Ok(entry.clone());
+            }
+        }
+    }
+
+    let format = "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=720]/best[ext=mp4]/bestvideo[height<=720]";
+    let resolved = resolve_ytdlp_stream(state, &canonical_url, format).await?;
+
+    {
+        let mut cache = state.resolved_videos.write().await;
+        if cache.len() > 32 {
+            cache.retain(|_, v| v.expires_at > now);
+        }
+        cache.insert(video_id.to_string(), resolved.clone());
+    }
+
+    Ok(resolved)
+}
+
+pub async fn invalidate_resolved_video(state: &BotState, video_id: &str) {
+    state.resolved_videos.write().await.remove(video_id);
 }
 
 /// Starts playing `track` in `guild_id` from `seek_secs` using `.venv` `yt-dlp` direct stream resolution

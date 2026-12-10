@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,6 +17,7 @@ use serenity::all::{ChannelId, GuildId};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+use crate::audio;
 use crate::state::{BotState, QueuedTrack};
 
 const INDEX_HTML: &str = include_str!("../activity/index.html");
@@ -95,6 +97,8 @@ pub fn build_router(state: Arc<BotState>) -> Router {
         .route("/api/config", get(config_handler))
         .route("/api/activity-config", get(config_handler))
         .route("/api/activity-thumb", get(thumb_proxy_handler))
+        .route("/api/activity-video", get(video_proxy_handler))
+        .route("/video", get(video_proxy_handler))
         .route("/api/token", post(token_exchange_handler))
         .route("/api/room", get(room_snapshot_handler))
         .route("/ws/activity", get(ws_activity_handler))
@@ -316,6 +320,122 @@ async fn thumb_proxy_handler(
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn is_video_active_in_any_session(state: &BotState, video_id: &str) -> bool {
+    let sessions: Vec<Arc<tokio::sync::Mutex<crate::state::GuildSession>>> = {
+        state.sessions.read().await.values().cloned().collect()
+    };
+    for session_arc in sessions {
+        let guard = session_arc.lock().await;
+        if guard.current.as_ref().and_then(|t| t.video_id.as_deref()) == Some(video_id) {
+            return true;
+        }
+        if guard
+            .queue
+            .iter()
+            .any(|t| t.video_id.as_deref() == Some(video_id))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn fetch_upstream_video(
+    state: &BotState,
+    resolved: &crate::state::ResolvedAudioStream,
+    range_header: Option<&str>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut req = state.video_client.get(&resolved.stream_url);
+    for (k, v) in &resolved.http_headers {
+        if !k.eq_ignore_ascii_case("range") && !k.eq_ignore_ascii_case("host") {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    if let Some(range) = range_header {
+        req = req.header(header::RANGE, range);
+    }
+    req.send().await
+}
+
+async fn video_proxy_handler(
+    State(state): State<Arc<BotState>>,
+    Query(query): Query<ThumbQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let vid = query.v.unwrap_or_default();
+    if !is_valid_youtube_id(&vid) {
+        return (StatusCode::BAD_REQUEST, "Invalid video id").into_response();
+    }
+    if !is_video_active_in_any_session(&state, &vid).await {
+        return (StatusCode::NOT_FOUND, "Video not active in any session").into_response();
+    }
+
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let mut resolved = match audio::resolve_direct_video_stream(&state, &vid).await {
+        Ok(r) => r,
+        Err(err) => {
+            warn!("Activity video resolve failed for {vid}: {err}");
+            return (StatusCode::BAD_GATEWAY, "Failed to resolve video stream").into_response();
+        }
+    };
+
+    let mut upstream = match fetch_upstream_video(&state, &resolved, range_header.as_deref()).await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            warn!("Activity video upstream fetch failed for {vid}: {err}");
+            return (StatusCode::BAD_GATEWAY, "Upstream video fetch failed").into_response();
+        }
+    };
+
+    if matches!(
+        upstream.status(),
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
+    ) {
+        audio::invalidate_resolved_video(&state, &vid).await;
+        if let Ok(fresh) = audio::resolve_direct_video_stream(&state, &vid).await {
+            resolved = fresh;
+            if let Ok(retry_resp) =
+                fetch_upstream_video(&state, &resolved, range_header.as_deref()).await
+            {
+                upstream = retry_resp;
+            }
+        }
+    }
+
+    let upstream_status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if !upstream.status().is_success() && upstream.status() != reqwest::StatusCode::PARTIAL_CONTENT
+    {
+        return (upstream_status, "Upstream video rejected").into_response();
+    }
+
+    let mut builder = Response::builder()
+        .status(upstream_status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::ACCEPT_RANGES, "bytes");
+
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+    ] {
+        if let Some(val) = upstream.headers().get(&name) {
+            builder = builder.header(name, val.clone());
+        }
+    }
+
+    let body = Body::from_stream(upstream.bytes_stream());
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn health_handler(State(state): State<Arc<BotState>>) -> impl IntoResponse {

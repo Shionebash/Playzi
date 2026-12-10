@@ -1,5 +1,7 @@
 # Playzi
 
+[![Apoyar en Ko-fi](https://img.shields.io/badge/Apoyar_en-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/clarexhareki)
+
 Aplicacion de escritorio nativa en **Rust** y **Tauri v2** para explorar, reproducir y descargar contenido de YouTube y YouTube Music. Interfaz en espanol, diseno ligero e independiente del navegador.
 
 ## Descarga (Windows)
@@ -148,6 +150,14 @@ Playzi/
 ├── scripts/                    # Scripts legados para el servidor Python
 └── RUST_MIGRATION_ROADMAP.md   # Hoja de ruta de la migracion a Rust
 ```
+
+---
+
+## Apoyar el proyecto
+
+Playzi es un proyecto gratuito y de codigo abierto. Si te resulta util y quieres apoyar su desarrollo, puedes invitar un cafe en Ko-fi:
+
+- **Ko-fi**: https://ko-fi.com/clarexhareki
 
 ---
 

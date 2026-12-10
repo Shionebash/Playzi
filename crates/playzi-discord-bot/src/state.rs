@@ -296,10 +296,12 @@ pub struct BotState {
     pub lyrics: LyricsClient,
     pub sponsorblock: SponsorBlockClient,
     pub http_client: reqwest::Client,
+    pub video_client: reqwest::Client,
     pub serenity_ctx: RwLock<Option<SerenityContext>>,
     pub activity_tx: broadcast::Sender<GuildId>,
     pub sessions: RwLock<HashMap<GuildId, Arc<Mutex<GuildSession>>>>,
     pub resolved_streams: RwLock<HashMap<String, ResolvedAudioStream>>,
+    pub resolved_videos: RwLock<HashMap<String, ResolvedAudioStream>>,
 }
 
 impl BotState {
@@ -314,6 +316,9 @@ impl BotState {
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
+        let video_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .build()?;
         let (activity_tx, _) = broadcast::channel(64);
 
         Ok(Self {
@@ -324,10 +329,12 @@ impl BotState {
             lyrics,
             sponsorblock,
             http_client,
+            video_client,
             serenity_ctx: RwLock::new(None),
             activity_tx,
             sessions: RwLock::new(HashMap::new()),
             resolved_streams: RwLock::new(HashMap::new()),
+            resolved_videos: RwLock::new(HashMap::new()),
         })
     }
 

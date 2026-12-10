@@ -920,6 +920,7 @@ pub fn run() {
             commands::get_bootstrap,
             commands::get_state_summary,
             commands::open_auth_window,
+            commands::open_external_url,
             commands::save_browser_cookies,
             commands::player_status,
             commands::player_control,

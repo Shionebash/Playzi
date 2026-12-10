@@ -111,6 +111,36 @@ pub fn open_auth_window(app: AppHandle) -> Result<Value, String> {
     Ok(json!({ "ok": true, "window": AUTH_WINDOW_LABEL }))
 }
 
+fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| "Invalid external URL".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed.to_string()),
+        _ => Err("Only http and https URLs are allowed".to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+    #[cfg(target_os = "windows")]
+    let status = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &safe_url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&safe_url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(&safe_url).spawn();
+
+    status
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open external URL: {e}"))
+}
+
 #[tauri::command]
 pub fn player_status(runtime: State<'_, AppRuntime>) -> Result<Value, String> {
     Ok(json!({
@@ -199,4 +229,21 @@ use self::auth::{check_and_emit_auth, persist_cookie_jar, try_import_cookies_fro
 use self::router::{RouteDispatch, extract_playlist_id, resolve_playlist_or_mix_for_api};
 
 pub use self::auth::open_auth_window_inner;
+
+#[cfg(test)]
+mod external_url_tests {
+    use super::validate_external_http_url;
+
+    #[test]
+    fn external_url_allows_only_http_and_https() {
+        assert_eq!(
+            validate_external_http_url("https://ko-fi.com/clarexhareki").unwrap(),
+            "https://ko-fi.com/clarexhareki"
+        );
+        assert!(validate_external_http_url("http://example.com").is_ok());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_external_http_url("not a url").is_err());
+    }
+}
 pub use self::router::dispatch_api_request;

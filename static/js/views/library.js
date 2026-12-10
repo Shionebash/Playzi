@@ -622,6 +622,14 @@ export function renderConfig() {
             <div class="config-card-hdr"><span class="section-title">Almacenamiento y caché</span></div>
             <div id="storagePanelBody">${_storagePanelBodyHtml()}</div>
           </div>
+          <div class="config-panel donate-panel">
+            <div class="config-card-hdr"><span class="section-title">Apoyar a Playzi</span></div>
+            <p class="donate-panel-copy">Playzi es gratuito y de código abierto. Si te resulta útil, puedes apoyar su desarrollo invitando un café en Ko-fi.</p>
+            <div class="donate-panel-actions">
+              <button type="button" class="btn btn-primary btn-donate" data-external-url="https://ko-fi.com/clarexhareki">♥ Apoyar en Ko-fi</button>
+              <span class="meta">ko-fi.com/clarexhareki</span>
+            </div>
+          </div>
         </div>
 
         <div class="config-form-actions">

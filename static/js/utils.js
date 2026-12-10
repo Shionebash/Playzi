@@ -447,6 +447,22 @@ export function extractNormalizedPlaylistId(urlOrId = "") {
   return listId;
 }
 
+export const KOFI_URL = "https://ko-fi.com/clarexhareki";
+
+export async function openExternalUrl(url) {
+  const cleanUrl = String(url || "").trim();
+  if (!/^https?:\/\//i.test(cleanUrl)) return;
+  if (IS_TAURI && window.__TAURI__?.core?.invoke) {
+    try {
+      await window.__TAURI__.core.invoke("open_external_url", { url: cleanUrl });
+      return;
+    } catch {
+      // Fallback to browser open below
+    }
+  }
+  window.open(cleanUrl, "_blank", "noopener,noreferrer");
+}
+
 export function findMatchingPlaylistByUrl(url = "") {
   const cleanUrl = String(url || "").trim();
   if (!cleanUrl) return null;

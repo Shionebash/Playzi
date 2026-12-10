@@ -71,6 +71,7 @@ import {
   fallbackThumb,
   findVideo,
   onMusicArtLoad,
+  openExternalUrl,
   toast,
 } from "./utils.js";
 import {
@@ -921,6 +922,11 @@ export function bindEvents() {
         isLocal: true,
       }));
       await openWatchQueue(entries, 0, "music");
+      return;
+    }
+    const externalUrlBtn = ev.target.closest("[data-external-url]");
+    if (externalUrlBtn) {
+      await openExternalUrl(externalUrlBtn.dataset.externalUrl);
       return;
     }
     if (ev.target.closest("[data-storage-refresh]")) {
