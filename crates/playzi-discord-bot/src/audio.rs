@@ -95,16 +95,48 @@ pub async fn resolve_query_tracks(
     )])
 }
 
+/// Validates that `raw_url` is a genuine YouTube video URL (rejecting CLI flags,
+/// non-YouTube hosts, and non-HTTP(S) schemes) and returns a canonical watch URL.
+pub fn canonicalize_youtube_track_url(raw_url: &str) -> Result<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(anyhow!("URL de pista inválida."));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| anyhow!("URL de pista inválida."))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(anyhow!("Solo se permiten enlaces HTTP(S) de YouTube."));
+    }
+    if !playzi_core::youtube::is_youtube_url(trimmed) {
+        return Err(anyhow!("Solo se permiten enlaces de YouTube."));
+    }
+    let video_id = playzi_core::youtube::extract_video_id(trimmed)
+        .ok_or_else(|| anyhow!("No se pudo extraer un ID de video de YouTube válido."))?;
+    Ok(format!("https://www.youtube.com/watch?v={video_id}"))
+}
+
+fn validate_resolved_stream_url(stream_url: &str) -> Result<()> {
+    let trimmed = stream_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(anyhow!("URL de stream resuelta inválida."));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| anyhow!("URL de stream resuelta inválida."))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(anyhow!("Esquema de stream no permitido: {}", parsed.scheme()));
+    }
+    Ok(())
+}
+
 /// Resolves a direct ffmpeg-compatible audio stream URL via the bot's `.venv` `yt-dlp`
 /// using IPv4 (avoiding InnerTube `c=IOS` 403 errors and IPv6/IPv4 mismatch in ffmpeg).
 pub async fn resolve_direct_audio_stream(
     state: &BotState,
     track_url: &str,
 ) -> Result<ResolvedAudioStream> {
+    let canonical_url = canonicalize_youtube_track_url(track_url)?;
     let now = Instant::now();
     {
         let cache = state.resolved_streams.read().await;
-        if let Some(entry) = cache.get(track_url) {
+        if let Some(entry) = cache.get(&canonical_url) {
             if entry.expires_at > now {
                 return Ok(entry.clone());
             }
@@ -119,7 +151,8 @@ pub async fn resolve_direct_audio_stream(
             "-f",
             "bestaudio/best",
             "-j",
-            track_url,
+            "--",
+            &canonical_url,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -151,6 +184,7 @@ pub async fn resolve_direct_audio_stream(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| anyhow!("yt-dlp no devolvió una URL de audio directa"))?
         .to_string();
+    validate_resolved_stream_url(&stream_url)?;
 
     let http_headers: HashMap<String, String> = value
         .get("http_headers")
@@ -173,7 +207,7 @@ pub async fn resolve_direct_audio_stream(
         if cache.len() > 64 {
             cache.retain(|_, v| v.expires_at > now);
         }
-        cache.insert(track_url.to_string(), resolved.clone());
+        cache.insert(canonical_url, resolved.clone());
     }
 
     Ok(resolved)
@@ -450,6 +484,7 @@ fn build_ffmpeg_input(
     http_headers: &HashMap<String, String>,
     seek_secs: f64,
 ) -> Result<Input> {
+    validate_resolved_stream_url(stream_url)?;
     let mut cmd = StdCommand::new(ffmpeg_path);
     cmd.args([
         "-hide_banner",

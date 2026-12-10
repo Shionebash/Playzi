@@ -94,10 +94,13 @@ export default async function handler(req, res) {
       }
 
       const botOnline = isRecordOnline(rec);
+      const publicRoom = botOnline
+        ? { ...rec.snapshot, linkedPartyCode: null }
+        : inactiveSnapshot(channelId);
       return res.status(200).json({
         ok: true,
         botOnline,
-        room: botOnline ? rec.snapshot : inactiveSnapshot(channelId),
+        room: publicRoom,
       });
     }
 
@@ -150,6 +153,7 @@ export default async function handler(req, res) {
 
     return res.status(400).json({ error: `Unknown action: ${action}` });
   } catch (err) {
-    return res.status(500).json({ error: String(err?.message || err) });
+    console.error("[vercel-hub/api/activity]", err);
+    return res.status(500).json({ error: "Internal server error" });
   }
 }

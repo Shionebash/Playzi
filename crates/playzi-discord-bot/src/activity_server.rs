@@ -103,18 +103,23 @@ pub fn build_router(state: Arc<BotState>) -> Router {
 
 pub fn spawn_activity_server(state: Arc<BotState>) {
     let port = state.config.activity_port;
+    let bind_ip: std::net::IpAddr = state
+        .config
+        .activity_bind_addr
+        .parse()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let router = build_router(state.clone());
     tokio::spawn(async move {
-        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        let addr = SocketAddr::new(bind_ip, port);
         match TcpListener::bind(addr).await {
             Ok(listener) => {
-                info!("Discord Activity server escuchando en http://127.0.0.1:{port}");
+                info!("Discord Activity server escuchando en http://{addr}");
                 if let Err(err) = axum::serve(listener, router).await {
                     warn!("Discord Activity server error: {err}");
                 }
             }
             Err(err) => {
-                warn!("No se pudo iniciar Discord Activity server en puerto {port}: {err}");
+                warn!("No se pudo iniciar Discord Activity server en {addr}: {err}");
             }
         }
     });
@@ -409,7 +414,7 @@ pub async fn build_room_snapshot(
                 position_secs: guard.current_position_secs(),
                 repeat_label: guard.repeat_mode.label().to_string(),
                 control_mode_label: guard.control_mode.label().to_string(),
-                linked_party_code: guard.linked_party_code.clone(),
+                linked_party_code: None,
                 current: guard.current.as_ref().map(ActivityTrackDto::from),
                 queue: guard.queue.iter().map(ActivityTrackDto::from).collect(),
             };

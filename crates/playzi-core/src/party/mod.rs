@@ -62,7 +62,7 @@ fn generate_room_code() -> String {
         .collect()
 }
 
-fn generate_secret_token() -> String {
+pub fn generate_secret_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 

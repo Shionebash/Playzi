@@ -5,7 +5,32 @@ import { hashSecret, kvCasJson, kvGetWithRaw, setCors, timingSafeEqualStr } from
 
 const ROOM_TTL_SECS = 120; // 2 min idle expiry (refreshed on every host_poll)
 const GUEST_STALE_MS = 25_000;
+const MAX_GUESTS_PER_ROOM = 32;
+const MAX_MESSAGES_PER_REQ = 20;
+const MAX_PAYLOAD_CHARS = 32_768;
+const MAX_HOST_INBOX = 200;
+const MAX_GUEST_INBOX = 120;
 const SAFE_KEY_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+
+function enqueueHostMessages(room, outgoing) {
+  const list = Array.isArray(outgoing) ? outgoing.slice(0, MAX_MESSAGES_PER_REQ) : [];
+  for (const item of list) {
+    const target = String(item?.relayTo || "").trim();
+    const payload = typeof item?.payload === "string" ? item.payload : "";
+    if (!target || !payload || payload.length > MAX_PAYLOAD_CHARS) continue;
+    const recipients = target === "all"
+      ? Object.keys(room.guests || {}).filter((cid) => hasOwnSafeKey(room.guests, cid))
+      : (hasOwnSafeKey(room.guests, target) ? [target] : []);
+    for (const cid of recipients) {
+      room.seq += 1;
+      if (!hasOwnSafeKey(room.guestInboxes, cid)) room.guestInboxes[cid] = [];
+      room.guestInboxes[cid].push({ seq: room.seq, payload });
+      if (room.guestInboxes[cid].length > MAX_GUEST_INBOX) {
+        room.guestInboxes[cid] = room.guestInboxes[cid].slice(-MAX_GUEST_INBOX);
+      }
+    }
+  }
+}
 
 function hasOwnSafeKey(obj, key) {
   return Boolean(obj && typeof key === "string" && SAFE_KEY_RE.test(key) && Object.prototype.hasOwnProperty.call(obj, key));
@@ -86,19 +111,7 @@ export default async function handler(req, res) {
         const since = Number(body.since || 0);
         const events = room.hostInbox.filter((e) => e.seq > since);
         // Optionally enqueue outgoing host messages in the same round-trip
-        const outgoing = Array.isArray(body.messages) ? body.messages : [];
-        for (const item of outgoing) {
-          const target = String(item?.relayTo || "");
-          const payload = String(item?.payload || "");
-          if (target && payload && hasOwnSafeKey(room.guests, target)) {
-            room.seq += 1;
-            if (!hasOwnSafeKey(room.guestInboxes, target)) room.guestInboxes[target] = [];
-            room.guestInboxes[target].push({ seq: room.seq, payload });
-            if (room.guestInboxes[target].length > 120) {
-              room.guestInboxes[target] = room.guestInboxes[target].slice(-120);
-            }
-          }
-        }
+        enqueueHostMessages(room, body.messages);
         if (!(await kvCasJson(key, roomRaw, room, ROOM_TTL_SECS))) {
           if (attempt + 1 < MAX_CAS_RETRIES) continue;
           return res.status(409).json({ error: "Concurrent room update conflict" });
@@ -119,18 +132,7 @@ export default async function handler(req, res) {
         const outgoing = Array.isArray(body.messages)
           ? body.messages
           : (body.relayTo ? [{ relayTo: body.relayTo, payload: body.payload }] : []);
-        for (const item of outgoing) {
-          const target = String(item?.relayTo || "");
-          const payload = String(item?.payload || "");
-          if (target && payload && hasOwnSafeKey(room.guests, target)) {
-            room.seq += 1;
-            if (!hasOwnSafeKey(room.guestInboxes, target)) room.guestInboxes[target] = [];
-            room.guestInboxes[target].push({ seq: room.seq, payload });
-            if (room.guestInboxes[target].length > 120) {
-              room.guestInboxes[target] = room.guestInboxes[target].slice(-120);
-            }
-          }
-        }
+        enqueueHostMessages(room, outgoing);
         if (!(await kvCasJson(key, roomRaw, room, ROOM_TTL_SECS))) {
           if (attempt + 1 < MAX_CAS_RETRIES) continue;
           return res.status(409).json({ error: "Concurrent room update conflict" });
@@ -181,6 +183,12 @@ export default async function handler(req, res) {
           error: "La sesión ya no existe o el host cerró la sala.",
         });
       }
+      if (Object.keys(room.guests || {}).length >= MAX_GUESTS_PER_ROOM) {
+        return res.status(429).json({
+          ok: false,
+          error: "La sala alcanzó el límite máximo de invitados.",
+        });
+      }
       const connId = `g_${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
       room.guests[connId] = { lastSeenMs: Date.now() };
       room.guestInboxes[connId] = [];
@@ -225,16 +233,21 @@ export default async function handler(req, res) {
       room.guests[connId].lastSeenMs = Date.now();
       const since = Number(body.since || 0);
       const msgs = (hasOwnSafeKey(room.guestInboxes, connId) ? room.guestInboxes[connId] : []).filter((m) => m.seq > since);
-      const outgoing = Array.isArray(body.messages) ? body.messages : [];
+      const outgoing = Array.isArray(body.messages) ? body.messages.slice(0, MAX_MESSAGES_PER_REQ) : [];
       for (const payload of outgoing) {
+        const serialized = typeof payload === "string" ? payload : JSON.stringify(payload);
+        if (!serialized || serialized.length > MAX_PAYLOAD_CHARS) continue;
         room.seq += 1;
         room.hostInbox.push({
           seq: room.seq,
           event: {
             relayFrom: connId,
-            payload: typeof payload === "string" ? payload : JSON.stringify(payload),
+            payload: serialized,
           },
         });
+      }
+      if (room.hostInbox.length > MAX_HOST_INBOX) {
+        room.hostInbox = room.hostInbox.slice(-MAX_HOST_INBOX);
       }
       if (!(await kvCasJson(key, roomRaw, room, ROOM_TTL_SECS))) {
         if (attempt + 1 < MAX_CAS_RETRIES) continue;
@@ -255,11 +268,17 @@ export default async function handler(req, res) {
       }
       room.guests[connId].lastSeenMs = Date.now();
       const payload = typeof body.payload === "string" ? body.payload : JSON.stringify(body.payload || {});
+      if (!payload || payload.length > MAX_PAYLOAD_CHARS) {
+        return res.status(413).json({ error: "Payload too large" });
+      }
       room.seq += 1;
       room.hostInbox.push({
         seq: room.seq,
         event: { relayFrom: connId, payload },
       });
+      if (room.hostInbox.length > MAX_HOST_INBOX) {
+        room.hostInbox = room.hostInbox.slice(-MAX_HOST_INBOX);
+      }
       if (!(await kvCasJson(key, roomRaw, room, ROOM_TTL_SECS))) {
         if (attempt + 1 < MAX_CAS_RETRIES) continue;
         return res.status(409).json({ error: "Concurrent room update conflict" });
@@ -286,6 +305,7 @@ export default async function handler(req, res) {
     }
     return res.status(409).json({ error: "Concurrent room update conflict" });
   } catch (err) {
-    return res.status(500).json({ error: String(err?.message || err) });
+    console.error("[vercel-hub/api/room]", err);
+    return res.status(500).json({ error: "Internal server error" });
   }
 }

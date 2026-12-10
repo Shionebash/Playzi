@@ -652,6 +652,7 @@ export default async function handler(req, res) {
     }
     return res.status(409).json({ error: "Concurrent social state update conflict, please retry" });
   } catch (err) {
-    return res.status(500).json({ error: String(err?.message || err) });
+    console.error("[vercel-hub/api/social]", err);
+    return res.status(500).json({ error: "Internal server error" });
   }
 }

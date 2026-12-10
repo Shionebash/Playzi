@@ -9,7 +9,7 @@ use playzi_core::party::{
     AddQueueItemInput, PartyParticipant, PartyPlaybackState, PartyQueueItem, PartyUserRef,
     QueuePolicy, WireRoomState,
 };
-use playzi_core::social::build_relay_ws_url;
+use playzi_core::social::{build_relay_ws_url, detect_http_hub, normalize_hub_http_base};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -230,6 +230,222 @@ fn queued_to_party_item(track: &QueuedTrack, idx: usize) -> PartyQueueItem {
     }
 }
 
+fn build_host_participants(
+    guests: &HashMap<String, PartyParticipant>,
+    host_uid: &str,
+) -> Vec<PartyParticipant> {
+    let mut list = vec![PartyParticipant {
+        user_id: host_uid.to_string(),
+        display_name: "Playzi Discord Bot".to_string(),
+        google_account_name: String::new(),
+        is_host: true,
+        can_queue: true,
+        can_seek: true,
+        can_play_pause: true,
+        can_remove_queue: true,
+        joined_at: Utc::now().to_rfc3339(),
+    }];
+    list.extend(guests.values().cloned());
+    list
+}
+
+async fn handle_host_relay_event(
+    ctx: &SerenityContext,
+    state: &Arc<BotState>,
+    guild_id: GuildId,
+    room_code: &str,
+    host_user_id: &str,
+    guests: &mut HashMap<String, PartyParticipant>,
+    version: &mut u64,
+    val: &Value,
+) -> Vec<Value> {
+    let mut outbound = Vec::new();
+
+    if let Some(conn_id) = val
+        .get("relayClose")
+        .or_else(|| val.get("relayClosed"))
+        .and_then(Value::as_str)
+    {
+        if guests.remove(conn_id).is_some() {
+            if let Some(sess) = state.get_session(guild_id).await {
+                *version += 1;
+                let wire = {
+                    let guard = sess.lock().await;
+                    let participants = build_host_participants(guests, host_user_id);
+                    build_wire_state_from_session(&guard, room_code, host_user_id, &participants, *version)
+                };
+                if let Ok(payload) = serde_json::to_string(&BridgeServerMessage::StateSync { state: wire }) {
+                    outbound.push(json!({ "relayTo": "all", "payload": payload }));
+                }
+            }
+        }
+        return outbound;
+    }
+
+    let (Some(conn_id), Some(raw_payload)) = (
+        val.get("relayFrom").and_then(Value::as_str),
+        val.get("payload").and_then(Value::as_str),
+    ) else {
+        return outbound;
+    };
+
+    let Ok(client_msg) = serde_json::from_str::<BridgeClientMessage>(raw_payload) else {
+        return outbound;
+    };
+
+    match client_msg {
+        BridgeClientMessage::Hello {
+            room_code: req_code,
+            user,
+        } => {
+            if !req_code.trim().is_empty() && !req_code.trim().eq_ignore_ascii_case(room_code) {
+                if let Ok(closed) = serde_json::to_string(&BridgeServerMessage::RoomClosed {
+                    reason: "Código de sala incorrecto.".to_string(),
+                }) {
+                    outbound.push(json!({ "relayTo": conn_id, "payload": closed }));
+                }
+                return outbound;
+            }
+            let uid = if user.user_id.trim().is_empty() {
+                format!("guest-{conn_id}")
+            } else {
+                user.user_id.trim().to_string()
+            };
+            guests.insert(
+                conn_id.to_string(),
+                PartyParticipant {
+                    user_id: uid.clone(),
+                    display_name: if user.display_name.trim().is_empty() {
+                        "Invitado Playzi".to_string()
+                    } else {
+                        user.display_name.trim().to_string()
+                    },
+                    google_account_name: user.google_account_name,
+                    is_host: false,
+                    can_queue: true,
+                    can_seek: true,
+                    can_play_pause: true,
+                    can_remove_queue: false,
+                    joined_at: Utc::now().to_rfc3339(),
+                },
+            );
+            if let Some(sess) = state.get_session(guild_id).await {
+                *version += 1;
+                let wire = {
+                    let guard = sess.lock().await;
+                    let participants = build_host_participants(guests, host_user_id);
+                    build_wire_state_from_session(&guard, room_code, host_user_id, &participants, *version)
+                };
+                if let Ok(welcome) = serde_json::to_string(&BridgeServerMessage::Welcome {
+                    room_code: room_code.to_string(),
+                    self_user_id: uid,
+                    state: wire.clone(),
+                }) {
+                    outbound.push(json!({ "relayTo": conn_id, "payload": welcome }));
+                }
+                if let Ok(sync) = serde_json::to_string(&BridgeServerMessage::StateSync { state: wire }) {
+                    outbound.push(json!({ "relayTo": "all", "payload": sync }));
+                }
+            }
+        }
+        BridgeClientMessage::AddQueue { mut item, .. } => {
+            let Some(guest) = guests.get(conn_id) else {
+                if let Ok(res) = serde_json::to_string(&BridgeServerMessage::ActionResult {
+                    ok: false,
+                    action: "add_queue".to_string(),
+                    message: "Debes completar el saludo (Hello) antes de añadir pistas.".to_string(),
+                }) {
+                    outbound.push(json!({ "relayTo": conn_id, "payload": res }));
+                }
+                return outbound;
+            };
+            let canonical_url = match audio::canonicalize_youtube_track_url(&item.url) {
+                Ok(u) => u,
+                Err(err) => {
+                    warn!("Rejected Watch Party AddQueue URL from {conn_id}: {err}");
+                    if let Ok(res) = serde_json::to_string(&BridgeServerMessage::ActionResult {
+                        ok: false,
+                        action: "add_queue".to_string(),
+                        message: "Solo se permiten enlaces válidos de YouTube.".to_string(),
+                    }) {
+                        outbound.push(json!({ "relayTo": conn_id, "payload": res }));
+                    }
+                    return outbound;
+                }
+            };
+            item.url = canonical_url;
+
+            if let Some(sess) = state.get_session(guild_id).await {
+                let host_uid = sess.lock().await.host_user_id;
+                let guest_name = guest.display_name.clone();
+                let party_item = PartyQueueItem {
+                    id: String::new(),
+                    url: item.url,
+                    title: item.title,
+                    thumbnail: item.thumbnail,
+                    channel: item.channel,
+                    duration_text: item.duration_text,
+                    source_context: item.source_context,
+                    added_by: PartyUserRef {
+                        user_id: conn_id.to_string(),
+                        display_name: guest_name,
+                        google_account_name: String::new(),
+                    },
+                    added_at: Utc::now().to_rfc3339(),
+                };
+                let track = party_item_to_queued_track(&party_item, host_uid);
+                let start_now = {
+                    let mut guard = sess.lock().await;
+                    if guard.current.is_none() {
+                        true
+                    } else {
+                        guard.enqueue(track.clone());
+                        false
+                    }
+                };
+                if start_now {
+                    if let Err(err) = audio::start_track_playback(ctx, state, guild_id, track, 0.0).await {
+                        warn!("Watch Party guest add failed to play: {err:#}");
+                    }
+                } else {
+                    panel::upsert_panel(ctx, state, guild_id).await;
+                    state.notify_activity(guild_id);
+                }
+            }
+        }
+        BridgeClientMessage::PlaybackControl {
+            is_playing,
+            position_secs,
+        } => {
+            if !guests.contains_key(conn_id) {
+                return outbound;
+            }
+            if let Some(playing) = is_playing {
+                if let Some(sess) = state.get_session(guild_id).await {
+                    let currently_paused = sess.lock().await.paused;
+                    if currently_paused == playing {
+                        let _ = audio::toggle_pause(ctx, state, guild_id).await;
+                    }
+                }
+            }
+            if let Some(pos) = position_secs {
+                let _ = audio::seek_current(ctx, state, guild_id, pos).await;
+            }
+        }
+        BridgeClientMessage::Ping { sent_at_ms } => {
+            if let Ok(pong) = serde_json::to_string(&BridgeServerMessage::Pong {
+                sent_at_ms,
+                server_time_ms: Utc::now().timestamp_millis(),
+            }) {
+                outbound.push(json!({ "relayTo": conn_id, "payload": pong }));
+            }
+        }
+        BridgeClientMessage::RemoveQueue { .. } => {}
+    }
+
+    outbound
+}
+
 /// Links the guild's active Discord voice session as a **Guest** to an existing Playzi Watch Party room.
 pub async fn connect_as_guest(
     ctx: &SerenityContext,
@@ -238,7 +454,253 @@ pub async fn connect_as_guest(
     code_or_ws_url: &str,
 ) -> Result<String> {
     let trimmed = code_or_ws_url.trim();
-    let (ws_url, room_code) = if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+    let is_explicit_ws = trimmed.starts_with("ws://") || trimmed.starts_with("wss://");
+    let is_explicit_http_room =
+        trimmed.contains("/api/room") || trimmed.to_ascii_lowercase().contains(".vercel.app");
+
+    let http_room_target: Option<(String, String)> = if is_explicit_http_room {
+        let parsed = Url::parse(trimmed).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("room"))
+                    .map(|(_, v)| v.trim().to_ascii_uppercase())
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Falta el parámetro ?room=CODIGO en el enlace de invitación."))?;
+        let base = normalize_hub_http_base(trimmed)
+            .ok_or_else(|| anyhow!("No se pudo interpretar la URL del Hub Vercel '{trimmed}'."))?;
+        Some((format!("{base}/api/room"), code))
+    } else if !is_explicit_ws {
+        let code = normalize_room_code(trimmed)?;
+        let hub_url = state
+            .config
+            .social_hub_url
+            .as_deref()
+            .ok_or_else(|| {
+                anyhow!(
+                    "SOCIAL_HUB_URL no está configurado en .env. Configura la URL de tu hub o pasa una URL completa."
+                )
+            })?;
+        if let Some(http_base) = detect_http_hub(&state.http_client, hub_url).await {
+            Some((format!("{http_base}/api/room"), code))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((room_endpoint, room_code)) = http_room_target {
+        let session_arc = state
+            .get_session(guild_id)
+            .await
+            .ok_or_else(|| anyhow!("No hay una sala de voz activa en este servidor."))?;
+
+        let join_resp = state
+            .http_client
+            .post(&room_endpoint)
+            .json(&json!({
+                "action": "guest_join",
+                "room": room_code,
+            }))
+            .send()
+            .await
+            .with_context(|| format!("No se pudo conectar al Watch Party en '{room_endpoint}'"))?;
+
+        if !join_resp.status().is_success() {
+            let status = join_resp.status();
+            let err_msg = join_resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+                .unwrap_or_else(|| format!("Hub rechazó la conexión (HTTP {status})"));
+            return Err(anyhow!(err_msg));
+        }
+
+        let join_body = join_resp
+            .json::<Value>()
+            .await
+            .context("Respuesta inválida del Hub HTTP al unirse a la sala")?;
+        if join_body.get("hostOnline").and_then(Value::as_bool) == Some(false) {
+            return Err(anyhow!("La sesión ya no existe o el host cerró la sala."));
+        }
+        let conn_id = join_body
+            .get("connId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("El Hub HTTP no devolvió connId"))?
+            .to_string();
+        let mut since_seq = join_body.get("seq").and_then(Value::as_u64).unwrap_or(0);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<HubOutboundEvent>();
+        let ctx_clone = ctx.clone();
+        let state_clone = state.clone();
+        let code_clone = room_code.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut pending_out: Vec<String> = Vec::new();
+            let hello = BridgeClientMessage::Hello {
+                room_code: code_clone.clone(),
+                user: PartyUserRef {
+                    user_id: format!("discord-bot-{}", guild_id.get()),
+                    display_name: "Playzi Discord Bot".to_string(),
+                    google_account_name: String::new(),
+                },
+            };
+            if let Ok(text) = serde_json::to_string(&hello) {
+                pending_out.push(text);
+            }
+
+            let mut poll_interval = tokio::time::interval(Duration::from_millis(450));
+            let mut consecutive_errors: u32 = 0;
+
+            loop {
+                let mut should_poll = false;
+                tokio::select! {
+                    _ = poll_interval.tick() => {
+                        should_poll = true;
+                    }
+                    outbound = rx.recv() => {
+                        let Some(ev) = outbound else { break; };
+                        match ev {
+                            HubOutboundEvent::Disconnect => break,
+                            HubOutboundEvent::AddTrack(track) => {
+                                let msg = BridgeClientMessage::AddQueue {
+                                    item: track_to_add_input(&track),
+                                    play_next: false,
+                                };
+                                if let Ok(text) = serde_json::to_string(&msg) {
+                                    pending_out.push(text);
+                                    should_poll = true;
+                                }
+                            }
+                            HubOutboundEvent::PlaybackControl { is_playing, position_secs } => {
+                                let msg = BridgeClientMessage::PlaybackControl { is_playing, position_secs };
+                                if let Ok(text) = serde_json::to_string(&msg) {
+                                    pending_out.push(text);
+                                    should_poll = true;
+                                }
+                            }
+                            HubOutboundEvent::SyncState => {}
+                        }
+                    }
+                }
+
+                if !should_poll {
+                    continue;
+                }
+
+                let batch: Vec<String> = pending_out.drain(..).collect();
+                let resp = state_clone
+                    .http_client
+                    .post(&room_endpoint)
+                    .json(&json!({
+                        "action": "guest_poll",
+                        "room": code_clone,
+                        "connId": conn_id,
+                        "since": since_seq,
+                        "messages": batch,
+                    }))
+                    .send()
+                    .await;
+
+                let Ok(r) = resp else {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 12 {
+                        break;
+                    }
+                    continue;
+                };
+
+                if r.status() == reqwest::StatusCode::NOT_FOUND
+                    || r.status() == reqwest::StatusCode::GONE
+                {
+                    break;
+                }
+                if !r.status().is_success() {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 12 {
+                        break;
+                    }
+                    continue;
+                }
+                consecutive_errors = 0;
+
+                let Ok(body) = r.json::<Value>().await else { continue; };
+                if body.get("roomClosed").and_then(Value::as_bool) == Some(true) {
+                    break;
+                }
+                if let Some(seq) = body.get("seq").and_then(Value::as_u64) {
+                    since_seq = seq;
+                }
+                if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+                    let mut closed = false;
+                    for m in msgs {
+                        let Some(text) = m.as_str() else { continue; };
+                        if let Ok(server_msg) = serde_json::from_str::<BridgeServerMessage>(text) {
+                            match server_msg {
+                                BridgeServerMessage::Welcome { state: wire, .. }
+                                | BridgeServerMessage::StateSync { state: wire } => {
+                                    apply_remote_wire_state(&ctx_clone, &state_clone, guild_id, wire).await;
+                                }
+                                BridgeServerMessage::RoomClosed { reason } => {
+                                    info!("Watch Party {code_clone} closed in guild {guild_id}: {reason}");
+                                    closed = true;
+                                    break;
+                                }
+                                BridgeServerMessage::ActionResult { .. }
+                                | BridgeServerMessage::Pong { .. } => {}
+                            }
+                        }
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+            }
+
+            let _ = state_clone
+                .http_client
+                .post(&room_endpoint)
+                .json(&json!({
+                    "action": "guest_leave",
+                    "room": code_clone,
+                    "connId": conn_id,
+                }))
+                .send()
+                .await;
+
+            if let Some(sess) = state_clone.get_session(guild_id).await {
+                let mut guard = sess.lock().await;
+                if guard.linked_party_code.as_deref() == Some(code_clone.as_str()) {
+                    guard.linked_party_code = None;
+                    guard.hub_bridge_role = None;
+                    guard.hub_outbound_tx = None;
+                    guard.hub_bridge_task = None;
+                }
+            }
+            panel::upsert_panel(&ctx_clone, &state_clone, guild_id).await;
+            state_clone.notify_activity(guild_id);
+        });
+
+        {
+            let mut guard = session_arc.lock().await;
+            guard.disconnect_hub_bridge();
+            guard.linked_party_code = Some(room_code.clone());
+            guard.hub_bridge_role = Some(HubBridgeRole::Guest);
+            guard.hub_outbound_tx = Some(tx);
+            guard.hub_bridge_task = Some(handle);
+        }
+
+        panel::upsert_panel(ctx, state, guild_id).await;
+        state.notify_activity(guild_id);
+        info!("Linked guild {guild_id} to Watch Party room {room_code} as Guest (HTTP hub)");
+        return Ok(room_code);
+    }
+
+    let (ws_url, room_code) = if is_explicit_ws {
         let parsed = Url::parse(trimmed).context("URL WebSocket inválida")?;
         let code = parsed
             .query_pairs()
@@ -383,8 +845,8 @@ pub async fn connect_as_guest(
     Ok(room_code)
 }
 
-/// Hosts a Playzi Watch Party room on `cloudflare-hub` backed by the Discord guild's voice session,
-/// allowing Playzi Desktop users to join with the generated room code and stay synced.
+/// Hosts a Playzi Watch Party room on `vercel-hub` (HTTP `/api/room`) or `cloudflare-hub` (WebSocket `/ws`),
+/// backed by the Discord guild's voice session, allowing Playzi Desktop users to join with the room code.
 pub async fn host_watch_party(
     ctx: &SerenityContext,
     state: &Arc<BotState>,
@@ -397,7 +859,7 @@ pub async fn host_watch_party(
         .as_deref()
         .ok_or_else(|| {
             anyhow!(
-                "SOCIAL_HUB_URL no está configurado en .env. Configura la URL de tu cloudflare-hub para alojar un Watch Party."
+                "SOCIAL_HUB_URL no está configurado en .env. Configura la URL de tu hub para alojar un Watch Party."
             )
         })?;
 
@@ -406,6 +868,182 @@ pub async fn host_watch_party(
         None => generate_room_code(),
     };
     let host_secret = generate_host_secret();
+
+    if let Some(http_base) = detect_http_hub(&state.http_client, hub_url).await {
+        let session_arc = state
+            .get_session(guild_id)
+            .await
+            .ok_or_else(|| anyhow!("No hay una sala de voz activa en este servidor."))?;
+
+        let room_endpoint = format!("{http_base}/api/room");
+        let init_resp = state
+            .http_client
+            .post(&room_endpoint)
+            .header("X-Playzi-Host-Secret", &host_secret)
+            .json(&json!({
+                "action": "host_poll",
+                "room": room_code,
+                "hostSecret": host_secret,
+                "since": 0,
+                "messages": [],
+            }))
+            .send()
+            .await
+            .with_context(|| format!("No se pudo abrir sala Watch Party en '{room_endpoint}'"))?;
+
+        if !init_resp.status().is_success() {
+            let status = init_resp.status();
+            let detail = init_resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "No se pudo abrir sala Watch Party en '{room_endpoint}': HTTP {status} {detail}"
+            ));
+        }
+
+        let init_body = init_resp.json::<Value>().await.unwrap_or_default();
+        let mut since_seq = init_body.get("seq").and_then(Value::as_u64).unwrap_or(0);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<HubOutboundEvent>();
+        let ctx_clone = ctx.clone();
+        let state_clone = state.clone();
+        let code_clone = room_code.clone();
+        let host_user_id = format!("discord-bot-{}", guild_id.get());
+
+        let handle = tokio::spawn(async move {
+            let mut guests: HashMap<String, PartyParticipant> = HashMap::new();
+            let mut version: u64 = 1;
+            let mut pending_out: Vec<Value> = Vec::new();
+            let mut poll_interval = tokio::time::interval(Duration::from_millis(450));
+            let mut consecutive_errors: u32 = 0;
+
+            loop {
+                let mut should_poll = false;
+                tokio::select! {
+                    _ = poll_interval.tick() => {
+                        should_poll = true;
+                    }
+                    outbound = rx.recv() => {
+                        let Some(ev) = outbound else { break; };
+                        match ev {
+                            HubOutboundEvent::Disconnect => break,
+                            HubOutboundEvent::SyncState
+                            | HubOutboundEvent::AddTrack(_)
+                            | HubOutboundEvent::PlaybackControl { .. } => {
+                                let Some(sess) = state_clone.get_session(guild_id).await else { break; };
+                                version += 1;
+                                let wire = {
+                                    let guard = sess.lock().await;
+                                    let participants = build_host_participants(&guests, &host_user_id);
+                                    build_wire_state_from_session(&guard, &code_clone, &host_user_id, &participants, version)
+                                };
+                                if let Ok(payload) = serde_json::to_string(&BridgeServerMessage::StateSync { state: wire }) {
+                                    pending_out.push(json!({ "relayTo": "all", "payload": payload }));
+                                    should_poll = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !should_poll {
+                    continue;
+                }
+
+                let batch: Vec<Value> = pending_out.drain(..).collect();
+                let resp = state_clone
+                    .http_client
+                    .post(&room_endpoint)
+                    .header("X-Playzi-Host-Secret", &host_secret)
+                    .json(&json!({
+                        "action": "host_poll",
+                        "room": code_clone,
+                        "hostSecret": host_secret,
+                        "since": since_seq,
+                        "messages": batch,
+                    }))
+                    .send()
+                    .await;
+
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        consecutive_errors = 0;
+                        if let Ok(body) = r.json::<Value>().await {
+                            if let Some(seq) = body.get("seq").and_then(Value::as_u64) {
+                                since_seq = seq;
+                            }
+                            if let Some(events) = body.get("events").and_then(Value::as_array) {
+                                for ev in events {
+                                    let replies = handle_host_relay_event(
+                                        &ctx_clone,
+                                        &state_clone,
+                                        guild_id,
+                                        &code_clone,
+                                        &host_user_id,
+                                        &mut guests,
+                                        &mut version,
+                                        ev,
+                                    )
+                                    .await;
+                                    pending_out.extend(replies);
+                                }
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        consecutive_errors += 1;
+                        if r.status() == reqwest::StatusCode::FORBIDDEN || consecutive_errors >= 12 {
+                            warn!("Watch Party HTTP host_poll failed ({}), closing room {code_clone}", r.status());
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 12 {
+                            warn!("Watch Party HTTP host_poll network error ({err}), closing room {code_clone}");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let _ = state_clone
+                .http_client
+                .post(&room_endpoint)
+                .header("X-Playzi-Host-Secret", &host_secret)
+                .json(&json!({
+                    "action": "host_close",
+                    "room": code_clone,
+                    "hostSecret": host_secret,
+                }))
+                .send()
+                .await;
+
+            if let Some(sess) = state_clone.get_session(guild_id).await {
+                let mut guard = sess.lock().await;
+                if guard.linked_party_code.as_deref() == Some(code_clone.as_str()) {
+                    guard.linked_party_code = None;
+                    guard.hub_bridge_role = None;
+                    guard.hub_outbound_tx = None;
+                    guard.hub_bridge_task = None;
+                }
+            }
+            panel::upsert_panel(&ctx_clone, &state_clone, guild_id).await;
+            state_clone.notify_activity(guild_id);
+        });
+
+        {
+            let mut guard = session_arc.lock().await;
+            guard.disconnect_hub_bridge();
+            guard.linked_party_code = Some(room_code.clone());
+            guard.hub_bridge_role = Some(HubBridgeRole::Host);
+            guard.hub_outbound_tx = Some(tx);
+            guard.hub_bridge_task = Some(handle);
+        }
+
+        panel::upsert_panel(ctx, state, guild_id).await;
+        state.notify_activity(guild_id);
+        info!("Hosting Watch Party room {room_code} for guild {guild_id} (HTTP hub)");
+        return Ok(room_code);
+    }
 
     let ws_url = build_relay_ws_url(hub_url, &room_code, Some("host"))
         .ok_or_else(|| anyhow!("No se pudo construir la URL WebSocket desde SOCIAL_HUB_URL='{hub_url}'."))?;
@@ -441,22 +1079,6 @@ pub async fn host_watch_party(
         let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
         ping_interval.tick().await;
 
-        let build_participants = |guests: &HashMap<String, PartyParticipant>, host_uid: &str| {
-            let mut list = vec![PartyParticipant {
-                user_id: host_uid.to_string(),
-                display_name: "Playzi Discord Bot".to_string(),
-                google_account_name: String::new(),
-                is_host: true,
-                can_queue: true,
-                can_seek: true,
-                can_play_pause: true,
-                can_remove_queue: true,
-                joined_at: Utc::now().to_rfc3339(),
-            }];
-            list.extend(guests.values().cloned());
-            list
-        };
-
         loop {
             tokio::select! {
                 _ = ping_interval.tick() => {
@@ -479,7 +1101,7 @@ pub async fn host_watch_party(
                             version += 1;
                             let wire = {
                                 let guard = sess.lock().await;
-                                let participants = build_participants(&guests, &host_user_id);
+                                let participants = build_host_participants(&guests, &host_user_id);
                                 build_wire_state_from_session(&guard, &code_clone, &host_user_id, &participants, version)
                             };
                             if let Ok(payload) = serde_json::to_string(&BridgeServerMessage::StateSync { state: wire }) {
@@ -497,141 +1119,20 @@ pub async fn host_watch_party(
                     match msg {
                         WsMessage::Text(text) => {
                             let Ok(val) = serde_json::from_str::<Value>(&text) else { continue; };
-                            if let Some(conn_id) = val.get("relayClose").and_then(Value::as_str) {
-                                if guests.remove(conn_id).is_some() {
-                                    if let Some(sess) = state_clone.get_session(guild_id).await {
-                                        version += 1;
-                                        let wire = {
-                                            let guard = sess.lock().await;
-                                            let participants = build_participants(&guests, &host_user_id);
-                                            build_wire_state_from_session(&guard, &code_clone, &host_user_id, &participants, version)
-                                        };
-                                        if let Ok(payload) = serde_json::to_string(&BridgeServerMessage::StateSync { state: wire }) {
-                                            let env = json!({ "relayTo": "all", "payload": payload }).to_string();
-                                            let _ = write.send(WsMessage::Text(env.into())).await;
-                                        }
-                                    }
-                                }
-                                continue;
-                            }
-                            if let (Some(conn_id), Some(raw_payload)) = (
-                                val.get("relayFrom").and_then(Value::as_str),
-                                val.get("payload").and_then(Value::as_str),
-                            ) {
-                                let Ok(client_msg) = serde_json::from_str::<BridgeClientMessage>(raw_payload) else {
-                                    continue;
-                                };
-                                match client_msg {
-                                    BridgeClientMessage::Hello { user, .. } => {
-                                        let uid = if user.user_id.trim().is_empty() {
-                                            format!("guest-{conn_id}")
-                                        } else {
-                                            user.user_id.clone()
-                                        };
-                                        guests.insert(
-                                            conn_id.to_string(),
-                                            PartyParticipant {
-                                                user_id: uid.clone(),
-                                                display_name: if user.display_name.trim().is_empty() {
-                                                    "Invitado Playzi".to_string()
-                                                } else {
-                                                    user.display_name
-                                                },
-                                                google_account_name: user.google_account_name,
-                                                is_host: false,
-                                                can_queue: true,
-                                                can_seek: true,
-                                                can_play_pause: true,
-                                                can_remove_queue: false,
-                                                joined_at: Utc::now().to_rfc3339(),
-                                            },
-                                        );
-                                        if let Some(sess) = state_clone.get_session(guild_id).await {
-                                            version += 1;
-                                            let wire = {
-                                                let guard = sess.lock().await;
-                                                let participants = build_participants(&guests, &host_user_id);
-                                                build_wire_state_from_session(&guard, &code_clone, &host_user_id, &participants, version)
-                                            };
-                                            if let Ok(welcome) = serde_json::to_string(&BridgeServerMessage::Welcome {
-                                                room_code: code_clone.clone(),
-                                                self_user_id: uid,
-                                                state: wire.clone(),
-                                            }) {
-                                                let env = json!({ "relayTo": conn_id, "payload": welcome }).to_string();
-                                                let _ = write.send(WsMessage::Text(env.into())).await;
-                                            }
-                                            if let Ok(sync) = serde_json::to_string(&BridgeServerMessage::StateSync { state: wire }) {
-                                                let env = json!({ "relayTo": "all", "payload": sync }).to_string();
-                                                let _ = write.send(WsMessage::Text(env.into())).await;
-                                            }
-                                        }
-                                    }
-                                    BridgeClientMessage::AddQueue { item, .. } => {
-                                        if let Some(sess) = state_clone.get_session(guild_id).await {
-                                            let host_uid = sess.lock().await.host_user_id;
-                                            let guest_name = guests
-                                                .get(conn_id)
-                                                .map(|g| g.display_name.clone())
-                                                .unwrap_or_else(|| "Playzi Desktop".to_string());
-                                            let party_item = PartyQueueItem {
-                                                id: String::new(),
-                                                url: item.url,
-                                                title: item.title,
-                                                thumbnail: item.thumbnail,
-                                                channel: item.channel,
-                                                duration_text: item.duration_text,
-                                                source_context: item.source_context,
-                                                added_by: PartyUserRef {
-                                                    user_id: conn_id.to_string(),
-                                                    display_name: guest_name,
-                                                    google_account_name: String::new(),
-                                                },
-                                                added_at: Utc::now().to_rfc3339(),
-                                            };
-                                            let track = party_item_to_queued_track(&party_item, host_uid);
-                                            let start_now = {
-                                                let mut guard = sess.lock().await;
-                                                if guard.current.is_none() {
-                                                    true
-                                                } else {
-                                                    guard.enqueue(track.clone());
-                                                    false
-                                                }
-                                            };
-                                            if start_now {
-                                                if let Err(err) = audio::start_track_playback(&ctx_clone, &state_clone, guild_id, track, 0.0).await {
-                                                    warn!("Watch Party guest add failed to play: {err:#}");
-                                                }
-                                            } else {
-                                                panel::upsert_panel(&ctx_clone, &state_clone, guild_id).await;
-                                                state_clone.notify_activity(guild_id);
-                                            }
-                                        }
-                                    }
-                                    BridgeClientMessage::PlaybackControl { is_playing, position_secs } => {
-                                        if let Some(playing) = is_playing {
-                                            if let Some(sess) = state_clone.get_session(guild_id).await {
-                                                let currently_paused = sess.lock().await.paused;
-                                                if currently_paused == playing {
-                                                    let _ = audio::toggle_pause(&ctx_clone, &state_clone, guild_id).await;
-                                                }
-                                            }
-                                        }
-                                        if let Some(pos) = position_secs {
-                                            let _ = audio::seek_current(&ctx_clone, &state_clone, guild_id, pos).await;
-                                        }
-                                    }
-                                    BridgeClientMessage::Ping { sent_at_ms } => {
-                                        if let Ok(pong) = serde_json::to_string(&BridgeServerMessage::Pong {
-                                            sent_at_ms,
-                                            server_time_ms: Utc::now().timestamp_millis(),
-                                        }) {
-                                            let env = json!({ "relayTo": conn_id, "payload": pong }).to_string();
-                                            let _ = write.send(WsMessage::Text(env.into())).await;
-                                        }
-                                    }
-                                    BridgeClientMessage::RemoveQueue { .. } => {}
+                            let replies = handle_host_relay_event(
+                                &ctx_clone,
+                                &state_clone,
+                                guild_id,
+                                &code_clone,
+                                &host_user_id,
+                                &mut guests,
+                                &mut version,
+                                &val,
+                            )
+                            .await;
+                            for env in replies {
+                                if write.send(WsMessage::Text(env.to_string().into())).await.is_err() {
+                                    break;
                                 }
                             }
                         }
@@ -690,11 +1191,18 @@ async fn apply_remote_wire_state(
         )
     };
 
+    let to_safe_track = |item: &PartyQueueItem| -> Option<QueuedTrack> {
+        let canonical = audio::canonicalize_youtube_track_url(&item.url).ok()?;
+        let mut t = party_item_to_queued_track(item, host_uid);
+        t.url = canonical;
+        Some(t)
+    };
+
     let remote_current = wire
         .playback
         .current_index
         .and_then(|idx| wire.queue.get(idx))
-        .map(|item| party_item_to_queued_track(item, host_uid));
+        .and_then(to_safe_track);
 
     // Sync upcoming queue items after current_index
     {
@@ -702,12 +1210,12 @@ async fn apply_remote_wire_state(
         let upcoming: VecDeque<QueuedTrack> = match wire.playback.current_index {
             Some(idx) if idx + 1 < wire.queue.len() => wire.queue[idx + 1..]
                 .iter()
-                .map(|i| party_item_to_queued_track(i, host_uid))
+                .filter_map(to_safe_track)
                 .collect(),
             None => wire
                 .queue
                 .iter()
-                .map(|i| party_item_to_queued_track(i, host_uid))
+                .filter_map(to_safe_track)
                 .collect(),
             _ => VecDeque::new(),
         };
@@ -796,5 +1304,23 @@ mod tests {
         );
         assert_eq!(normalize_room_code(" ab12cd ").unwrap(), "AB12CD");
         assert!(normalize_room_code("a").is_err());
+    }
+
+    #[test]
+    fn youtube_url_validation_blocks_flags_and_ssrf() {
+        assert_eq!(
+            audio::canonicalize_youtube_track_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123")
+                .unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            audio::canonicalize_youtube_track_url("https://youtu.be/dQw4w9WgXcQ").unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert!(audio::canonicalize_youtube_track_url("--exec=calc.exe").is_err());
+        assert!(audio::canonicalize_youtube_track_url("--config-locations=\\\\evil\\share").is_err());
+        assert!(audio::canonicalize_youtube_track_url("http://127.0.0.1:8765/api/state").is_err());
+        assert!(audio::canonicalize_youtube_track_url("file:///etc/passwd").is_err());
+        assert!(audio::canonicalize_youtube_track_url("https://example.com/watch?v=dQw4w9WgXcQ").is_err());
     }
 }

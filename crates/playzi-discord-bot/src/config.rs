@@ -22,6 +22,7 @@ pub struct BotConfig {
     pub open_base_url: Option<String>,
     pub discord_client_id: Option<String>,
     pub discord_client_secret: Option<String>,
+    pub activity_bind_addr: String,
     pub activity_port: u16,
     pub activity_bridge_url: Option<String>,
     pub activity_bridge_secret: Option<String>,
@@ -80,6 +81,8 @@ impl BotConfig {
         });
         let discord_client_id = get_var("DISCORD_CLIENT_ID");
         let discord_client_secret = get_var("DISCORD_CLIENT_SECRET");
+        let activity_bind_addr = get_var("DISCORD_ACTIVITY_BIND")
+            .unwrap_or_else(|| "127.0.0.1".to_string());
         let activity_port = get_var("DISCORD_ACTIVITY_PORT")
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|&p| p > 0)
@@ -105,6 +108,7 @@ impl BotConfig {
             open_base_url,
             discord_client_id,
             discord_client_secret,
+            activity_bind_addr,
             activity_port,
             activity_bridge_url,
             activity_bridge_secret,

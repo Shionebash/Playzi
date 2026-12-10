@@ -165,17 +165,18 @@ pub fn start_deeplink_listener(root: PathBuf, app: AppHandle) {
         return;
     };
 
-    let token = format!(
-        "{:016x}{:016x}",
-        std::process::id() as u64,
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
-    );
+    let token = playzi_core::party::generate_secret_token();
 
     let path = port_file_path(&root);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&path, format!("{}\n{}\n", local_addr.port(), token));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
 
     std::thread::spawn(move || {
         for incoming in listener.incoming().flatten() {
