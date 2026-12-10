@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -38,9 +38,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Install yt-worker production dependencies
         working-directory: yt-worker
@@ -118,7 +118,7 @@ jobs:
       # Once approved at https://signpath.org, add a signing job or step using
       # `signpath/github-action-submit-signing-request` pointing to `playzi-windows-nsis`.
       - name: Upload NSIS installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: playzi-windows-nsis
           path: |
