@@ -2,6 +2,7 @@ const el = {
   emptyStage: document.getElementById("empty-stage"),
   emptyTitle: document.getElementById("empty-title"),
   emptySub: document.getElementById("empty-sub"),
+  emptyDiag: document.getElementById("empty-diag"),
   visualStage: document.getElementById("visual-stage"),
   stageArt: document.getElementById("stage-art"),
   stageEq: document.getElementById("stage-eq"),
@@ -12,13 +13,35 @@ const el = {
   progressFill: document.getElementById("progress-fill"),
 };
 
+const ACTIVITY_VERSION = "v1.4.2";
 const POLL_INTERVAL_MS = 1200;
-const params = new URLSearchParams(window.location.search);
+const SNOWFLAKE_RE = /^\d{1,30}$/;
 
-let channelId = (params.get("channel_id") || params.get("channelId") || "").trim();
-let guildId = (params.get("guild_id") || params.get("guildId") || "").trim();
+function parseSnowflake(val) {
+  const s = String(val || "").trim();
+  return SNOWFLAKE_RE.test(s) ? s : "";
+}
+
+function readInitialParams() {
+  const merged = new URLSearchParams(window.location.search);
+  if (window.location.hash && window.location.hash.includes("=")) {
+    const hashStr = window.location.hash.replace(/^#\/?\??/, "");
+    const hashParams = new URLSearchParams(hashStr);
+    for (const [k, v] of hashParams.entries()) {
+      if (!merged.has(k)) merged.set(k, v);
+    }
+  }
+  return merged;
+}
+
+const params = readInitialParams();
+const platform = (params.get("platform") || "web").trim();
+let channelId = parseSnowflake(params.get("channel_id") || params.get("channelId"));
+let guildId = parseSnowflake(params.get("guild_id") || params.get("guildId"));
 const frameId = (params.get("frame_id") || "").trim();
 
+let apiPrefix = "";
+let lastPollDiag = "conectando…";
 let roomState = null;
 let lastStateReceivedAt = Date.now();
 let pollTimer = null;
@@ -28,6 +51,35 @@ let ytReady = false;
 let ytFailed = false;
 let currentVideoId = null;
 let videoMuted = true;
+
+function shortId(id) {
+  return id ? `…${id.slice(-4)}` : "—";
+}
+
+function updateDiagUI() {
+  if (!el.emptyDiag) return;
+  el.emptyDiag.textContent = `${ACTIVITY_VERSION} · ${platform} · ch:${shortId(channelId)} · g:${shortId(guildId)} · ${lastPollDiag}`;
+}
+
+async function fetchApi(path) {
+  const prefixes = apiPrefix ? [apiPrefix, apiPrefix === "/.proxy" ? "" : "/.proxy"] : ["", "/.proxy"];
+  let lastErr = null;
+  let lastResp = null;
+  for (const prefix of prefixes) {
+    try {
+      const resp = await fetch(`${prefix}${path}`, { cache: "no-store" });
+      if (resp.ok || resp.status !== 404) {
+        if (resp.ok) apiPrefix = prefix;
+        return resp;
+      }
+      lastResp = resp;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastResp) return lastResp;
+  throw lastErr || new Error("fetch failed");
+}
 
 function estimatedPosition() {
   if (!roomState || !roomState.current) return 0;
@@ -39,7 +91,7 @@ function estimatedPosition() {
 
 function thumbUrl(videoId) {
   if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return "";
-  return `/api/activity-thumb?v=${encodeURIComponent(videoId)}&q=hq`;
+  return `${apiPrefix}/api/activity-thumb?v=${encodeURIComponent(videoId)}&q=hq`;
 }
 
 window.onYouTubeIframeAPIReady = () => {
@@ -110,6 +162,7 @@ function syncStage() {
       currentVideoId = null;
       try { ytPlayer.stopVideo(); } catch (_) {}
     }
+    updateDiagUI();
     updateProgressUI();
     return;
   }
@@ -176,16 +229,27 @@ async function pollActivityState() {
     const qs = new URLSearchParams();
     if (channelId) qs.set("channelId", channelId);
     if (guildId) qs.set("guildId", guildId);
-    const resp = await fetch(`/api/activity?${qs.toString()}`, { cache: "no-store" });
-    if (!resp.ok) return;
+    const resp = await fetchApi(`/api/activity?${qs.toString()}`);
+    if (!resp.ok) {
+      lastPollDiag = `HTTP ${resp.status}`;
+      updateDiagUI();
+      return;
+    }
     const data = await resp.json();
     if (data?.ok) {
       roomState = data.room;
       lastStateReceivedAt = Date.now();
+      lastPollDiag = data.botOnline
+        ? (data.room?.current ? "activo" : "sala lista")
+        : "bot offline / sin sala";
       syncStage();
+    } else {
+      lastPollDiag = data?.error ? `err: ${String(data.error).slice(0, 40)}` : "respuesta inválida";
+      updateDiagUI();
     }
-  } catch (_) {
-    // Keep last state until next tick
+  } catch (err) {
+    lastPollDiag = `red: ${String(err?.message || err || "error").slice(0, 40)}`;
+    updateDiagUI();
   } finally {
     pollInFlight = false;
   }
@@ -194,9 +258,11 @@ async function pollActivityState() {
 function startPolling() {
   if (pollTimer) clearTimeout(pollTimer);
   if (!channelId && !guildId) {
+    lastPollDiag = "sin channel_id/guild_id";
     syncStage();
     return;
   }
+  updateDiagUI();
   const tick = async () => {
     await pollActivityState();
     pollTimer = setTimeout(tick, POLL_INTERVAL_MS);
@@ -227,7 +293,35 @@ async function initDiscordHandshake() {
           ],
           "*"
         );
+        if (channelId && !guildId) {
+          window.parent.postMessage(
+            [
+              1,
+              {
+                cmd: "GET_CHANNEL",
+                nonce: "playzi-get-channel",
+                args: { channel_id: channelId },
+              },
+            ],
+            "*"
+          );
+        }
       } catch (_) {}
+    }
+
+    if (payload.cmd === "GET_CHANNEL" && payload.data) {
+      const nextChannel = parseSnowflake(payload.data.id);
+      const nextGuild = parseSnowflake(payload.data.guild_id);
+      let changed = false;
+      if (!channelId && nextChannel) {
+        channelId = nextChannel;
+        changed = true;
+      }
+      if (!guildId && nextGuild) {
+        guildId = nextGuild;
+        changed = true;
+      }
+      if (changed) startPolling();
     }
 
     if (payload.evt === "ACTIVITY_LAYOUT_MODE_UPDATE" && payload.data) {
@@ -237,7 +331,7 @@ async function initDiscordHandshake() {
   });
 
   try {
-    const cfgResp = await fetch("/api/activity-config", { cache: "no-store" });
+    const cfgResp = await fetchApi("/api/activity-config");
     if (!cfgResp.ok) return;
     const cfg = await cfgResp.json();
     if (!cfg?.clientId) return;

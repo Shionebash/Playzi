@@ -194,6 +194,16 @@ code {
   line-height: 1.5;
 }
 
+.empty-diag {
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--tx2);
+  opacity: .72;
+  max-width: 60ch;
+  overflow-wrap: anywhere;
+}
+
 /* Floating local audio button */
 .floating-mute {
   position: fixed;
@@ -248,7 +258,8 @@ code {
 /* Discord miniature / PiP tile adjustments */
 body.is-pip .floating-mute,
 body.is-pip .stage-sub,
-body.is-pip .empty-sub {
+body.is-pip .empty-sub,
+body.is-pip .empty-diag {
   display: none !important;
 }
 
@@ -261,7 +272,8 @@ body.is-pip .stage-title { font-size: 13px; }
 @media (max-width: 560px), (max-height: 360px) {
   .floating-mute,
   .stage-sub,
-  .empty-sub {
+  .empty-sub,
+  .empty-diag {
     display: none !important;
   }
   .empty-brand { gap: 8px; }

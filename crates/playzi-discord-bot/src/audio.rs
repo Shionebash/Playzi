@@ -126,8 +126,9 @@ fn validate_resolved_stream_url(stream_url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a direct ffmpeg-compatible audio stream URL via the bot's `.venv` `yt-dlp`
-/// using IPv4 (avoiding InnerTube `c=IOS` 403 errors and IPv6/IPv4 mismatch in ffmpeg).
+/// Resolves a direct ffmpeg-compatible audio stream URL via the bot's `.venv` `yt-dlp`.
+/// Uses the OS default IP family (no `--force-ipv4`) so `yt-dlp` and `ffmpeg` bind the same
+/// IPv4/IPv6 address and avoid YouTube `403 Forbidden` IP-mismatch rejections.
 pub async fn resolve_direct_audio_stream(
     state: &BotState,
     track_url: &str,
@@ -147,7 +148,6 @@ pub async fn resolve_direct_audio_stream(
         .args([
             "--no-playlist",
             "--no-warnings",
-            "--force-ipv4",
             "-f",
             "bestaudio/best",
             "-j",
@@ -246,11 +246,13 @@ pub async fn start_track_playback(
     // If starting right inside a SponsorBlock segment (e.g. intro), jump past it immediately
     let effective_seek = adjust_seek_past_segment(seek_secs.max(0.0), &segments);
 
+    let cache_key = canonicalize_youtube_track_url(&track.url).ok();
     let input = build_ffmpeg_input(
         &state.config.ffmpeg_path,
         &stream_url,
         &http_headers,
         effective_seek,
+        Some((state.clone(), cache_key)),
     )?;
 
     let manager = songbird::get(ctx)
@@ -483,6 +485,7 @@ fn build_ffmpeg_input(
     stream_url: &str,
     http_headers: &HashMap<String, String>,
     seek_secs: f64,
+    cache_evict: Option<(Arc<BotState>, Option<String>)>,
 ) -> Result<Input> {
     validate_resolved_stream_url(stream_url)?;
     let mut cmd = StdCommand::new(ffmpeg_path);
@@ -548,10 +551,19 @@ fn build_ffmpeg_input(
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
+            let mut evicted = false;
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     warn!("ffmpeg stderr: {trimmed}");
+                    if !evicted
+                        && (trimmed.contains("403 Forbidden") || trimmed.contains("404 Not Found"))
+                    {
+                        evicted = true;
+                        if let Some((state, Some(key))) = &cache_evict {
+                            state.resolved_streams.blocking_write().remove(key);
+                        }
+                    }
                 }
             }
         });
