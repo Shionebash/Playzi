@@ -155,11 +155,30 @@ code {
   background: radial-gradient(circle at 50% 40%, var(--accent-dim), var(--bg) 72%);
 }
 
+.empty-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
 .empty-logo {
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
   border-radius: 12px;
-  object-fit: contain;
+  object-fit: cover;
+  background: #f3f2f8;
+  border: 1.5px solid var(--accent);
+  box-shadow: 0 4px 16px var(--accent-glow);
+}
+
+.logo-wordmark {
+  height: 26px;
+  width: auto;
+  flex-shrink: 0;
+  display: block;
 }
 
 .empty-title {
@@ -233,7 +252,9 @@ body.is-pip .empty-sub {
   display: none !important;
 }
 
-body.is-pip .empty-logo { width: 32px; height: 32px; }
+body.is-pip .empty-brand { gap: 8px; }
+body.is-pip .empty-logo { width: 30px; height: 30px; border-radius: 9px; }
+body.is-pip .logo-wordmark { height: 18px; }
 body.is-pip .empty-title { font-size: 13px; }
 body.is-pip .stage-title { font-size: 13px; }
 
@@ -243,7 +264,9 @@ body.is-pip .stage-title { font-size: 13px; }
   .empty-sub {
     display: none !important;
   }
-  .empty-logo { width: 32px; height: 32px; }
+  .empty-brand { gap: 8px; }
+  .empty-logo { width: 30px; height: 30px; border-radius: 9px; }
+  .logo-wordmark { height: 18px; }
   .empty-title { font-size: 13px; }
   .stage-title { font-size: 13px; }
 }
