@@ -768,12 +768,17 @@ pub async fn watchparty(
     .await;
 
     let (message_content, activity_text) = match invite_result {
-        Ok(invite_url) => (
-            Some(format!("🎮 **Lanzar Playzi Activity en <#{voice_channel_id}>:** {invite_url}")),
-            format!(
-                "Haz clic en la invitación nativa de **Playzi Activity** en este mensaje para abrir el reproductor sincronizado directamente dentro de Discord."
-            ),
-        ),
+        Ok((invite_url, invite_code)) => {
+            if let Some(sess) = ctx.data().get_session(guild_id).await {
+                sess.lock().await.activity_invite_codes.push(invite_code);
+            }
+            (
+                Some(format!("🎮 **Lanzar Playzi Activity en <#{voice_channel_id}>:** {invite_url}")),
+                format!(
+                    "Haz clic en la invitación nativa de **Playzi Activity** en este mensaje para abrir el reproductor sincronizado directamente dentro de Discord."
+                ),
+            )
+        }
         Err(reason) => (
             None,
             format!(
@@ -852,7 +857,10 @@ pub async fn activity(ctx: Context<'_>) -> Result<(), Error> {
     )
     .await
     {
-        Ok(invite_url) => {
+        Ok((invite_url, invite_code)) => {
+            if let Some(sess) = ctx.data().get_session(guild_id).await {
+                sess.lock().await.activity_invite_codes.push(invite_code);
+            }
             ctx.say(format!(
                 "🎮 **Playzi Activity** lista en <#{voice_channel_id}>:\n{invite_url}"
             ))
@@ -873,7 +881,7 @@ pub async fn create_activity_invite_url(
     http: &Http,
     voice_channel_id: ChannelId,
     client_id_raw: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let raw = client_id_raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -887,7 +895,7 @@ pub async fn create_activity_invite_url(
         .create_invite(
             http,
             CreateInvite::new()
-                .max_age(86_400)
+                .max_age(3_600)
                 .max_uses(0)
                 .target_type(InviteTargetType::EmbeddedApplication)
                 .target_application_id(app_id),
@@ -895,7 +903,8 @@ pub async fn create_activity_invite_url(
         .await
         .map_err(|err| format!("permiso `CREATE_INSTANT_INVITE` o Activities requerido ({err})"))?;
 
-    Ok(format!("https://discord.gg/{}", invite.code))
+    let url = format!("https://discord.gg/{}", invite.code);
+    Ok((url, invite.code))
 }
 
 async fn reply_ephemeral(ctx: &Context<'_>, content: impl Into<String>) -> Result<(), Error> {

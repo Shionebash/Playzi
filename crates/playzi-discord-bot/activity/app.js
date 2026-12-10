@@ -1,34 +1,20 @@
 const el = {
-  ambient: document.getElementById("ambient-backdrop"),
-  roomStatus: document.getElementById("room-status"),
-  roomStatusText: document.getElementById("room-status-text"),
-  partyBadge: document.getElementById("party-badge"),
-  btnTheme: document.getElementById("btn-theme"),
-  btnMute: document.getElementById("btn-mute-video"),
   emptyStage: document.getElementById("empty-stage"),
+  emptyTitle: document.getElementById("empty-title"),
+  emptySub: document.getElementById("empty-sub"),
   visualStage: document.getElementById("visual-stage"),
   stageArt: document.getElementById("stage-art"),
   stageEq: document.getElementById("stage-eq"),
-  stagePipTitle: document.getElementById("stage-pip-title"),
-  pipProgressFill: document.getElementById("pip-progress-fill"),
-  npTitle: document.getElementById("np-title"),
-  npChannel: document.getElementById("np-channel"),
-  playbackBadge: document.getElementById("playback-badge"),
-  npRequester: document.getElementById("np-requester"),
-  npRepeat: document.getElementById("np-repeat"),
-  npMode: document.getElementById("np-mode"),
+  stageTitle: document.getElementById("stage-title"),
+  stageSub: document.getElementById("stage-sub"),
+  btnMute: document.getElementById("btn-mute-video"),
   progressBar: document.getElementById("progress-bar"),
   progressFill: document.getElementById("progress-fill"),
-  timeCurrent: document.getElementById("time-current"),
-  timeTotal: document.getElementById("time-total"),
-  queueCount: document.getElementById("queue-count"),
-  queueCurrentWrap: document.getElementById("queue-current-wrap"),
-  queueList: document.getElementById("queue-list"),
-  queueEmpty: document.getElementById("queue-empty"),
 };
 
 const params = new URLSearchParams(window.location.search);
 let channelId = (params.get("channel_id") || params.get("channelId") || "").trim();
+let guildId = (params.get("guild_id") || params.get("guildId") || "").trim();
 const frameId = (params.get("frame_id") || "").trim();
 
 let ws = null;
@@ -39,46 +25,6 @@ let ytReady = false;
 let ytFailed = false;
 let currentVideoId = null;
 let videoMuted = true;
-let lastQueueSignature = "";
-
-function applySavedAppearance() {
-  const savedColor = localStorage.getItem("playzi-color") || "pink";
-  const savedTheme = localStorage.getItem("playzi-theme") || "dark";
-  document.documentElement.dataset.color = savedColor;
-  document.documentElement.dataset.theme = savedTheme;
-  syncColorDots();
-}
-
-function syncColorDots() {
-  const active = document.documentElement.dataset.color || "pink";
-  document.querySelectorAll(".color-dot").forEach((dot) => {
-    dot.classList.toggle("active", dot.dataset.colorPreset === active);
-  });
-}
-
-document.addEventListener("click", (ev) => {
-  const dot = ev.target.closest("[data-color-preset]");
-  if (!dot) return;
-  const color = dot.dataset.colorPreset;
-  document.documentElement.dataset.color = color;
-  try { localStorage.setItem("playzi-color", color); } catch (_) {}
-  syncColorDots();
-});
-
-el.btnTheme.addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
-  document.documentElement.dataset.theme = next;
-  try { localStorage.setItem("playzi-theme", next); } catch (_) {}
-});
-
-function formatTime(secs) {
-  const s = Math.max(0, Math.floor(Number(secs) || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-  return `${m}:${String(rem).padStart(2, "0")}`;
-}
 
 function estimatedPosition() {
   if (!roomState || !roomState.current) return 0;
@@ -88,15 +34,9 @@ function estimatedPosition() {
   return Math.max(0, base + elapsed);
 }
 
-function thumbUrl(videoId, hq = false) {
+function thumbUrl(videoId) {
   if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return "";
-  return `/api/activity-thumb?v=${encodeURIComponent(videoId)}${hq ? "&q=hq" : ""}`;
-}
-
-function setStatusPill(text, ok) {
-  el.roomStatusText.textContent = text;
-  el.roomStatus.classList.toggle("status-pill--ok", Boolean(ok));
-  el.roomStatus.classList.toggle("status-pill--muted", !ok);
+  return `/api/activity-thumb?v=${encodeURIComponent(videoId)}&q=hq`;
 }
 
 window.onYouTubeIframeAPIReady = () => {
@@ -131,39 +71,58 @@ window.onYouTubeIframeAPIReady = () => {
   }
 };
 
-function updateAmbientBackdrop(videoId) {
-  const art = thumbUrl(videoId, true);
-  if (art) {
-    el.ambient.style.backgroundImage = `url("${art}")`;
-    el.ambient.classList.add("is-active");
-  } else {
-    el.ambient.style.backgroundImage = "";
-    el.ambient.classList.remove("is-active");
+function updateProgressUI() {
+  const cur = roomState?.active ? roomState.current : null;
+  if (!cur) {
+    el.progressFill.style.width = "0%";
+    el.progressBar.setAttribute("aria-valuenow", "0");
+    return;
   }
+  const pos = estimatedPosition();
+  const total = Number(cur.durationSecs) || 0;
+  const pct = total > 0 ? Math.min(100, Math.max(0, (pos / total) * 100)) : 100;
+  el.progressFill.style.width = `${pct.toFixed(1)}%`;
+  el.progressBar.setAttribute("aria-valuenow", String(Math.round(pct)));
 }
 
 function syncStage() {
-  const cur = roomState?.active ? roomState.current : null;
+  const active = Boolean(roomState?.active);
+  const cur = active ? roomState.current : null;
+
   if (!cur) {
     el.emptyStage.classList.remove("hidden");
     el.visualStage.classList.add("hidden");
-    updateAmbientBackdrop(null);
+    el.btnMute.classList.add("hidden");
+    if (!channelId && !guildId) {
+      el.emptyTitle.textContent = "Abre desde un canal de voz";
+      el.emptySub.innerHTML = "Lanza <code>/activity</code> en Discord para conectar el reproductor.";
+    } else if (active) {
+      el.emptyTitle.textContent = "Sala lista";
+      el.emptySub.innerHTML = "Usa <code>/play</code> en Discord para reproducir música o videos.";
+    } else {
+      el.emptyTitle.textContent = "Sin sesión activa";
+      el.emptySub.innerHTML = "Usa <code>/play</code> en Discord para reproducir en este canal de voz.";
+    }
     if (ytReady && ytPlayer && currentVideoId) {
       currentVideoId = null;
       try { ytPlayer.stopVideo(); } catch (_) {}
     }
+    updateProgressUI();
     return;
   }
 
   el.emptyStage.classList.add("hidden");
-  updateAmbientBackdrop(cur.videoId);
-
   const showFallback = !ytReady || ytFailed || !cur.videoId;
   el.visualStage.classList.toggle("hidden", !showFallback);
-  el.stageEq.classList.toggle("is-paused", Boolean(roomState.paused));
-  el.stagePipTitle.textContent = cur.title || "";
+  el.btnMute.classList.toggle("hidden", showFallback);
 
-  const artUrl = thumbUrl(cur.videoId, true);
+  el.stageEq.classList.toggle("is-paused", Boolean(roomState.paused));
+  el.stageTitle.textContent = cur.title || "";
+  el.stageSub.textContent = [cur.channel, cur.requestedByName ? `Pedido por ${cur.requestedByName}` : ""]
+    .filter(Boolean)
+    .join(" • ");
+
+  const artUrl = thumbUrl(cur.videoId);
   if (artUrl) {
     if (el.stageArt.dataset.src !== artUrl) {
       el.stageArt.dataset.src = artUrl;
@@ -174,6 +133,8 @@ function syncStage() {
   } else {
     el.stageArt.classList.add("hidden");
   }
+
+  updateProgressUI();
 
   if (!ytReady || !ytPlayer || ytFailed || !cur.videoId) return;
 
@@ -205,162 +166,16 @@ function syncStage() {
   }
 }
 
-function buildQueueRow(item, idxText, isActive) {
-  const row = document.createElement("div");
-  row.className = isActive ? "queue-item active" : "queue-item";
-
-  const idx = document.createElement("div");
-  idx.className = "queue-idx";
-  idx.textContent = idxText;
-
-  const thumbWrap = document.createElement("div");
-  thumbWrap.className = "queue-thumb-wrap";
-  const src = thumbUrl(item.videoId, false);
-  if (src) {
-    const img = document.createElement("img");
-    img.className = "queue-thumb";
-    img.src = src;
-    img.alt = "";
-    img.loading = "lazy";
-    img.onerror = () => { thumbWrap.textContent = "♪"; };
-    thumbWrap.appendChild(img);
-  } else {
-    thumbWrap.textContent = "♪";
-  }
-
-  const info = document.createElement("div");
-  info.className = "queue-info";
-
-  const title = document.createElement("div");
-  title.className = "queue-title";
-  title.textContent = item.title || "Sin título";
-
-  const meta = document.createElement("div");
-  meta.className = "queue-meta";
-  const parts = [];
-  if (item.channel) parts.push(item.channel);
-  if (item.durationText) parts.push(item.durationText);
-  if (item.requestedByName) parts.push(item.requestedByName);
-  meta.textContent = parts.join(" • ") || "YouTube";
-
-  info.append(title, meta);
-  row.append(idx, thumbWrap, info);
-  return row;
-}
-
-function updateProgressUI() {
-  const cur = roomState?.active ? roomState.current : null;
-  if (!cur) {
-    el.timeCurrent.textContent = "0:00";
-    el.timeTotal.textContent = "0:00";
-    el.progressFill.style.width = "0%";
-    el.pipProgressFill.style.width = "0%";
-    el.progressBar.setAttribute("aria-valuenow", "0");
-    return;
-  }
-
-  const pos = estimatedPosition();
-  const total = Number(cur.durationSecs) || 0;
-  el.timeCurrent.textContent = formatTime(pos);
-  el.timeTotal.textContent = total > 0 ? formatTime(total) : (cur.durationText || "En vivo");
-
-  const pct = total > 0 ? Math.min(100, Math.max(0, (pos / total) * 100)) : 100;
-  el.progressFill.style.width = `${pct.toFixed(1)}%`;
-  el.pipProgressFill.style.width = `${pct.toFixed(1)}%`;
-  el.progressBar.setAttribute("aria-valuenow", String(Math.round(pct)));
-}
-
-function renderState() {
-  if (!roomState || !roomState.active) {
-    setStatusPill(channelId ? "Sin sesión activa" : "Abre desde un canal de voz", false);
-    el.partyBadge.classList.add("hidden");
-    el.playbackBadge.classList.add("hidden");
-    el.npTitle.textContent = "Sin reproducción activa";
-    el.npChannel.textContent = "Usa /play en Discord para empezar en este canal de voz.";
-    el.npRequester.textContent = "Modo solo visual";
-    el.npRepeat.textContent = "Repetición: Off";
-    el.npMode.textContent = "Control por comandos";
-    el.queueCount.textContent = "0";
-    el.queueCurrentWrap.innerHTML = "";
-    el.queueCurrentWrap.classList.add("hidden");
-    el.queueList.innerHTML = "";
-    el.queueEmpty.classList.remove("hidden");
-    lastQueueSignature = "";
-    updateProgressUI();
+function connectWebSocket() {
+  if (!channelId && !guildId) {
     syncStage();
     return;
   }
-
-  setStatusPill(roomState.paused ? "En pausa" : "Sincronizado", true);
-
-  if (roomState.linkedPartyCode) {
-    el.partyBadge.textContent = `◈ Watch Party ${roomState.linkedPartyCode}`;
-    el.partyBadge.classList.remove("hidden");
-  } else {
-    el.partyBadge.classList.add("hidden");
-  }
-
-  const cur = roomState.current;
-  if (cur) {
-    el.npTitle.textContent = cur.title;
-    el.npChannel.textContent = cur.channel || "YouTube";
-    el.npRequester.textContent = `Pedido por ${cur.requestedByName || "Discord"}`;
-    el.playbackBadge.textContent = roomState.paused ? "⏸ Pausado" : "▶ Reproduciendo";
-    el.playbackBadge.classList.toggle("is-paused", Boolean(roomState.paused));
-    el.playbackBadge.classList.remove("hidden");
-  } else {
-    el.npTitle.textContent = "Cola en espera";
-    el.npChannel.textContent = "Usa /play en Discord para agregar una canción.";
-    el.npRequester.textContent = "Sala lista";
-    el.playbackBadge.classList.add("hidden");
-  }
-
-  el.npRepeat.textContent = `Repetición: ${roomState.repeatLabel || "Off"}`;
-  el.npMode.textContent = `Modo: ${roomState.controlModeLabel || "Comandos"}`;
-
-  const queue = Array.isArray(roomState.queue) ? roomState.queue : [];
-  el.queueCount.textContent = String(queue.length);
-
-  const sig = JSON.stringify({
-    cur: cur ? [cur.videoId, cur.title, roomState.paused] : null,
-    q: queue.map((t) => [t.videoId, t.title, t.requestedByName]),
-  });
-
-  if (sig !== lastQueueSignature) {
-    lastQueueSignature = sig;
-    el.queueCurrentWrap.innerHTML = "";
-    if (cur) {
-      el.queueCurrentWrap.appendChild(buildQueueRow(cur, roomState.paused ? "⏸" : "▶", true));
-      el.queueCurrentWrap.classList.remove("hidden");
-    } else {
-      el.queueCurrentWrap.classList.add("hidden");
-    }
-
-    el.queueList.innerHTML = "";
-    if (queue.length === 0 && !cur) {
-      el.queueEmpty.classList.remove("hidden");
-    } else {
-      el.queueEmpty.classList.add("hidden");
-      queue.forEach((item, idx) => {
-        const li = document.createElement("li");
-        li.appendChild(buildQueueRow(item, String(idx + 1), false));
-        el.queueList.appendChild(li);
-      });
-    }
-  }
-
-  updateProgressUI();
-  syncStage();
-}
-
-function connectWebSocket() {
-  if (!channelId) {
-    renderState();
-    return;
-  }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${window.location.host}/ws/activity?channelId=${encodeURIComponent(channelId)}`;
-  ws = new WebSocket(url);
+  const qs = new URLSearchParams();
+  if (channelId) qs.set("channelId", channelId);
+  if (guildId) qs.set("guildId", guildId);
+  ws = new WebSocket(`${proto}//${window.location.host}/ws/activity?${qs.toString()}`);
 
   ws.onmessage = (event) => {
     try {
@@ -368,13 +183,12 @@ function connectWebSocket() {
       if (msg.type === "state") {
         roomState = msg.room;
         lastStateReceivedAt = Date.now();
-        renderState();
+        syncStage();
       }
     } catch (_) {}
   };
 
   ws.onclose = () => {
-    setStatusPill("Reconectando...", false);
     setTimeout(connectWebSocket, 2500);
   };
 }
@@ -447,6 +261,5 @@ setInterval(() => {
   updateProgressUI();
 }, 500);
 
-applySavedAppearance();
 initDiscordHandshake();
 connectWebSocket();

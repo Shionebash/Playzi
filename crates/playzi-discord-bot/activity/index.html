@@ -3,127 +3,44 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Playzi — Discord Activity</title>
+  <title>Playzi</title>
   <link rel="icon" href="/playzi-logo.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="ambient-backdrop" class="ambient-backdrop" aria-hidden="true"></div>
+  <main class="player-stage" id="video-wrap">
+    <div id="yt-player"></div>
 
-  <div class="activity-shell">
-    <header class="toolbar">
-      <div class="brand">
-        <img class="logo-icon" src="/playzi-logo.png" alt="Playzi" />
-        <span class="logo-text">Playzi</span>
-        <span id="room-status" class="status-pill status-pill--muted">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="room-status-text">Conectando...</span>
-        </span>
-        <span id="party-badge" class="status-pill status-pill--accent hidden"></span>
+    <!-- Visual fallback if YouTube iframe is blocked by Discord CSP or loading -->
+    <div id="visual-stage" class="visual-stage hidden">
+      <img id="stage-art" class="stage-art hidden" alt="" />
+      <div class="stage-scrim"></div>
+      <div class="stage-center">
+        <div class="stage-eq" id="stage-eq" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <h1 id="stage-title" class="stage-title"></h1>
+        <p id="stage-sub" class="stage-sub"></p>
       </div>
+    </div>
 
-      <div class="toolbar-actions">
-        <div class="color-picker-group" role="group" aria-label="Color de acento">
-          <button type="button" class="color-dot" data-color-preset="pink" title="Rosa" style="background:oklch(.64 .23 10)"></button>
-          <button type="button" class="color-dot" data-color-preset="amber" title="Ámbar" style="background:oklch(.70 .17 65)"></button>
-          <button type="button" class="color-dot" data-color-preset="blue" title="Azul" style="background:oklch(.64 .20 240)"></button>
-          <button type="button" class="color-dot" data-color-preset="purple" title="Morado" style="background:oklch(.65 .20 285)"></button>
-          <button type="button" class="color-dot" data-color-preset="green" title="Verde" style="background:oklch(.60 .19 155)"></button>
-          <button type="button" class="color-dot" data-color-preset="teal" title="Turquesa" style="background:oklch(.61 .19 196)"></button>
-        </div>
-        <button id="btn-theme" class="btn-ghost btn-icon" type="button" title="Cambiar tema">◐</button>
-        <button id="btn-mute-video" class="btn-ghost" type="button" title="El audio suena en el canal de voz de Discord">
-          🔇 Audio en VC
-        </button>
-      </div>
-    </header>
+    <!-- Minimal empty / disconnected state -->
+    <div id="empty-stage" class="empty-stage">
+      <img class="empty-logo" src="/playzi-logo.png" alt="Playzi" />
+      <p id="empty-title" class="empty-title">Sin sesión activa</p>
+      <p id="empty-sub" class="empty-sub">Usa <code>/play</code> en Discord para reproducir en este canal de voz.</p>
+    </div>
 
-    <main class="watch-layout">
-      <section class="watch-main">
-        <div class="watch-video-stage">
-          <div class="watch-video-wrap" id="video-wrap">
-            <div id="yt-player"></div>
+    <!-- Floating local audio toggle (hidden in PiP/miniature mode) -->
+    <button id="btn-mute-video" class="floating-mute hidden" type="button" title="El audio suena en el canal de voz de Discord">
+      🔇 Audio en VC
+    </button>
 
-            <!-- Visual stage fallback when YouTube iframe is blocked by Discord CSP or loading -->
-            <div id="visual-stage" class="visual-stage hidden">
-              <img id="stage-art" class="stage-art hidden" alt="" />
-              <div class="stage-scrim"></div>
-              <div class="stage-overlay">
-                <div class="stage-eq" id="stage-eq" aria-hidden="true">
-                  <span></span><span></span><span></span><span></span>
-                </div>
-                <div id="stage-pip-title" class="stage-pip-title"></div>
-              </div>
-              <div class="pip-progress-bar" aria-hidden="true">
-                <div id="pip-progress-fill" class="pip-progress-fill"></div>
-              </div>
-            </div>
-
-            <!-- Empty state when no track is playing -->
-            <div id="empty-stage" class="empty-stage">
-              <img class="empty-logo" src="/playzi-logo.png" alt="Playzi" />
-              <p class="empty-title">Sin reproducción activa</p>
-              <p class="empty-sub">Usa <code>/play</code> en Discord para reproducir música o videos en esta sala.</p>
-            </div>
-          </div>
-        </div>
-
-        <div id="watch-info" class="watch-info">
-          <div class="watch-header-row">
-            <div class="watch-titles">
-              <h1 id="np-title" class="watch-title">Esperando música...</h1>
-              <div id="np-channel" class="watch-channel">Usa /play en el canal de voz</div>
-            </div>
-            <span id="playback-badge" class="playback-badge hidden">▶ En vivo</span>
-          </div>
-
-          <div class="watch-meta-row" id="np-meta-row">
-            <span id="np-requester">Modo solo visual</span>
-            <span class="watch-meta-sep">•</span>
-            <span id="np-repeat">Repetición: Off</span>
-            <span class="watch-meta-sep">•</span>
-            <span id="np-mode">Control por comandos</span>
-          </div>
-
-          <div class="progress-wrap" role="progressbar" aria-label="Progreso de reproducción" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar">
-            <span id="time-current" class="time-code">0:00</span>
-            <div class="progress-track">
-              <div id="progress-fill" class="progress-fill"></div>
-            </div>
-            <span id="time-total" class="time-code">0:00</span>
-          </div>
-        </div>
-      </section>
-
-      <aside class="watch-sidebar">
-        <div class="watch-queue-hdr">
-          <span>COLA DE REPRODUCCIÓN</span>
-          <span id="queue-count" class="queue-badge">0</span>
-        </div>
-
-        <div class="watch-queue-list" id="queue-scroll">
-          <div id="queue-current-wrap" class="hidden"></div>
-          <ul id="queue-list" class="queue-list"></ul>
-          <div id="queue-empty" class="queue-empty">
-            <p class="queue-empty-title">La cola está vacía</p>
-            <p class="queue-empty-sub">Agrega canciones desde Discord con <code>/play</code>.</p>
-          </div>
-        </div>
-
-        <footer class="cmd-hints" aria-label="Comandos de Discord">
-          <span class="cmd-hint-label">Comandos</span>
-          <div class="cmd-chips">
-            <code>/play</code>
-            <code>/pause</code>
-            <code>/skip</code>
-            <code>/queue</code>
-            <code>/repeat</code>
-            <code>/shuffle</code>
-          </div>
-        </footer>
-      </aside>
-    </main>
-  </div>
+    <!-- Thin Playzi accent progress bar along bottom edge -->
+    <div class="progress-bar" id="progress-bar" role="progressbar" aria-label="Progreso" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div id="progress-fill" class="progress-fill"></div>
+    </div>
+  </main>
 
   <script src="https://www.youtube.com/iframe_api" async></script>
   <script type="module" src="/app.js"></script>

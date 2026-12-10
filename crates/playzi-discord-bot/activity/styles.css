@@ -1,273 +1,50 @@
-/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   Playzi Discord Activity · Playzi Desktop v2 Tokens
-   Visual-only player + Discord PiP/miniature video mode
-   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
+/* Playzi Discord Activity · Player-Only Full-Viewport View */
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
   font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --ah: 10;  --ac: .23;  --al: .64;
-  --accent:      oklch(var(--al) var(--ac) var(--ah));
-  --accent-dim:  oklch(var(--al) var(--ac) var(--ah) / .14);
-  --accent-glow: oklch(var(--al) var(--ac) var(--ah) / .28);
-  --accent-fg:   #fff;
-  --spring: cubic-bezier(.34, 1.56, .64, 1);
-  --smooth: cubic-bezier(.16, 1, .3, 1);
-  --io:     cubic-bezier(.4, 0, .2, 1);
-}
-
-html[data-color="pink"]   { --ah: 10;  --ac: .23; --al: .64; }
-html[data-color="amber"]  { --ah: 65;  --ac: .17; --al: .70; --accent-fg: #1c0e00; }
-html[data-color="blue"]   { --ah: 240; --ac: .20; --al: .64; }
-html[data-color="purple"] { --ah: 285; --ac: .20; --al: .65; }
-html[data-color="green"]  { --ah: 155; --ac: .19; --al: .60; }
-html[data-color="teal"]   { --ah: 196; --ac: .19; --al: .61; }
-
-html[data-theme="dark"] {
-  --bg:  #0a0a0f;  --bg2: #111116;  --bg3: #18181f;  --bg4: #21212a;
-  --sb:  #0d0d12;  --tx:  #f0eff6;  --tx2: #8c8c9e;  --tx3: #54546a;
-  --br:  rgba(255,255,255,.06);  --sh: rgba(0,0,0,.6);
-  --card-sh: 0 1px 12px rgba(0,0,0,.28);
-}
-
-html[data-theme="light"] {
-  --bg:  #f5f4f1;  --bg2: #ffffff;  --bg3: #ededea;  --bg4: #e2e1dd;
-  --sb:  #eeede9;  --tx:  #1a1a22;  --tx2: #68687a;  --tx3: #9696a8;
-  --br:  rgba(0,0,0,.08);  --sh: rgba(0,0,0,.12);
-  --card-sh: 0 1px 8px rgba(0,0,0,.07);
-  --al: .56;
+  --accent: oklch(.64 .23 10);
+  --accent-dim: oklch(.64 .23 10 / .16);
+  --accent-glow: oklch(.64 .23 10 / .35);
+  --bg: #0a0a0f;
+  --bg2: #111116;
+  --tx: #f0eff6;
+  --tx2: #8c8c9e;
+  --br: rgba(255, 255, 255, .1);
 }
 
 html, body {
+  width: 100%;
   height: 100%;
   overflow: hidden;
   background: var(--bg);
   color: var(--tx);
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-  font-variant-numeric: tabular-nums;
 }
 
-button { font: inherit; color: inherit; cursor: pointer; }
 .hidden { display: none !important; }
 
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.92em;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 6px;
-  background: var(--bg3);
+  background: rgba(255, 255, 255, .07);
   border: 1px solid var(--br);
   color: var(--tx);
 }
 
-/* Ambient blurred backdrop matching Playzi Desktop */
-.ambient-backdrop {
+.player-stage {
   position: fixed;
-  inset: -14%;
-  width: 128%;
-  height: 128%;
-  z-index: 0;
-  pointer-events: none;
-  background-size: cover;
-  background-position: center;
-  filter: blur(84px) saturate(1.7);
-  opacity: 0;
-  transition: opacity 700ms ease;
-  transform: translateZ(0);
-}
-.ambient-backdrop.is-active { opacity: 0.34; }
-html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
-
-/* Main shell */
-.activity-shell {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
+  inset: 0;
+  width: 100vw;
   height: 100vh;
-  overflow: hidden;
-}
-
-/* Topbar (Playzi Desktop toolbar style) */
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 18px;
-  background: color-mix(in srgb, var(--sb) 84%, transparent);
-  backdrop-filter: blur(14px);
-  border-bottom: 1px solid var(--br);
-  flex-shrink: 0;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.logo-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  object-fit: contain;
-  flex-shrink: 0;
-}
-
-.logo-text {
-  font-size: 15px;
-  font-weight: 800;
-  letter-spacing: -0.01em;
-}
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 700;
-  border: 1px solid var(--br);
-  white-space: nowrap;
-}
-
-.status-pill--muted {
-  background: var(--bg2);
-  color: var(--tx2);
-}
-
-.status-pill--ok {
-  background: var(--bg2);
-  color: var(--tx);
-}
-
-.status-pill--accent {
-  background: var(--accent-dim);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  color: var(--accent);
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--tx3);
-  flex-shrink: 0;
-}
-
-.status-pill--ok .status-dot {
-  background: oklch(.68 .18 150);
-  box-shadow: 0 0 6px oklch(.68 .18 150 / .6);
-}
-
-.toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-/* Color presets (exact Playzi Desktop dots) */
-.color-picker-group {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
-  border-radius: 999px;
-  background: var(--bg2);
-  border: 1px solid var(--br);
-}
-
-.color-dot {
-  width: 15px;
-  height: 15px;
-  border-radius: 50%;
-  border: 2px solid transparent;
-  transition: transform var(--spring) 260ms, border-color var(--io) 140ms;
-}
-
-.color-dot:hover { transform: scale(1.25); }
-.color-dot.active { border-color: var(--tx); transform: scale(1.12); }
-
-.btn-ghost {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 9px;
-  border: 1px solid var(--br);
-  background: var(--bg2);
-  color: var(--tx2);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  transition: background var(--io) 140ms, color var(--io) 140ms, border-color var(--io) 140ms;
-}
-
-.btn-ghost:hover {
-  background: var(--bg3);
-  color: var(--tx);
-}
-
-.btn-ghost.is-active {
-  background: var(--accent-dim);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  color: var(--accent);
-}
-
-.btn-icon {
-  width: 34px;
-  padding: 0;
-  font-size: 15px;
-}
-
-/* Watch layout (mirrors Playzi Desktop .watch-layout) */
-.watch-layout {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  gap: clamp(14px, 1.4vw, 24px);
-  padding: clamp(12px, 1.4vw, 20px);
-  overflow: hidden;
-}
-
-.watch-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-.watch-video-stage {
-  position: relative;
-  width: 100%;
-  flex-shrink: 0;
-}
-
-.watch-video-wrap {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  max-height: calc(100vh - 200px);
   background: #000;
-  border-radius: 13px;
   overflow: hidden;
-  border: 1px solid var(--br);
-  box-shadow: 0 8px 40px rgba(0, 0, 0, .55);
 }
 
-#yt-player, .watch-video-wrap iframe {
+#yt-player, .player-stage iframe {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -275,7 +52,7 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
   border: 0;
 }
 
-/* Visual stage fallback (cover art + equalizer when YT iframe is unavailable/blocked) */
+/* Visual stage fallback (cover art + Playzi equalizer) */
 .visual-stage {
   position: absolute;
   inset: 0;
@@ -283,7 +60,7 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
   display: flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at 50% 40%, var(--accent-dim), #0a0a0f 75%);
+  background: radial-gradient(circle at 50% 42%, var(--accent-dim), var(--bg) 74%);
   overflow: hidden;
 }
 
@@ -298,29 +75,30 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
 .stage-scrim {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(10,10,15,.15) 0%, rgba(10,10,15,.35) 55%, rgba(10,10,15,.82) 100%);
+  background: linear-gradient(180deg, rgba(10,10,15,.18) 0%, rgba(10,10,15,.32) 55%, rgba(10,10,15,.85) 100%);
 }
 
-.stage-overlay {
+.stage-center {
   position: relative;
   z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 16px;
+  gap: 10px;
+  padding: 20px;
   text-align: center;
+  max-width: min(760px, 90vw);
 }
 
 .stage-eq {
   display: flex;
   align-items: flex-end;
   gap: 5px;
-  height: 28px;
+  height: 30px;
   padding: 8px 14px;
   border-radius: 999px;
   background: rgba(10, 10, 15, .62);
-  border: 1px solid rgba(255, 255, 255, .12);
+  border: 1px solid rgba(255, 255, 255, .14);
   backdrop-filter: blur(8px);
 }
 
@@ -347,37 +125,22 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
   50% { height: 18px; }
 }
 
-.stage-pip-title {
-  display: none;
+.stage-title {
+  font-size: clamp(15px, 2.2vw, 24px);
+  font-weight: 800;
   color: #fff;
-  font-size: 12px;
-  font-weight: 700;
-  text-shadow: 0 2px 8px rgba(0, 0, 0, .85);
-  max-width: 90%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, .85);
+  overflow-wrap: anywhere;
 }
 
-.pip-progress-bar {
-  display: none;
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 3px;
-  background: rgba(255, 255, 255, .18);
-  z-index: 4;
+.stage-sub {
+  font-size: clamp(12px, 1.3vw, 14px);
+  font-weight: 600;
+  color: rgba(240, 239, 246, .82);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, .85);
 }
 
-.pip-progress-fill {
-  height: 100%;
-  width: 0%;
-  background: var(--accent);
-  transition: width 450ms linear;
-}
-
-/* Empty state */
+/* Minimal empty state */
 .empty-stage {
   position: absolute;
   inset: 0;
@@ -389,7 +152,7 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
   text-align: center;
   padding: 24px;
   gap: 10px;
-  background: radial-gradient(circle at 50% 35%, var(--accent-dim), var(--bg2) 70%);
+  background: radial-gradient(circle at 50% 40%, var(--accent-dim), var(--bg) 72%);
 }
 
 .empty-logo {
@@ -397,7 +160,6 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
   height: 48px;
   border-radius: 12px;
   object-fit: contain;
-  opacity: .92;
 }
 
 .empty-title {
@@ -409,391 +171,84 @@ html[data-theme="light"] .ambient-backdrop.is-active { opacity: 0.2; }
 .empty-sub {
   color: var(--tx2);
   font-size: 13px;
-  max-width: 44ch;
+  max-width: 42ch;
   line-height: 1.5;
 }
 
-/* Track info block (Playzi Desktop #watch-info) */
-.watch-info {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 2px 2px 4px;
-}
-
-.watch-header-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.watch-titles {
-  min-width: 0;
-  flex: 1;
-}
-
-.watch-title {
-  font-size: clamp(16px, 1.3vw, 21px);
-  font-weight: 800;
-  line-height: 1.3;
-  overflow-wrap: anywhere;
-}
-
-.watch-channel {
-  color: var(--tx2);
-  font-size: 13px;
-  font-weight: 600;
-  margin-top: 3px;
-  overflow-wrap: anywhere;
-}
-
-.playback-badge {
-  flex-shrink: 0;
-  padding: 4px 10px;
+/* Floating local audio button */
+.floating-mute {
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  z-index: 6;
+  height: 34px;
+  padding: 0 12px;
   border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 700;
-  background: var(--accent-dim);
-  color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-}
-
-.playback-badge.is-paused {
-  background: var(--bg3);
-  color: var(--tx2);
-  border-color: var(--br);
-}
-
-.watch-meta-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  border: 1px solid var(--br);
+  background: rgba(17, 17, 22, .72);
+  backdrop-filter: blur(10px);
+  color: var(--tx);
+  font: inherit;
   font-size: 12px;
-  color: var(--tx2);
-  font-weight: 600;
-}
-
-.watch-meta-sep { color: var(--tx3); }
-
-/* Read-only Playzi progress bar */
-.progress-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 4px;
-}
-
-.time-code {
-  font-size: 11.5px;
   font-weight: 700;
-  color: var(--tx2);
-  min-width: 40px;
+  cursor: pointer;
+  opacity: .55;
+  transition: opacity 180ms ease, background 180ms ease, border-color 180ms ease;
 }
 
-.time-code:last-child { text-align: right; }
+.floating-mute:hover,
+.floating-mute.is-active {
+  opacity: 1;
+}
 
-.progress-track {
-  flex: 1;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--bg3);
-  overflow: hidden;
+.floating-mute.is-active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+}
+
+/* Bottom hairline progress bar */
+.progress-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, .14);
+  z-index: 5;
+  pointer-events: none;
 }
 
 .progress-fill {
   height: 100%;
   width: 0%;
-  border-radius: 999px;
   background: var(--accent);
   box-shadow: 0 0 10px var(--accent-glow);
   transition: width 450ms linear;
 }
 
-/* Right queue sidebar (exact Playzi Desktop .watch-sidebar) */
-.watch-sidebar {
-  width: clamp(280px, 27vw, 400px);
-  min-width: 260px;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--br);
-  border-radius: 13px;
-  background: color-mix(in srgb, var(--bg2) 88%, transparent);
-  backdrop-filter: blur(14px);
-  overflow: hidden;
-  box-shadow: var(--card-sh);
-  flex-shrink: 0;
-}
-
-.watch-queue-hdr {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--br);
-  font-size: 10.5px;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: .08em;
-  color: var(--tx3);
-  flex-shrink: 0;
-}
-
-.queue-badge {
-  min-width: 20px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--accent-dim);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 800;
-  text-align: center;
-}
-
-.watch-queue-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-.queue-list {
-  list-style: none;
-}
-
-.queue-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--br);
-  transition: background var(--io) 120ms;
-}
-
-.queue-item:last-child { border-bottom: 0; }
-.queue-item:hover { background: var(--bg3); }
-.queue-item.active { background: var(--accent-dim); }
-
-.queue-idx {
-  width: 20px;
-  color: var(--tx3);
-  font-size: 11px;
-  font-weight: 700;
-  text-align: center;
-  flex-shrink: 0;
-}
-
-.queue-item.active .queue-idx {
-  color: var(--accent);
-  font-size: 12px;
-}
-
-.queue-thumb-wrap {
-  width: 72px;
-  height: 42px;
-  border-radius: 6px;
-  background: var(--bg3);
-  overflow: hidden;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--tx3);
-  font-size: 14px;
-}
-
-.queue-thumb {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.queue-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.queue-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  line-height: 1.35;
-  color: var(--tx);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-
-.queue-item.active .queue-title { color: var(--accent); }
-
-.queue-meta {
-  color: var(--tx2);
-  font-size: 11px;
-  margin-top: 3px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.queue-empty {
-  padding: 28px 16px;
-  text-align: center;
-}
-
-.queue-empty-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--tx2);
-}
-
-.queue-empty-sub {
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--tx3);
-  line-height: 1.45;
-}
-
-/* Bottom command hint strip */
-.cmd-hints {
-  padding: 10px 12px;
-  border-top: 1px solid var(--br);
-  background: var(--bg3);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.cmd-hint-label {
-  font-size: 10px;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: .08em;
-  color: var(--tx3);
-}
-
-.cmd-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.cmd-chips code {
-  font-size: 11px;
-  background: var(--bg2);
-  color: var(--tx2);
-}
-
-/* Medium layout (stacked, still full UI) */
-@media (max-width: 860px) and (min-width: 561px) and (min-height: 361px) {
-  .watch-layout {
-    flex-direction: column;
-    overflow-y: auto;
-  }
-  .watch-main { overflow: visible; flex: 0 0 auto; }
-  .watch-sidebar {
-    width: 100%;
-    min-width: 0;
-    flex: 1 1 auto;
-    min-height: 220px;
-  }
-  .color-picker-group { display: none; }
-}
-
-/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   DISCORD MINIATURE / PiP VIDEO-ONLY MODE
-   Shows ONLY the video/stage edge-to-edge when
-   collapsed into a small Discord Activity tile.
-   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
-body.is-pip .toolbar,
-body.is-pip .watch-info,
-body.is-pip .watch-sidebar,
-body.is-pip .ambient-backdrop {
+/* Discord miniature / PiP tile adjustments */
+body.is-pip .floating-mute,
+body.is-pip .stage-sub,
+body.is-pip .empty-sub {
   display: none !important;
-}
-
-body.is-pip .watch-layout {
-  padding: 0;
-  gap: 0;
-}
-
-body.is-pip .watch-main,
-body.is-pip .watch-video-stage {
-  width: 100vw;
-  height: 100vh;
-  overflow: hidden;
-  gap: 0;
-}
-
-body.is-pip .watch-video-wrap {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
-  aspect-ratio: auto;
-  border-radius: 0;
-  border: 0;
-  box-shadow: none;
-}
-
-body.is-pip .stage-pip-title,
-body.is-pip .pip-progress-bar {
-  display: block;
 }
 
 body.is-pip .empty-logo { width: 32px; height: 32px; }
 body.is-pip .empty-title { font-size: 13px; }
-body.is-pip .empty-sub { display: none; }
+body.is-pip .stage-title { font-size: 13px; }
 
 @media (max-width: 560px), (max-height: 360px) {
-  .toolbar,
-  .watch-info,
-  .watch-sidebar,
-  .ambient-backdrop {
+  .floating-mute,
+  .stage-sub,
+  .empty-sub {
     display: none !important;
   }
-
-  .watch-layout {
-    padding: 0;
-    gap: 0;
-  }
-
-  .watch-main,
-  .watch-video-stage {
-    width: 100vw;
-    height: 100vh;
-    overflow: hidden;
-    gap: 0;
-  }
-
-  .watch-video-wrap {
-    position: fixed;
-    inset: 0;
-    width: 100vw;
-    height: 100vh;
-    max-height: 100vh;
-    aspect-ratio: auto;
-    border-radius: 0;
-    border: 0;
-    box-shadow: none;
-  }
-
-  .stage-pip-title,
-  .pip-progress-bar {
-    display: block;
-  }
-
   .empty-logo { width: 32px; height: 32px; }
   .empty-title { font-size: 13px; }
-  .empty-sub { display: none; }
+  .stage-title { font-size: 13px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .stage-eq span { animation: none; }
-  .progress-fill, .pip-progress-fill, .ambient-backdrop { transition: none; }
+  .progress-fill { transition: none; }
 }

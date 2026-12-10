@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use serenity::all::ChannelId;
+use serenity::all::{ChannelId, GuildId};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -27,6 +27,8 @@ const PLAYZI_LOGO_PNG: &[u8] = include_bytes!("../../../static/assets/playzi-log
 struct ChannelQuery {
     #[serde(alias = "channel_id", rename = "channelId")]
     channel_id: Option<String>,
+    #[serde(alias = "guild_id", rename = "guildId")]
+    guild_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,32 +135,33 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
 
     tokio::spawn(async move {
         let mut rx = state.activity_tx.subscribe();
-        let mut synced_channels: HashSet<String> = HashSet::new();
+        let mut synced_rooms: HashSet<(String, String)> = HashSet::new();
         let mut last_err_log: Option<Instant> = None;
         let mut logged_first_sync = false;
 
         loop {
-            let active_channels: Vec<String> = {
-                let sessions: Vec<Arc<tokio::sync::Mutex<crate::state::GuildSession>>> = {
+            let active_rooms: Vec<(String, String)> = {
+                let sessions: Vec<(GuildId, Arc<tokio::sync::Mutex<crate::state::GuildSession>>)> = {
                     let guard = state.sessions.read().await;
-                    guard.values().cloned().collect()
+                    guard.iter().map(|(&gid, s)| (gid, s.clone())).collect()
                 };
                 let mut out = Vec::with_capacity(sessions.len());
-                for s in sessions {
-                    out.push(s.lock().await.voice_channel_id.get().to_string());
+                for (gid, s) in sessions {
+                    let ch = s.lock().await.voice_channel_id.get().to_string();
+                    out.push((gid.get().to_string(), ch));
                 }
                 out
             };
 
-            let active_set: HashSet<String> = active_channels.iter().cloned().collect();
+            let active_set: HashSet<(String, String)> = active_rooms.iter().cloned().collect();
 
-            // Close channels that are no longer active
-            let stale: Vec<String> = synced_channels
+            // Close rooms that are no longer active
+            let stale: Vec<(String, String)> = synced_rooms
                 .iter()
-                .filter(|ch| !active_set.contains(*ch))
+                .filter(|pair| !active_set.contains(*pair))
                 .cloned()
                 .collect();
-            for ch in stale {
+            for (gid, ch) in stale {
                 let _ = state
                     .http_client
                     .post(&endpoint)
@@ -166,16 +169,17 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
                     .json(&json!({
                         "action": "bot_close",
                         "channelId": ch,
+                        "guildId": gid,
                     }))
                     .send()
                     .await;
-                synced_channels.remove(&ch);
+                synced_rooms.remove(&(gid, ch));
             }
 
-            // Push read-only snapshot for each active voice channel
-            for ch in &active_channels {
-                synced_channels.insert(ch.clone());
-                let snap = build_room_snapshot(&state, ch).await;
+            // Push read-only snapshot for each active voice channel + guild fallback
+            for (gid, ch) in &active_rooms {
+                synced_rooms.insert((gid.clone(), ch.clone()));
+                let snap = build_room_snapshot(&state, ch, Some(gid.as_str())).await;
                 let resp = state
                     .http_client
                     .post(&endpoint)
@@ -183,9 +187,8 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
                     .json(&json!({
                         "action": "bot_sync",
                         "channelId": ch,
+                        "guildId": gid,
                         "snapshot": snap,
-                        "ackActionIds": [],
-                        "events": [],
                     }))
                     .send()
                     .await;
@@ -194,7 +197,7 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
                     Ok(r) if r.status().is_success() => {
                         if !logged_first_sync {
                             logged_first_sync = true;
-                            info!("Vercel Discord Activity HTTP bridge sincronizado (canal {ch})");
+                            info!("Vercel Discord Activity HTTP bridge sincronizado (guild {gid}, canal {ch})");
                         }
                     }
                     Ok(r) => {
@@ -223,7 +226,7 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
                 }
             }
 
-            let wait_dur = if active_channels.is_empty() {
+            let wait_dur = if active_rooms.is_empty() {
                 Duration::from_secs(4)
             } else {
                 Duration::from_millis(1200)
@@ -375,24 +378,41 @@ async fn token_exchange_handler(
     }
 }
 
-pub async fn build_room_snapshot(state: &BotState, channel_id_raw: &str) -> ActivityRoomSnapshot {
-    let parsed_channel = channel_id_raw.trim().parse::<u64>().ok().map(ChannelId::new);
-    if let Some(ch_id) = parsed_channel {
-        if let Some(guild_id) = state.find_guild_by_voice_channel(ch_id).await {
-            if let Some(session_arc) = state.get_session(guild_id).await {
-                let guard = session_arc.lock().await;
-                return ActivityRoomSnapshot {
-                    active: true,
-                    channel_id: ch_id.get().to_string(),
-                    paused: guard.paused,
-                    position_secs: guard.current_position_secs(),
-                    repeat_label: guard.repeat_mode.label().to_string(),
-                    control_mode_label: guard.control_mode.label().to_string(),
-                    linked_party_code: guard.linked_party_code.clone(),
-                    current: guard.current.as_ref().map(ActivityTrackDto::from),
-                    queue: guard.queue.iter().map(ActivityTrackDto::from).collect(),
-                };
-            }
+pub async fn build_room_snapshot(
+    state: &BotState,
+    channel_id_raw: &str,
+    guild_id_raw: Option<&str>,
+) -> ActivityRoomSnapshot {
+    let mut resolved_guild = channel_id_raw
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(ChannelId::new);
+    let guild_id = if let Some(ch_id) = resolved_guild.take() {
+        state.find_guild_by_voice_channel(ch_id).await
+    } else {
+        None
+    }
+    .or_else(|| {
+        guild_id_raw
+            .and_then(|g| g.trim().parse::<u64>().ok())
+            .map(GuildId::new)
+    });
+
+    if let Some(gid) = guild_id {
+        if let Some(session_arc) = state.get_session(gid).await {
+            let guard = session_arc.lock().await;
+            return ActivityRoomSnapshot {
+                active: true,
+                channel_id: guard.voice_channel_id.get().to_string(),
+                paused: guard.paused,
+                position_secs: guard.current_position_secs(),
+                repeat_label: guard.repeat_mode.label().to_string(),
+                control_mode_label: guard.control_mode.label().to_string(),
+                linked_party_code: guard.linked_party_code.clone(),
+                current: guard.current.as_ref().map(ActivityTrackDto::from),
+                queue: guard.queue.iter().map(ActivityTrackDto::from).collect(),
+            };
         }
     }
 
@@ -414,7 +434,7 @@ async fn room_snapshot_handler(
     Query(query): Query<ChannelQuery>,
 ) -> impl IntoResponse {
     let ch = query.channel_id.unwrap_or_default();
-    let snap = build_room_snapshot(&state, &ch).await;
+    let snap = build_room_snapshot(&state, &ch, query.guild_id.as_deref()).await;
     Json(snap)
 }
 
@@ -424,10 +444,16 @@ async fn ws_activity_handler(
     Query(query): Query<ChannelQuery>,
 ) -> Response {
     let channel_id = query.channel_id.unwrap_or_default();
-    ws.on_upgrade(move |socket| handle_activity_socket(socket, state, channel_id))
+    let guild_id = query.guild_id;
+    ws.on_upgrade(move |socket| handle_activity_socket(socket, state, channel_id, guild_id))
 }
 
-async fn handle_activity_socket(socket: WebSocket, state: Arc<BotState>, channel_id_raw: String) {
+async fn handle_activity_socket(
+    socket: WebSocket,
+    state: Arc<BotState>,
+    channel_id_raw: String,
+    guild_id_raw: Option<String>,
+) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.activity_tx.subscribe();
 
@@ -435,7 +461,7 @@ async fn handle_activity_socket(socket: WebSocket, state: Arc<BotState>, channel
         json!({ "type": "state", "room": snap }).to_string()
     };
 
-    let initial = build_room_snapshot(&state, &channel_id_raw).await;
+    let initial = build_room_snapshot(&state, &channel_id_raw, guild_id_raw.as_deref()).await;
     if sender
         .send(AxumWsMessage::Text(send_snapshot(initial).into()))
         .await
@@ -449,7 +475,7 @@ async fn handle_activity_socket(socket: WebSocket, state: Arc<BotState>, channel
             changed = rx.recv() => {
                 match changed {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let snap = build_room_snapshot(&state, &channel_id_raw).await;
+                        let snap = build_room_snapshot(&state, &channel_id_raw, guild_id_raw.as_deref()).await;
                         if sender.send(AxumWsMessage::Text(send_snapshot(snap).into())).await.is_err() {
                             break;
                         }

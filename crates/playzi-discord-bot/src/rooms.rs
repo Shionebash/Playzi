@@ -194,7 +194,18 @@ pub async fn destroy_room(
         }
         let voice_channel_id = guard.voice_channel_id;
         let is_temp = guard.is_temp_channel;
+        let invite_codes: Vec<String> = guard.activity_invite_codes.drain(..).collect();
         drop(guard);
+
+        for code in invite_codes {
+            if let Err(err) = ctx
+                .http
+                .delete_invite(&code, Some("Playzi bot left voice channel"))
+                .await
+            {
+                warn!("Could not revoke Activity invite {code}: {err}");
+            }
+        }
 
         if delete_channel && is_temp {
             if let Err(err) = voice_channel_id.delete(&ctx.http).await {

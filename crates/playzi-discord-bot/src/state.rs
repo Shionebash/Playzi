@@ -150,6 +150,7 @@ pub struct GuildSession {
     pub hub_bridge_role: Option<HubBridgeRole>,
     pub hub_outbound_tx: Option<mpsc::UnboundedSender<HubOutboundEvent>>,
     pub hub_bridge_task: Option<JoinHandle<()>>,
+    pub activity_invite_codes: Vec<String>,
 }
 
 impl GuildSession {
@@ -182,6 +183,7 @@ impl GuildSession {
             hub_bridge_role: None,
             hub_outbound_tx: None,
             hub_bridge_task: None,
+            activity_invite_codes: Vec::new(),
         }
     }
 
