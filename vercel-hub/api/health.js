@@ -15,6 +15,9 @@ export default function handler(req, res) {
       health: "/api/health",
       social: "/api/social",
       room: "/api/room",
+      activity: "/api/activity",
+      activityConfig: "/api/activity-config",
+      activityToken: "/api/activity-token",
     },
   });
 }

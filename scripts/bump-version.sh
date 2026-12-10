@@ -75,10 +75,10 @@ if [ -f "$TAURI_CONF" ]; then
   ' "$TAURI_CONF" > "$TAURI_CONF.tmp" && mv "$TAURI_CONF.tmp" "$TAURI_CONF"
 fi
 
-# Update Cargo.lock for playzi-core and playzi-desktop
+# Update Cargo.lock for playzi-core, playzi-desktop, and playzi-discord-bot
 if [ -f "$CARGO_LOCK" ]; then
   awk -v new_ver="$NEW_VERSION" '
-    /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ { target = 1; print; next }
+    /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ || /^name = "playzi-discord-bot"$/ { target = 1; print; next }
     target && /^version = "/ {
       sub(/"[0-9]+\.[0-9]+\.[0-9]+"/, "\"" new_ver "\"")
       target = 0

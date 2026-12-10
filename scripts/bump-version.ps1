@@ -59,12 +59,12 @@ if (Test-Path -LiteralPath $tauriConfPath) {
     [System.IO.File]::WriteAllText($tauriConfPath, $updatedTauri, [System.Text.UTF8Encoding]::new($false))
 }
 
-# 3. Update Cargo.lock entries for workspace crates (playzi-core, playzi-desktop)
+# 3. Update Cargo.lock entries for workspace crates (playzi-core, playzi-desktop, playzi-discord-bot)
 if (Test-Path -LiteralPath $cargoLockPath) {
     $lockContent = Get-Content -LiteralPath $cargoLockPath -Raw
     $updatedLock = [regex]::Replace(
         $lockContent,
-        '(?m)(name\s*=\s*"(?:playzi-core|playzi-desktop)"\r?\nversion\s*=\s*")\d+\.\d+\.\d+(")',
+        '(?m)(name\s*=\s*"(?:playzi-core|playzi-desktop|playzi-discord-bot)"\r?\nversion\s*=\s*")\d+\.\d+\.\d+(")',
         ('${1}' + $newVersion + '${2}')
     )
     [System.IO.File]::WriteAllText($cargoLockPath, $updatedLock, [System.Text.UTF8Encoding]::new($false))

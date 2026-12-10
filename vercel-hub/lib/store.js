@@ -407,7 +407,7 @@ export async function kvDel(key) {
 export function setCors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Playzi-Auth, X-Playzi-Host-Secret");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Playzi-Auth, X-Playzi-Host-Secret, X-Playzi-Activity-Secret");
   res.setHeader("Cache-Control", "no-store");
 }
 

@@ -3,7 +3,12 @@
   "rewrites": [
     { "source": "/health", "destination": "/api/health" },
     { "source": "/open", "destination": "/api/open" },
-    { "source": "/", "destination": "/api/health" }
+    { "source": "/activity/api/(.*)", "destination": "/api/$1" },
+    { "source": "/activity", "destination": "/activity/index.html" },
+    { "source": "/activity/", "destination": "/activity/index.html" },
+    { "source": "/styles.css", "destination": "/activity/styles.css" },
+    { "source": "/app.js", "destination": "/activity/app.js" },
+    { "source": "/", "destination": "/activity/index.html" }
   ],
   "headers": [
     {
@@ -11,7 +16,7 @@
       "headers": [
         { "key": "Access-Control-Allow-Origin", "value": "*" },
         { "key": "Access-Control-Allow-Methods", "value": "GET, POST, OPTIONS" },
-        { "key": "Access-Control-Allow-Headers", "value": "Content-Type" },
+        { "key": "Access-Control-Allow-Headers", "value": "Content-Type, X-Playzi-Auth, X-Playzi-Host-Secret, X-Playzi-Activity-Secret" },
         { "key": "Cache-Control", "value": "no-store" }
       ]
     }

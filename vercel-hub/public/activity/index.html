@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Playzi — Discord Activity</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/activity/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <h1>Playzi</h1>
+        <span id="room-status" class="pill pill-muted">Conectando...</span>
+        <span id="party-badge" class="pill pill-accent hidden"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-mute-video" class="btn-chip" type="button" title="El audio ya suena en el canal de voz de Discord">
+          🔇 Video silenciado (Audio en VC)
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="stage-column">
+        <div class="video-frame">
+          <div id="yt-player"></div>
+          <div id="empty-stage" class="empty-stage">
+            <p class="empty-title">Sin reproducción activa</p>
+            <p class="empty-sub">Busca una canción o pega un link de YouTube para empezar en esta sala.</p>
+          </div>
+        </div>
+
+        <div class="now-playing-card">
+          <div class="np-meta">
+            <h2 id="np-title">Esperando música...</h2>
+            <p id="np-subtitle">Usa el buscador o /play en el canal de voz</p>
+          </div>
+
+          <div class="scrubber-row">
+            <span id="time-current" class="time-code">0:00</span>
+            <input id="seek-slider" type="range" min="0" max="100" value="0" step="1" aria-label="Progreso de reproducción" />
+            <span id="time-total" class="time-code">0:00</span>
+          </div>
+
+          <div class="controls-row">
+            <button id="btn-pause" class="btn-ctrl btn-primary" type="button">⏯ Pausa</button>
+            <button id="btn-skip" class="btn-ctrl" type="button">⏭ Skip</button>
+            <button id="btn-repeat" class="btn-ctrl" type="button">🔁 Off</button>
+            <button id="btn-shuffle" class="btn-ctrl" type="button">🔀 Mezclar</button>
+            <button id="btn-lyrics" class="btn-ctrl" type="button">🎤 Letra</button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="side-column">
+        <form id="enqueue-form" class="search-form">
+          <input
+            id="query-input"
+            type="text"
+            placeholder="Buscar en YouTube o pegar link..."
+            autocomplete="off"
+            aria-label="Buscar en YouTube o pegar link"
+          />
+          <button id="btn-enqueue" class="btn-submit" type="submit">Agregar</button>
+        </form>
+
+        <div class="tabs" role="tablist">
+          <button id="tab-queue" class="tab active" type="button" role="tab" aria-selected="true">
+            Cola (<span id="queue-count">0</span>)
+          </button>
+          <button id="tab-lyrics" class="tab" type="button" role="tab" aria-selected="false">
+            Letra
+          </button>
+        </div>
+
+        <div id="panel-queue" class="side-panel">
+          <ul id="queue-list" class="queue-list"></ul>
+          <p id="queue-empty" class="panel-empty">La cola está vacía.</p>
+        </div>
+
+        <div id="panel-lyrics" class="side-panel hidden">
+          <pre id="lyrics-content" class="lyrics-text">Pulsa "Letra" para cargar la letra de la canción actual.</pre>
+        </div>
+      </aside>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="https://www.youtube.com/iframe_api"></script>
+  <script type="module" src="/activity/app.js"></script>
+</body>
+</html>

@@ -9,6 +9,11 @@ Only the `vercel-hub/` directory is deployed to Vercel — **do NOT upload the R
 - `vercel-hub/api/health.js`
 - `vercel-hub/api/social.js`
 - `vercel-hub/api/room.js`
+- `vercel-hub/api/open.js`
+- `vercel-hub/api/activity.js`
+- `vercel-hub/api/activity-config.js`
+- `vercel-hub/api/activity-token.js`
+- `vercel-hub/public/activity/` (Discord Activity UI)
 - `vercel-hub/lib/store.js`
 
 ## Persistent Storage (Recommended for Production)
@@ -41,3 +46,15 @@ Copy your deployed URL (e.g. `https://playzi-hub.vercel.app`) and paste it into:
 - Playzi -> **Sesión** -> **Servidor Hub Online** (or set `SOCIAL_HUB_URL=https://playzi-hub.vercel.app` in `.env`).
 
 Playzi automatically detects Vercel's HTTP hub transport via `/api/health` and uses it for both Friends (`POST /api/social`) and Watch Party Host/Guest sync (`POST /api/room`).
+
+## Discord Activity Hosting (Same Vercel Project)
+This same Vercel project also serves the **Playzi Discord Activity** UI at `/` and `/activity`, plus the OAuth2 and HTTP sync endpoints (`/api/activity-config`, `/api/activity-token`, `/api/activity`).
+
+1. In Vercel -> Project -> **Settings -> Environment Variables**, add:
+   - `DISCORD_CLIENT_ID` (your Discord Application ID)
+   - `DISCORD_CLIENT_SECRET` (your Discord Application Client Secret)
+   - Optional: `DISCORD_ACTIVITY_BRIDGE_SECRET` (defaults to `DISCORD_CLIENT_SECRET` if omitted)
+2. Redeploy `vercel-hub`.
+3. In **Discord Developer Portal -> Your App -> Activities -> URL Mappings**, map:
+   - Prefix `/` -> Target `<your-vercel-domain>.vercel.app`
+4. In your local `.env` for `playzi-discord-bot`, set `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, and `SOCIAL_HUB_URL=https://<your-vercel-domain>.vercel.app` (or `DISCORD_ACTIVITY_BRIDGE_URL`). The bot will automatically sync active voice rooms with Vercel.
