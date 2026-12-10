@@ -44,6 +44,7 @@ import {
   toggleShuffle,
 } from "./player/engine.js";
 import { openEqualizerModal } from "./player/equalizer.js";
+import { cycleMascotPreview, setMascotEnabled } from "./player/mascot.js";
 import { openSleepTimerModal } from "./player/sleep_timer.js";
 import { _maybePrefetchNextItem, _scheduleAddedQueuePrefetch, _setupHoverPrefetch } from "./player/prefetch.js";
 import { _toggleWatchSidebarSection, _updateWatchMeta } from "./player/watch_ui.js";
@@ -322,7 +323,21 @@ export function bindEvents() {
   });
 
   _setupHoverPrefetch();
+  document.body.addEventListener("change", (ev) => {
+    if (ev.target?.id === "mascotActiveToggle") {
+      const enabled = Boolean(ev.target.checked);
+      setMascotEnabled(enabled);
+      const strip = document.getElementById("mascotPreviewStrip");
+      if (strip) strip.classList.toggle("is-dimmed", !enabled);
+      toast(enabled ? "Mascota activada" : "Mascota oculta");
+    }
+  });
   document.body.addEventListener("click", async (ev) => {
+    const mascotBtn = ev.target.closest("[data-mascot-cycle]");
+    if (mascotBtn) {
+      cycleMascotPreview(mascotBtn.dataset.mascotMood || null);
+      return;
+    }
     const musicFilter = ev.target.closest("[data-music-filter]");
     if (musicFilter) {
       state.musicSearchFilter = musicFilter.dataset.musicFilter;

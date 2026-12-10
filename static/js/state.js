@@ -76,6 +76,7 @@ export const state = {
   offlineMode: localStorage.getItem("playzi-offline-mode") === "1",
   updateStatus: null,
   theme: localStorage.getItem("playzi-theme") || "dark",
+  mascotEnabled: localStorage.getItem("playzi-mascot-enabled") !== "0",
   sidebarCollapsed: localStorage.getItem("playzi-sidebar-collapsed") === "1",
   watchSidebarCollapsed: { users: false, lyrics: true, queue: false, related: false },
   channelView: { url: "", name: "", tab: "videos", items: [], page: 1, hasMore: false, loading: false, meta: null, error: "" },

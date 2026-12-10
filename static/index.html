@@ -4,20 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Playzi</title>
-  <link rel="icon" href="/static/assets/playzi-logo.png?v=2">
+  <link rel="icon" href="/static/assets/playzi-logo.png?v=3">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <script src="/static/playzi-theme-init.js"></script>
   <link rel="stylesheet" href="/static/vendor/video-js.min.css">
-  <link rel="stylesheet" href="/static/styles.css?v=20">
+  <link rel="stylesheet" href="/static/styles.css?v=22">
 </head>
 <body>
   <canvas id="ambientBackdrop" class="ambient-backdrop" width="32" height="18" aria-hidden="true"></canvas>
   <div class="shell" id="shell">
     <aside class="sidebar" id="sidebar">
       <div class="logo">
-        <img class="logo-icon" src="/static/assets/playzi-logo.png?v=2" alt="Playzi">
-        <div class="logo-text">Playzi</div>
+        <img class="logo-icon" src="/static/assets/playzi-logo.png?v=3" alt="Playzi">
+        <svg class="logo-wordmark" viewBox="0 0 156 30" fill="none" role="img" aria-label="PLAYZI">
+          <path d="M2 5H17C22.5 5 26 8.2 26 13.5C26 18.8 22.5 22 17 22H8V27H2V16.8H16.2C18.5 16.8 19.8 15.5 19.8 13.5C19.8 11.5 18.5 10.2 16.2 10.2H4.5L2 5Z" fill="var(--tx)"/>
+          <path d="M31 5H37.2V21.5H50.5L47.5 27H31V5Z" fill="var(--tx)"/>
+          <path d="M64.5 4.2L78 27H71.2L64.5 15.1L57.8 27H51L64.5 4.2Z" fill="var(--accent)"/>
+          <path d="M64.5 18.5L68.5 25.8H60.5L64.5 18.5Z" fill="var(--accent)"/>
+          <path d="M77.5 5H84.8L91.2 15.3L97.6 5H104.8L94.3 20.6V27H88.1V20.6L77.5 5Z" fill="var(--tx)"/>
+          <path d="M108.5 5H133V10.5L124.2 18H116.2L124.2 10.5H105.8L108.5 5Z" fill="var(--accent)"/>
+          <path d="M124.2 18L116.8 21.5H133.5V27H106.5V22.2L116.2 18H124.2Z" fill="var(--tx)"/>
+          <path d="M139.5 5H146V10.5L139.5 15.2V5Z" fill="var(--accent)"/>
+          <path d="M146 12.6V27H139.5V17.4L146 12.6Z" fill="var(--tx)"/>
+        </svg>
       </div>
       <button type="button" class="nav-item active" data-view="home" title="Inicio"><span>⌂</span><span>Inicio</span></button>
       <button type="button" class="nav-item" data-view="recom" title="Para ti"><span>★</span><span>Para ti</span></button>

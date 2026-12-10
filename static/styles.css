@@ -128,7 +128,15 @@ body.sidebar-collapsed .sidebar { width: var(--sb-icon); min-width: var(--sb-ico
   display: flex; align-items: center; gap: 10px;
   padding: 6px 10px 16px; overflow: hidden; white-space: nowrap;
 }
-.logo-icon { width: 28px; height: 28px; flex-shrink: 0; object-fit: contain; border-radius: 8px; }
+.logo-icon {
+  width: 30px; height: 30px; flex-shrink: 0; object-fit: cover; border-radius: 9px;
+  background: #f3f2f8; border: 1.5px solid var(--accent);
+  box-shadow: 0 2px 10px var(--accent-glow);
+}
+.logo-wordmark {
+  height: 19px; width: auto; flex-shrink: 0; display: block;
+  transition: opacity var(--smooth) 180ms;
+}
 .logo-text {
   font-size: 15px; font-weight: 800; white-space: nowrap;
   transition: opacity var(--smooth) 180ms, width var(--smooth) 270ms;
@@ -136,7 +144,8 @@ body.sidebar-collapsed .sidebar { width: var(--sb-icon); min-width: var(--sb-ico
 body.sidebar-collapsed .logo {
   justify-content: center; gap: 0; padding: 6px 0 16px;
 }
-body.sidebar-collapsed .logo-text { display: none; }
+body.sidebar-collapsed .logo-text,
+body.sidebar-collapsed .logo-wordmark { display: none; }
 
 .nav-item {
   width: 100%; min-height: 38px; display: flex; align-items: center; gap: 10px;
@@ -1287,7 +1296,7 @@ body.has-mini-player .main { padding-bottom: 58px; }
   #playerRoot { left: 0; }
   .shell { flex-direction: column; }
   .sidebar { width: 100% !important; min-width: 0; flex-direction: row; align-items: center; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--br); padding: 6px 8px; }
-  .logo-text, .sidebar-bottom { display: none; }
+  .logo-text, .logo-wordmark, .sidebar-bottom { display: none; }
   .logo { padding: 4px; }
   .logo-icon { width: 26px; height: 26px; }
   .nav-item { width: auto; padding: 8px; min-width: 40px; justify-content: center; }
@@ -2349,4 +2358,183 @@ html[data-theme="light"] body.pip-mode.ambient-active .music-player-card {
 }
 body.pip-mode.ambient-active .music-time {
   color: var(--tx2);
+}
+
+/* ── Reactive Mascot Companion ── */
+body.mascot-off .watch-mascot-card,
+body.mascot-off .mini-mascot-wrap {
+  display: none !important;
+}
+
+.watch-mascot-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-bottom: 1px solid var(--br);
+  background: linear-gradient(135deg, var(--accent-dim), transparent 68%);
+  flex-shrink: 0;
+}
+.watch-mascot-avatar-btn {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border-radius: 14px;
+  border: 2px solid var(--accent);
+  background: #f3f2f8;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: 0 4px 14px var(--accent-glow);
+  transition: transform 200ms var(--spring);
+}
+.watch-mascot-avatar-btn:hover { transform: scale(1.05); }
+.watch-mascot-avatar-btn:active { transform: scale(0.95); }
+.watch-mascot-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.watch-mascot-eq {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+  padding: 2px 3px;
+  border-radius: 5px;
+  background: rgba(10, 10, 15, 0.72);
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+.watch-mascot-card.is-playing .watch-mascot-eq { opacity: 1; }
+.watch-mascot-eq span {
+  width: 2px;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transform-origin: bottom;
+  animation: mascotEqBar 0.85s ease-in-out infinite;
+}
+.watch-mascot-eq span:nth-child(2) { animation-delay: 0.18s; }
+.watch-mascot-eq span:nth-child(3) { animation-delay: 0.36s; }
+@keyframes mascotEqBar {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+
+.watch-mascot-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.watch-mascot-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.watch-mascot-name {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--tx2);
+}
+.watch-mascot-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.watch-mascot-caption {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--tx);
+  overflow-wrap: anywhere;
+}
+
+.mini-mascot-wrap {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1.5px solid var(--accent);
+  background: #f3f2f8;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: 0 2px 8px var(--accent-glow);
+  transition: transform 200ms var(--spring);
+}
+.mini-mascot-wrap:hover { transform: scale(1.08); }
+.mini-mascot-wrap:active { transform: scale(0.94); }
+.mini-mascot-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mascot-config-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--br);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mascot-preview-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  transition: opacity 200ms ease;
+}
+.mascot-preview-strip.is-dimmed {
+  opacity: 0.42;
+}
+.mascot-preview-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--br);
+  background: var(--bg3);
+  color: var(--tx2);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 180ms ease, color 180ms ease, transform 200ms var(--spring);
+}
+.mascot-preview-item:hover {
+  border-color: var(--accent);
+  color: var(--tx);
+  transform: translateY(-2px);
+}
+.mascot-preview-item img {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+  object-fit: cover;
+  display: block;
+  background: #f3f2f8;
+}
+@media (max-width: 680px) {
+  .mascot-preview-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .watch-mascot-eq span { animation: none; }
 }

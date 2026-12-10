@@ -1,6 +1,7 @@
 import { _isMembersOnlyError, api } from "../api.js";
 import { _hasCookiesConfigured, _musicAuthBanner, refreshSection } from "../auth.js";
 import { _getWatchedPercent } from "../player/engine.js";
+import { MASCOT_MOODS, MASCOT_ORDER, isMascotEnabled } from "../player/mascot.js";
 import {
   $,
   COLOR_PRESETS,
@@ -408,6 +409,26 @@ export function renderConfig() {
                     <span style="font-size:11px;color:var(--tx2)">${label}</span>
                   </div>`).join("")}
               </div>
+            </div>
+          </div>
+          <div class="mascot-config-block">
+            <label class="config-toggle mascot-config-toggle">
+              <input type="checkbox" id="mascotActiveToggle" ${isMascotEnabled() ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Mascota activa (Compañera reactiva)</div>
+                <div class="config-toggle-sub">Muestra la idol de Playzi en el reproductor y el mini-reproductor cambiando de expresión según tu estado (DJ, Vibing, Party, Sleep, Cargando o Pausa).</div>
+              </div>
+            </label>
+            <div class="mascot-preview-strip${isMascotEnabled() ? "" : " is-dimmed"}" id="mascotPreviewStrip">
+              ${MASCOT_ORDER.map((id) => {
+                const m = MASCOT_MOODS[id];
+                return `
+                  <button type="button" class="mascot-preview-item" data-mascot-cycle="1" data-mascot-mood="${escapeHtml(m.id)}" title="${escapeHtml(m.badge)}: ${escapeHtml(m.caption)}">
+                    <img src="${escapeHtml(m.src)}" alt="${escapeHtml(m.label)}" loading="lazy">
+                    <span>${escapeHtml(m.label)}</span>
+                  </button>
+                `;
+              }).join("")}
             </div>
           </div>
         </div>

@@ -17,6 +17,12 @@ import {
 } from "../player/engine.js";
 import { isEqEnabled } from "../player/equalizer.js";
 import { renderLyricsPanel } from "../player/lyrics.js";
+import {
+  miniMascotAvatarHtml,
+  startMascotSync,
+  updateMascotWidgets,
+  watchMascotCardHtml,
+} from "../player/mascot.js";
 import { getSleepTimerBadgeText, isSleepTimerActive } from "../player/sleep_timer.js";
 import { $, IS_TAURI, PLAYER_ICONS, state } from "../state.js";
 import {
@@ -51,6 +57,7 @@ function _watchSidebarHtml() {
   const partyActive = Boolean(state.party?.active);
   return `
       <div class="watch-sidebar">
+        ${watchMascotCardHtml()}
         <div class="watch-sidebar-section watch-sidebar-section--users${c.users ? " is-collapsed" : ""}" id="watch-users-section"${partyActive ? "" : ' style="display:none"'}>
           <button class="watch-queue-hdr" type="button" data-watch-section-toggle="users" aria-expanded="${c.users ? "false" : "true"}">
             <span id="watch-users-hdr">Usuarios</span>
@@ -234,6 +241,8 @@ export function renderWatch() {
   renderLyricsPanel();
   _updateWatchPartyBar();
   _applyPartyPlayerRestrictions();
+  updateMascotWidgets();
+  startMascotSync();
 }
 
 export function _updateWatchMeta(error = "") {
@@ -878,6 +887,7 @@ function _miniPlayerHtml() {
       <div class="mini-thumb-wrap">
         ${item?.thumbnail ? `<img class="mini-thumb" src="${escapeHtml(thumbSrc(item.thumbnail))}" alt="">` : `<div class="mini-thumb mini-thumb--empty"></div>`}
       </div>
+      ${miniMascotAvatarHtml()}
       <div class="mini-info">
         <div class="mini-title" id="miniTitle">${escapeHtml(item?.title || "")}</div>
         <div class="mini-artist" id="miniArtist">${escapeHtml(item?.channel || "")}</div>
@@ -934,6 +944,7 @@ function _updateMiniPlayer() {
   if (prevBtn) prevBtn.disabled = isPartyGuest || state.player.index <= 0;
   const nextBtn = document.getElementById("miniNext");
   if (nextBtn) nextBtn.disabled = isPartyGuest || state.player.index >= state.player.queue.length - 1;
+  updateMascotWidgets();
 }
 
 export function _showMiniPlayer() {
@@ -993,6 +1004,9 @@ function _miniPlayerClick(ev) {
   }
   if (ev.target.closest("#miniNext") && !_partyIsGuest() && state.player.index < state.player.queue.length - 1) {
     loadWebPlayerItem(state.player.index + 1);
+    return;
+  }
+  if (ev.target.closest("#miniMascotBtn")) {
     return;
   }
   // click on info/thumb → expand to watch view

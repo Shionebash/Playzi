@@ -3,12 +3,15 @@ import { loadAll } from "./auth.js";
 import { bindEvents, bindTauriEvents, scheduleNextPoll } from "./events.js";
 import { _refreshDiscordStatus, _refreshPartyStatus, _refreshSocialStatus } from "./party.js";
 import { openDeepLinkMedia, refreshNativePlayerStatus } from "./player/engine.js";
+import { applyMascotPreference, startMascotSync } from "./player/mascot.js";
 import { IS_TAURI, state } from "./state.js";
 import { applySidebarState } from "./theme.js";
 import { renderConfig } from "./views/library.js";
 
 async function main() {
   applySidebarState();
+  applyMascotPreference();
+  startMascotSync();
   bindEvents();
   await bindTauriEvents();
   if (IS_TAURI) {
