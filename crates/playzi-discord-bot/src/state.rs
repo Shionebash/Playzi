@@ -333,6 +333,7 @@ impl BotState {
         *self.serenity_ctx.write().await = Some(ctx);
     }
 
+    #[allow(dead_code)]
     pub async fn get_serenity_ctx(&self) -> Option<SerenityContext> {
         self.serenity_ctx.read().await.clone()
     }

@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -12,22 +12,27 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use serenity::all::{ChannelId, GuildId, UserId};
+use serenity::all::ChannelId;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
-use crate::audio;
-use crate::panel;
-use crate::state::{BotState, HubOutboundEvent, QueuedTrack};
+use crate::state::{BotState, QueuedTrack};
 
 const INDEX_HTML: &str = include_str!("../activity/index.html");
 const APP_JS: &str = include_str!("../activity/app.js");
 const STYLES_CSS: &str = include_str!("../activity/styles.css");
+const PLAYZI_LOGO_PNG: &[u8] = include_bytes!("../../../static/assets/playzi-logo.png");
 
 #[derive(Debug, Deserialize)]
 struct ChannelQuery {
-    #[serde(rename = "channelId")]
+    #[serde(alias = "channel_id", rename = "channelId")]
     channel_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThumbQuery {
+    v: Option<String>,
+    q: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,49 +82,17 @@ pub struct ActivityRoomSnapshot {
     pub queue: Vec<ActivityTrackDto>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ActivityClientAction {
-    Play {
-        query: String,
-        #[serde(rename = "userId")]
-        user_id: Option<String>,
-        #[serde(rename = "userName")]
-        user_name: Option<String>,
-    },
-    TogglePause {
-        #[serde(rename = "userId")]
-        user_id: Option<String>,
-    },
-    Skip {
-        #[serde(rename = "userId")]
-        user_id: Option<String>,
-    },
-    Seek {
-        #[serde(rename = "positionSecs")]
-        position_secs: f64,
-        #[serde(rename = "userId")]
-        user_id: Option<String>,
-    },
-    CycleRepeat {
-        #[serde(rename = "userId")]
-        user_id: Option<String>,
-    },
-    Shuffle {
-        #[serde(rename = "userId")]
-        user_id: Option<String>,
-    },
-    Lyrics,
-}
-
 pub fn build_router(state: Arc<BotState>) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/index.html", get(serve_index))
         .route("/app.js", get(serve_js))
         .route("/styles.css", get(serve_css))
+        .route("/playzi-logo.png", get(serve_logo))
         .route("/health", get(health_handler))
         .route("/api/config", get(config_handler))
+        .route("/api/activity-config", get(config_handler))
+        .route("/api/activity-thumb", get(thumb_proxy_handler))
         .route("/api/token", post(token_exchange_handler))
         .route("/api/room", get(room_snapshot_handler))
         .route("/ws/activity", get(ws_activity_handler))
@@ -146,20 +119,6 @@ pub fn spawn_activity_server(state: Arc<BotState>) {
     spawn_vercel_activity_bridge(state);
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BridgePendingAction {
-    id: String,
-    action: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BridgeSyncResponse {
-    #[serde(default)]
-    pending_actions: Vec<BridgePendingAction>,
-}
-
 pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
     let (Some(base_url), Some(secret)) = (
         state.config.activity_bridge_url.clone(),
@@ -175,7 +134,8 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
     tokio::spawn(async move {
         let mut rx = state.activity_tx.subscribe();
         let mut synced_channels: HashSet<String> = HashSet::new();
-        let mut processed_ids: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut last_err_log: Option<Instant> = None;
+        let mut logged_first_sync = false;
 
         loop {
             let active_channels: Vec<String> = {
@@ -210,10 +170,9 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
                     .send()
                     .await;
                 synced_channels.remove(&ch);
-                processed_ids.remove(&ch);
             }
 
-            // Sync each active voice channel
+            // Push read-only snapshot for each active voice channel
             for ch in &active_channels {
                 synced_channels.insert(ch.clone());
                 let snap = build_room_snapshot(&state, ch).await;
@@ -231,58 +190,37 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
                     .send()
                     .await;
 
-                let Ok(resp) = resp else {
-                    continue;
-                };
-                if !resp.status().is_success() {
-                    continue;
-                }
-                let Ok(parsed) = resp.json::<BridgeSyncResponse>().await else {
-                    continue;
-                };
-                if parsed.pending_actions.is_empty() {
-                    continue;
-                }
-
-                let seen = processed_ids.entry(ch.clone()).or_default();
-                let mut ack_ids = Vec::new();
-                let mut out_events: Vec<serde_json::Value> = Vec::new();
-
-                for item in parsed.pending_actions {
-                    ack_ids.push(item.id.clone());
-                    if !seen.insert(item.id) {
-                        continue;
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        if !logged_first_sync {
+                            logged_first_sync = true;
+                            info!("Vercel Discord Activity HTTP bridge sincronizado (canal {ch})");
+                        }
                     }
-                    if let Ok(client_action) =
-                        serde_json::from_value::<ActivityClientAction>(item.action)
-                    {
-                        if let Some(reply_str) =
-                            handle_activity_action(&state, ch, client_action).await
-                        {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&reply_str) {
-                                out_events.push(val);
-                            }
+                    Ok(r) => {
+                        let status = r.status();
+                        let body = r.text().await.unwrap_or_default();
+                        let snippet: String = body.chars().take(180).collect();
+                        let should_log = last_err_log
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                        if should_log {
+                            last_err_log = Some(Instant::now());
+                            warn!(
+                                "Vercel Activity bridge HTTP {status} en {endpoint} (canal {ch}): {snippet}"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let should_log = last_err_log
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                        if should_log {
+                            last_err_log = Some(Instant::now());
+                            warn!("Vercel Activity bridge error de red hacia {endpoint}: {err}");
                         }
                     }
                 }
-                if seen.len() > 200 {
-                    seen.clear();
-                }
-
-                let updated_snap = build_room_snapshot(&state, ch).await;
-                let _ = state
-                    .http_client
-                    .post(&endpoint)
-                    .header("X-Playzi-Activity-Secret", &secret)
-                    .json(&json!({
-                        "action": "bot_sync",
-                        "channelId": ch,
-                        "snapshot": updated_snap,
-                        "ackActionIds": ack_ids,
-                        "events": out_events,
-                    }))
-                    .send()
-                    .await;
             }
 
             let wait_dur = if active_channels.is_empty() {
@@ -294,7 +232,6 @@ pub fn spawn_vercel_activity_bridge(state: Arc<BotState>) {
             tokio::select! {
                 _ = tokio::time::sleep(wait_dur) => {}
                 _ = rx.recv() => {
-                    // Drain burst notifications before syncing
                     while rx.try_recv().is_ok() {}
                 }
             }
@@ -316,6 +253,61 @@ async fn serve_js() -> Response {
 
 async fn serve_css() -> Response {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS).into_response()
+}
+
+async fn serve_logo() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        PLAYZI_LOGO_PNG,
+    )
+        .into_response()
+}
+
+fn is_valid_youtube_id(raw: &str) -> bool {
+    raw.len() == 11
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+async fn thumb_proxy_handler(
+    State(state): State<Arc<BotState>>,
+    Query(query): Query<ThumbQuery>,
+) -> Response {
+    let vid = query.v.unwrap_or_default();
+    if !is_valid_youtube_id(&vid) {
+        return (StatusCode::BAD_REQUEST, "Invalid video id").into_response();
+    }
+    let variant = match query.q.as_deref() {
+        Some("hq") => "hqdefault.jpg",
+        _ => "mqdefault.jpg",
+    };
+    let url = format!("https://i.ytimg.com/vi/{vid}/{variant}");
+    match state.http_client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/jpeg")
+                .to_string();
+            match resp.bytes().await {
+                Ok(bytes) => (
+                    [
+                        (header::CONTENT_TYPE, ct),
+                        (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn health_handler(State(state): State<Arc<BotState>>) -> impl IntoResponse {
@@ -456,13 +448,7 @@ async fn handle_activity_socket(socket: WebSocket, state: Arc<BotState>, channel
         tokio::select! {
             changed = rx.recv() => {
                 match changed {
-                    Ok(_) => {
-                        let snap = build_room_snapshot(&state, &channel_id_raw).await;
-                        if sender.send(AxumWsMessage::Text(send_snapshot(snap).into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snap = build_room_snapshot(&state, &channel_id_raw).await;
                         if sender.send(AxumWsMessage::Text(send_snapshot(snap).into())).await.is_err() {
                             break;
@@ -473,190 +459,10 @@ async fn handle_activity_socket(socket: WebSocket, state: Arc<BotState>, channel
             }
             incoming = receiver.next() => {
                 let Some(Ok(msg)) = incoming else { break; };
-                match msg {
-                    AxumWsMessage::Text(text) => {
-                        let Ok(action) = serde_json::from_str::<ActivityClientAction>(&text) else {
-                            continue;
-                        };
-                        let reply = handle_activity_action(&state, &channel_id_raw, action).await;
-                        if let Some(payload) = reply {
-                            if sender.send(AxumWsMessage::Text(payload.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    AxumWsMessage::Close(_) => break,
-                    _ => {}
+                if matches!(msg, AxumWsMessage::Close(_)) {
+                    break;
                 }
             }
-        }
-    }
-}
-
-fn parse_user_id(raw: Option<&str>, fallback: UserId) -> UserId {
-    raw.and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&id| id > 0)
-        .map(UserId::new)
-        .unwrap_or(fallback)
-}
-
-async fn resolve_active_guild(state: &BotState, channel_id_raw: &str) -> Option<GuildId> {
-    let ch_id = channel_id_raw.trim().parse::<u64>().ok().map(ChannelId::new)?;
-    state.find_guild_by_voice_channel(ch_id).await
-}
-
-async fn handle_activity_action(
-    state: &Arc<BotState>,
-    channel_id_raw: &str,
-    action: ActivityClientAction,
-) -> Option<String> {
-    let Some(guild_id) = resolve_active_guild(state, channel_id_raw).await else {
-        return Some(
-            json!({ "type": "error", "message": "El bot no está conectado a este canal de voz. Usa /join o /sala crear en Discord." }).to_string(),
-        );
-    };
-
-    let Some(ctx) = state.get_serenity_ctx().await else {
-        return Some(
-            json!({ "type": "error", "message": "El bot aún se está inicializando." }).to_string(),
-        );
-    };
-
-    let Some(session_arc) = state.get_session(guild_id).await else {
-        return Some(json!({ "type": "error", "message": "Sesión no encontrada." }).to_string());
-    };
-
-    let host_uid = session_arc.lock().await.host_user_id;
-
-    match action {
-        ActivityClientAction::Play { query, user_id, user_name } => {
-            let uid = parse_user_id(user_id.as_deref(), host_uid);
-            let uname = user_name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Discord Activity".to_string());
-            match audio::resolve_query_tracks(state, &query, uid, &uname).await {
-                Ok(tracks) => {
-                    let count = tracks.len();
-                    let (start_now, first_track) = {
-                        let mut guard = session_arc.lock().await;
-                        let idle = guard.current.is_none();
-                        let mut iter = tracks.into_iter();
-                        let first = iter.next().expect("non-empty tracks");
-                        if idle {
-                            for t in iter {
-                                guard.enqueue(t);
-                            }
-                            (true, first)
-                        } else {
-                            guard.notify_hub(HubOutboundEvent::AddTrack(first.clone()));
-                            guard.enqueue(first.clone());
-                            for t in iter {
-                                guard.notify_hub(HubOutboundEvent::AddTrack(t.clone()));
-                                guard.enqueue(t);
-                            }
-                            guard.notify_hub(HubOutboundEvent::SyncState);
-                            (false, first)
-                        }
-                    };
-                    if start_now {
-                        if let Err(err) =
-                            audio::start_track_playback(&ctx, state, guild_id, first_track.clone(), 0.0).await
-                        {
-                            return Some(json!({ "type": "error", "message": format!("{err:#}") }).to_string());
-                        }
-                        Some(json!({ "type": "notice", "message": format!("Reproduciendo: {}", first_track.title) }).to_string())
-                    } else {
-                        panel::upsert_panel(&ctx, state, guild_id).await;
-                        state.notify_activity(guild_id);
-                        Some(json!({ "type": "notice", "message": format!("Agregado ({count}): {}", first_track.title) }).to_string())
-                    }
-                }
-                Err(err) => Some(json!({ "type": "error", "message": format!("{err:#}") }).to_string()),
-            }
-        }
-        ActivityClientAction::TogglePause { user_id } => {
-            let uid = parse_user_id(user_id.as_deref(), host_uid);
-            if !session_arc.lock().await.can_control(uid, false) {
-                return Some(json!({ "type": "error", "message": "Solo el Host/DJ puede pausar en esta sala." }).to_string());
-            }
-            match audio::toggle_pause(&ctx, state, guild_id).await {
-                Ok(paused) => Some(json!({ "type": "notice", "message": if paused { "Pausado" } else { "Reanudado" } }).to_string()),
-                Err(err) => Some(json!({ "type": "error", "message": format!("{err:#}") }).to_string()),
-            }
-        }
-        ActivityClientAction::Skip { user_id } => {
-            let uid = parse_user_id(user_id.as_deref(), host_uid);
-            if !session_arc.lock().await.can_control(uid, false) {
-                return Some(json!({ "type": "error", "message": "Solo el Host/DJ puede saltar en esta sala." }).to_string());
-            }
-            match audio::advance_queue(&ctx, state, guild_id, false).await {
-                Ok(Some(next)) => Some(json!({ "type": "notice", "message": format!("Siguiente: {}", next.title) }).to_string()),
-                Ok(None) => Some(json!({ "type": "notice", "message": "Cola finalizada." }).to_string()),
-                Err(err) => Some(json!({ "type": "error", "message": format!("{err:#}") }).to_string()),
-            }
-        }
-        ActivityClientAction::Seek { position_secs, user_id } => {
-            let uid = parse_user_id(user_id.as_deref(), host_uid);
-            if !session_arc.lock().await.can_control(uid, false) {
-                return Some(json!({ "type": "error", "message": "Solo el Host/DJ puede adelantar en esta sala." }).to_string());
-            }
-            match audio::seek_current(&ctx, state, guild_id, position_secs).await {
-                Ok(()) => None,
-                Err(err) => Some(json!({ "type": "error", "message": format!("{err:#}") }).to_string()),
-            }
-        }
-        ActivityClientAction::CycleRepeat { user_id } => {
-            let uid = parse_user_id(user_id.as_deref(), host_uid);
-            let next_label = {
-                let mut guard = session_arc.lock().await;
-                if !guard.can_control(uid, false) {
-                    return Some(json!({ "type": "error", "message": "Solo el Host/DJ puede cambiar repetición." }).to_string());
-                }
-                guard.repeat_mode = guard.repeat_mode.next();
-                guard.notify_hub(HubOutboundEvent::SyncState);
-                guard.repeat_mode.label()
-            };
-            panel::upsert_panel(&ctx, state, guild_id).await;
-            state.notify_activity(guild_id);
-            Some(json!({ "type": "notice", "message": format!("Repetición: {next_label}") }).to_string())
-        }
-        ActivityClientAction::Shuffle { user_id } => {
-            let uid = parse_user_id(user_id.as_deref(), host_uid);
-            {
-                let mut guard = session_arc.lock().await;
-                if !guard.can_control(uid, false) {
-                    return Some(json!({ "type": "error", "message": "Solo el Host/DJ puede mezclar la cola." }).to_string());
-                }
-                guard.shuffle_queue();
-                guard.notify_hub(HubOutboundEvent::SyncState);
-            }
-            panel::upsert_panel(&ctx, state, guild_id).await;
-            state.notify_activity(guild_id);
-            Some(json!({ "type": "notice", "message": "Cola mezclada" }).to_string())
-        }
-        ActivityClientAction::Lyrics => {
-            let current = session_arc.lock().await.current.clone();
-            let Some(track) = current else {
-                return Some(json!({ "type": "lyrics", "lyrics": "No hay ninguna canción reproduciéndose." }).to_string());
-            };
-            let res = state
-                .lyrics
-                .fetch_lyrics(&track.title, &track.channel, track.duration_secs.map(|d| d as f64))
-                .await;
-            let text = if !res.found {
-                "No se encontró letra para esta canción.".to_string()
-            } else if let Some(plain) = res.plain_lyrics.filter(|s| !s.trim().is_empty()) {
-                plain
-            } else if !res.lines.is_empty() {
-                res.lines
-                    .iter()
-                    .map(|l| l.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                "No se encontró letra para esta canción.".to_string()
-            };
-            Some(json!({ "type": "lyrics", "lyrics": text }).to_string())
         }
     }
 }

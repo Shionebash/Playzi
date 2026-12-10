@@ -12,15 +12,6 @@ import {
 const ACTIVITY_TTL_SECS = 180;
 const BOT_STALE_MS = 30_000;
 const CHANNEL_ID_RE = /^\d{1,30}$/;
-const ALLOWED_ACTION_TYPES = new Set([
-  "play",
-  "toggle_pause",
-  "skip",
-  "seek",
-  "cycle_repeat",
-  "shuffle",
-  "lyrics",
-]);
 
 function activityKey(channelId) {
   return `playzi:activity:v1:${channelId}`;
@@ -174,28 +165,9 @@ export default async function handler(req, res) {
       }
 
       if (action === "client_action") {
-        const payload = body.payload;
-        if (!payload || typeof payload !== "object" || !ALLOWED_ACTION_TYPES.has(String(payload.type || ""))) {
-          return res.status(400).json({ error: "Invalid client action payload" });
-        }
-
-        rec.seq = Number(rec.seq || 0) + 1;
-        const id = `a_${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
-        rec.actions.push({
-          id,
-          seq: rec.seq,
-          action: payload,
-          ts: Date.now(),
+        return res.status(403).json({
+          error: "Activity is read-only; control playback via Discord commands.",
         });
-        if (rec.actions.length > 50) {
-          rec.actions = rec.actions.slice(-50);
-        }
-
-        if (!(await kvCasJson(key, raw, rec, ACTIVITY_TTL_SECS))) {
-          if (attempt + 1 < MAX_CAS_RETRIES) continue;
-          return res.status(409).json({ error: "Concurrent activity update conflict" });
-        }
-        return res.status(200).json({ ok: true, id, seq: rec.seq });
       }
 
       return res.status(400).json({ error: `Unknown action: ${action}` });

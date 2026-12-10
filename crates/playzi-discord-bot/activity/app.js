@@ -1,49 +1,75 @@
 const el = {
+  ambient: document.getElementById("ambient-backdrop"),
   roomStatus: document.getElementById("room-status"),
+  roomStatusText: document.getElementById("room-status-text"),
   partyBadge: document.getElementById("party-badge"),
+  btnTheme: document.getElementById("btn-theme"),
   btnMute: document.getElementById("btn-mute-video"),
   emptyStage: document.getElementById("empty-stage"),
+  visualStage: document.getElementById("visual-stage"),
+  stageArt: document.getElementById("stage-art"),
+  stageEq: document.getElementById("stage-eq"),
+  stagePipTitle: document.getElementById("stage-pip-title"),
+  pipProgressFill: document.getElementById("pip-progress-fill"),
   npTitle: document.getElementById("np-title"),
-  npSubtitle: document.getElementById("np-subtitle"),
+  npChannel: document.getElementById("np-channel"),
+  playbackBadge: document.getElementById("playback-badge"),
+  npRequester: document.getElementById("np-requester"),
+  npRepeat: document.getElementById("np-repeat"),
+  npMode: document.getElementById("np-mode"),
+  progressBar: document.getElementById("progress-bar"),
+  progressFill: document.getElementById("progress-fill"),
   timeCurrent: document.getElementById("time-current"),
   timeTotal: document.getElementById("time-total"),
-  seekSlider: document.getElementById("seek-slider"),
-  btnPause: document.getElementById("btn-pause"),
-  btnSkip: document.getElementById("btn-skip"),
-  btnRepeat: document.getElementById("btn-repeat"),
-  btnShuffle: document.getElementById("btn-shuffle"),
-  btnLyrics: document.getElementById("btn-lyrics"),
-  enqueueForm: document.getElementById("enqueue-form"),
-  queryInput: document.getElementById("query-input"),
-  tabQueue: document.getElementById("tab-queue"),
-  tabLyrics: document.getElementById("tab-lyrics"),
   queueCount: document.getElementById("queue-count"),
-  panelQueue: document.getElementById("panel-queue"),
-  panelLyrics: document.getElementById("panel-lyrics"),
+  queueCurrentWrap: document.getElementById("queue-current-wrap"),
   queueList: document.getElementById("queue-list"),
   queueEmpty: document.getElementById("queue-empty"),
-  lyricsContent: document.getElementById("lyrics-content"),
-  toast: document.getElementById("toast"),
 };
 
+const params = new URLSearchParams(window.location.search);
+let channelId = (params.get("channel_id") || params.get("channelId") || "").trim();
+const frameId = (params.get("frame_id") || "").trim();
+
 let ws = null;
-let channelId = new URLSearchParams(window.location.search).get("channelId") || "";
-let currentUser = { id: "0", name: "Discord Activity" };
 let roomState = null;
 let lastStateReceivedAt = Date.now();
 let ytPlayer = null;
 let ytReady = false;
+let ytFailed = false;
 let currentVideoId = null;
 let videoMuted = true;
-let isScrubbing = false;
-let toastTimer = null;
+let lastQueueSignature = "";
 
-function showToast(msg) {
-  el.toast.textContent = msg;
-  el.toast.classList.remove("hidden");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 3000);
+function applySavedAppearance() {
+  const savedColor = localStorage.getItem("playzi-color") || "pink";
+  const savedTheme = localStorage.getItem("playzi-theme") || "dark";
+  document.documentElement.dataset.color = savedColor;
+  document.documentElement.dataset.theme = savedTheme;
+  syncColorDots();
 }
+
+function syncColorDots() {
+  const active = document.documentElement.dataset.color || "pink";
+  document.querySelectorAll(".color-dot").forEach((dot) => {
+    dot.classList.toggle("active", dot.dataset.colorPreset === active);
+  });
+}
+
+document.addEventListener("click", (ev) => {
+  const dot = ev.target.closest("[data-color-preset]");
+  if (!dot) return;
+  const color = dot.dataset.colorPreset;
+  document.documentElement.dataset.color = color;
+  try { localStorage.setItem("playzi-color", color); } catch (_) {}
+  syncColorDots();
+});
+
+el.btnTheme.addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("playzi-theme", next); } catch (_) {}
+});
 
 function formatTime(secs) {
   const s = Math.max(0, Math.floor(Number(secs) || 0));
@@ -62,33 +88,67 @@ function estimatedPosition() {
   return Math.max(0, base + elapsed);
 }
 
+function thumbUrl(videoId, hq = false) {
+  if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return "";
+  return `/api/activity-thumb?v=${encodeURIComponent(videoId)}${hq ? "&q=hq" : ""}`;
+}
+
+function setStatusPill(text, ok) {
+  el.roomStatusText.textContent = text;
+  el.roomStatus.classList.toggle("status-pill--ok", Boolean(ok));
+  el.roomStatus.classList.toggle("status-pill--muted", !ok);
+}
+
 window.onYouTubeIframeAPIReady = () => {
-  ytPlayer = new window.YT.Player("yt-player", {
-    width: "100%",
-    height: "100%",
-    playerVars: {
-      autoplay: 1,
-      controls: 1,
-      modestbranding: 1,
-      rel: 0,
-      playsinline: 1,
-    },
-    events: {
-      onReady: () => {
-        ytReady = true;
-        if (videoMuted) ytPlayer.mute();
-        syncYouTubePlayer();
+  try {
+    ytPlayer = new window.YT.Player("yt-player", {
+      width: "100%",
+      height: "100%",
+      playerVars: {
+        autoplay: 1,
+        controls: 0,
+        disablekb: 1,
+        modestbranding: 1,
+        rel: 0,
+        playsinline: 1,
       },
-    },
-  });
+      events: {
+        onReady: () => {
+          ytReady = true;
+          ytFailed = false;
+          if (videoMuted) ytPlayer.mute();
+          syncStage();
+        },
+        onError: () => {
+          ytFailed = true;
+          syncStage();
+        },
+      },
+    });
+  } catch (_) {
+    ytFailed = true;
+    syncStage();
+  }
 };
 
-function syncYouTubePlayer() {
-  if (!ytReady || !ytPlayer) return;
-  const cur = roomState?.current;
-  if (!cur || !cur.videoId) {
+function updateAmbientBackdrop(videoId) {
+  const art = thumbUrl(videoId, true);
+  if (art) {
+    el.ambient.style.backgroundImage = `url("${art}")`;
+    el.ambient.classList.add("is-active");
+  } else {
+    el.ambient.style.backgroundImage = "";
+    el.ambient.classList.remove("is-active");
+  }
+}
+
+function syncStage() {
+  const cur = roomState?.active ? roomState.current : null;
+  if (!cur) {
     el.emptyStage.classList.remove("hidden");
-    if (currentVideoId) {
+    el.visualStage.classList.add("hidden");
+    updateAmbientBackdrop(null);
+    if (ytReady && ytPlayer && currentVideoId) {
       currentVideoId = null;
       try { ytPlayer.stopVideo(); } catch (_) {}
     }
@@ -96,14 +156,34 @@ function syncYouTubePlayer() {
   }
 
   el.emptyStage.classList.add("hidden");
-  const targetPos = estimatedPosition();
+  updateAmbientBackdrop(cur.videoId);
 
+  const showFallback = !ytReady || ytFailed || !cur.videoId;
+  el.visualStage.classList.toggle("hidden", !showFallback);
+  el.stageEq.classList.toggle("is-paused", Boolean(roomState.paused));
+  el.stagePipTitle.textContent = cur.title || "";
+
+  const artUrl = thumbUrl(cur.videoId, true);
+  if (artUrl) {
+    if (el.stageArt.dataset.src !== artUrl) {
+      el.stageArt.dataset.src = artUrl;
+      el.stageArt.src = artUrl;
+      el.stageArt.classList.remove("hidden");
+      el.stageArt.onerror = () => el.stageArt.classList.add("hidden");
+    }
+  } else {
+    el.stageArt.classList.add("hidden");
+  }
+
+  if (!ytReady || !ytPlayer || ytFailed || !cur.videoId) return;
+
+  const targetPos = estimatedPosition();
   if (currentVideoId !== cur.videoId) {
     currentVideoId = cur.videoId;
     if (videoMuted) ytPlayer.mute();
     ytPlayer.loadVideoById({ videoId: cur.videoId, startSeconds: Math.floor(targetPos) });
     if (roomState.paused) {
-      setTimeout(() => { try { ytPlayer.pauseVideo(); } catch (_) {} }, 400);
+      setTimeout(() => { try { ytPlayer.pauseVideo(); } catch (_) {} }, 450);
     }
     return;
   }
@@ -111,7 +191,11 @@ function syncYouTubePlayer() {
   const playerState = ytPlayer.getPlayerState?.();
   if (roomState.paused && playerState === window.YT.PlayerState.PLAYING) {
     ytPlayer.pauseVideo();
-  } else if (!roomState.paused && playerState !== window.YT.PlayerState.PLAYING && playerState !== window.YT.PlayerState.BUFFERING) {
+  } else if (
+    !roomState.paused &&
+    playerState !== window.YT.PlayerState.PLAYING &&
+    playerState !== window.YT.PlayerState.BUFFERING
+  ) {
     ytPlayer.playVideo();
   }
 
@@ -121,22 +205,96 @@ function syncYouTubePlayer() {
   }
 }
 
-function renderState() {
-  if (!roomState || !roomState.active) {
-    el.roomStatus.textContent = channelId ? "Sala sin sesión activa" : "Sin canal vinculado";
-    el.partyBadge.classList.add("hidden");
-    el.npTitle.textContent = "Sin reproducción activa";
-    el.npSubtitle.textContent = "Usa /join o /sala crear en Discord y agrega música aquí o con /play.";
-    el.queueCount.textContent = "0";
-    el.queueList.innerHTML = "";
-    el.queueEmpty.classList.remove("hidden");
-    syncYouTubePlayer();
+function buildQueueRow(item, idxText, isActive) {
+  const row = document.createElement("div");
+  row.className = isActive ? "queue-item active" : "queue-item";
+
+  const idx = document.createElement("div");
+  idx.className = "queue-idx";
+  idx.textContent = idxText;
+
+  const thumbWrap = document.createElement("div");
+  thumbWrap.className = "queue-thumb-wrap";
+  const src = thumbUrl(item.videoId, false);
+  if (src) {
+    const img = document.createElement("img");
+    img.className = "queue-thumb";
+    img.src = src;
+    img.alt = "";
+    img.loading = "lazy";
+    img.onerror = () => { thumbWrap.textContent = "♪"; };
+    thumbWrap.appendChild(img);
+  } else {
+    thumbWrap.textContent = "♪";
+  }
+
+  const info = document.createElement("div");
+  info.className = "queue-info";
+
+  const title = document.createElement("div");
+  title.className = "queue-title";
+  title.textContent = item.title || "Sin título";
+
+  const meta = document.createElement("div");
+  meta.className = "queue-meta";
+  const parts = [];
+  if (item.channel) parts.push(item.channel);
+  if (item.durationText) parts.push(item.durationText);
+  if (item.requestedByName) parts.push(item.requestedByName);
+  meta.textContent = parts.join(" • ") || "YouTube";
+
+  info.append(title, meta);
+  row.append(idx, thumbWrap, info);
+  return row;
+}
+
+function updateProgressUI() {
+  const cur = roomState?.active ? roomState.current : null;
+  if (!cur) {
+    el.timeCurrent.textContent = "0:00";
+    el.timeTotal.textContent = "0:00";
+    el.progressFill.style.width = "0%";
+    el.pipProgressFill.style.width = "0%";
+    el.progressBar.setAttribute("aria-valuenow", "0");
     return;
   }
 
-  el.roomStatus.textContent = `Modo: ${roomState.controlModeLabel}`;
+  const pos = estimatedPosition();
+  const total = Number(cur.durationSecs) || 0;
+  el.timeCurrent.textContent = formatTime(pos);
+  el.timeTotal.textContent = total > 0 ? formatTime(total) : (cur.durationText || "En vivo");
+
+  const pct = total > 0 ? Math.min(100, Math.max(0, (pos / total) * 100)) : 100;
+  el.progressFill.style.width = `${pct.toFixed(1)}%`;
+  el.pipProgressFill.style.width = `${pct.toFixed(1)}%`;
+  el.progressBar.setAttribute("aria-valuenow", String(Math.round(pct)));
+}
+
+function renderState() {
+  if (!roomState || !roomState.active) {
+    setStatusPill(channelId ? "Sin sesión activa" : "Abre desde un canal de voz", false);
+    el.partyBadge.classList.add("hidden");
+    el.playbackBadge.classList.add("hidden");
+    el.npTitle.textContent = "Sin reproducción activa";
+    el.npChannel.textContent = "Usa /play en Discord para empezar en este canal de voz.";
+    el.npRequester.textContent = "Modo solo visual";
+    el.npRepeat.textContent = "Repetición: Off";
+    el.npMode.textContent = "Control por comandos";
+    el.queueCount.textContent = "0";
+    el.queueCurrentWrap.innerHTML = "";
+    el.queueCurrentWrap.classList.add("hidden");
+    el.queueList.innerHTML = "";
+    el.queueEmpty.classList.remove("hidden");
+    lastQueueSignature = "";
+    updateProgressUI();
+    syncStage();
+    return;
+  }
+
+  setStatusPill(roomState.paused ? "En pausa" : "Sincronizado", true);
+
   if (roomState.linkedPartyCode) {
-    el.partyBadge.textContent = `🔗 Watch Party: ${roomState.linkedPartyCode}`;
+    el.partyBadge.textContent = `◈ Watch Party ${roomState.linkedPartyCode}`;
     el.partyBadge.classList.remove("hidden");
   } else {
     el.partyBadge.classList.add("hidden");
@@ -145,63 +303,64 @@ function renderState() {
   const cur = roomState.current;
   if (cur) {
     el.npTitle.textContent = cur.title;
-    el.npSubtitle.textContent = `${cur.channel || "YouTube"} • Pedido por ${cur.requestedByName}`;
-    el.btnPause.textContent = roomState.paused ? "▶ Reanudar" : "⏯ Pausa";
-    const total = Number(cur.durationSecs) || 0;
-    el.seekSlider.max = String(total > 0 ? total : 100);
-    el.timeTotal.textContent = total > 0 ? formatTime(total) : (cur.durationText || "En vivo");
+    el.npChannel.textContent = cur.channel || "YouTube";
+    el.npRequester.textContent = `Pedido por ${cur.requestedByName || "Discord"}`;
+    el.playbackBadge.textContent = roomState.paused ? "⏸ Pausado" : "▶ Reproduciendo";
+    el.playbackBadge.classList.toggle("is-paused", Boolean(roomState.paused));
+    el.playbackBadge.classList.remove("hidden");
   } else {
     el.npTitle.textContent = "Cola en espera";
-    el.npSubtitle.textContent = "Agrega una canción para empezar.";
-    el.btnPause.textContent = "⏯ Pausa";
-    el.timeTotal.textContent = "0:00";
+    el.npChannel.textContent = "Usa /play en Discord para agregar una canción.";
+    el.npRequester.textContent = "Sala lista";
+    el.playbackBadge.classList.add("hidden");
   }
 
-  el.btnRepeat.textContent = `🔁 ${roomState.repeatLabel}`;
-  el.queueCount.textContent = String(roomState.queue.length);
-  el.queueList.innerHTML = "";
+  el.npRepeat.textContent = `Repetición: ${roomState.repeatLabel || "Off"}`;
+  el.npMode.textContent = `Modo: ${roomState.controlModeLabel || "Comandos"}`;
 
-  if (roomState.queue.length === 0) {
-    el.queueEmpty.classList.remove("hidden");
-  } else {
-    el.queueEmpty.classList.add("hidden");
-    roomState.queue.forEach((item, idx) => {
-      const li = document.createElement("li");
-      li.className = "queue-item";
-      const title = document.createElement("div");
-      title.className = "queue-title";
-      title.textContent = `${idx + 1}. ${item.title}`;
-      const meta = document.createElement("div");
-      meta.className = "queue-meta";
-      meta.textContent = `${item.durationText || "—"} • ${item.requestedByName}`;
-      li.append(title, meta);
-      el.queueList.appendChild(li);
-    });
+  const queue = Array.isArray(roomState.queue) ? roomState.queue : [];
+  el.queueCount.textContent = String(queue.length);
+
+  const sig = JSON.stringify({
+    cur: cur ? [cur.videoId, cur.title, roomState.paused] : null,
+    q: queue.map((t) => [t.videoId, t.title, t.requestedByName]),
+  });
+
+  if (sig !== lastQueueSignature) {
+    lastQueueSignature = sig;
+    el.queueCurrentWrap.innerHTML = "";
+    if (cur) {
+      el.queueCurrentWrap.appendChild(buildQueueRow(cur, roomState.paused ? "⏸" : "▶", true));
+      el.queueCurrentWrap.classList.remove("hidden");
+    } else {
+      el.queueCurrentWrap.classList.add("hidden");
+    }
+
+    el.queueList.innerHTML = "";
+    if (queue.length === 0 && !cur) {
+      el.queueEmpty.classList.remove("hidden");
+    } else {
+      el.queueEmpty.classList.add("hidden");
+      queue.forEach((item, idx) => {
+        const li = document.createElement("li");
+        li.appendChild(buildQueueRow(item, String(idx + 1), false));
+        el.queueList.appendChild(li);
+      });
+    }
   }
 
-  syncYouTubePlayer();
-}
-
-function sendAction(payload) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    showToast("Reconectando con el servidor de Playzi...");
-    return;
-  }
-  ws.send(JSON.stringify({ ...payload, userId: currentUser.id, userName: currentUser.name }));
+  updateProgressUI();
+  syncStage();
 }
 
 function connectWebSocket() {
   if (!channelId) {
-    el.roomStatus.textContent = "Abre desde un canal de voz de Discord";
+    renderState();
     return;
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${proto}//${window.location.host}/ws/activity?channelId=${encodeURIComponent(channelId)}`;
-  ws = new WebSocket(wsUrl);
-
-  ws.onopen = () => {
-    el.roomStatus.textContent = "Sincronizado";
-  };
+  const url = `${proto}//${window.location.host}/ws/activity?channelId=${encodeURIComponent(channelId)}`;
+  ws = new WebSocket(url);
 
   ws.onmessage = (event) => {
     try {
@@ -210,75 +369,67 @@ function connectWebSocket() {
         roomState = msg.room;
         lastStateReceivedAt = Date.now();
         renderState();
-      } else if (msg.type === "lyrics") {
-        el.lyricsContent.textContent = msg.lyrics || "No se encontró letra para esta canción.";
-        selectTab("lyrics");
-      } else if (msg.type === "notice") {
-        showToast(msg.message);
-      } else if (msg.type === "error") {
-        showToast(`Error: ${msg.message}`);
       }
     } catch (_) {}
   };
 
   ws.onclose = () => {
-    el.roomStatus.textContent = "Reconectando...";
+    setStatusPill("Reconectando...", false);
     setTimeout(connectWebSocket, 2500);
   };
 }
 
-function selectTab(name) {
-  const isQueue = name === "queue";
-  el.tabQueue.classList.toggle("active", isQueue);
-  el.tabLyrics.classList.toggle("active", !isQueue);
-  el.tabQueue.setAttribute("aria-selected", String(isQueue));
-  el.tabLyrics.setAttribute("aria-selected", String(!isQueue));
-  el.panelQueue.classList.toggle("hidden", !isQueue);
-  el.panelLyrics.classList.toggle("hidden", isQueue);
-}
+async function initDiscordHandshake() {
+  if (window.parent === window) return;
 
-async function initDiscordSdk() {
+  window.addEventListener("message", (event) => {
+    const raw = event.data;
+    if (!Array.isArray(raw) || raw.length < 2) return;
+    const [opcode, payload] = raw;
+    if (opcode !== 1 || !payload || typeof payload !== "object") return;
+
+    if (payload.evt === "READY") {
+      try {
+        window.parent.postMessage(
+          [
+            1,
+            {
+              cmd: "SUBSCRIBE",
+              evt: "ACTIVITY_LAYOUT_MODE_UPDATE",
+              nonce: "playzi-layout-sub",
+              args: {},
+            },
+          ],
+          "*"
+        );
+      } catch (_) {}
+    }
+
+    if (payload.evt === "ACTIVITY_LAYOUT_MODE_UPDATE" && payload.data) {
+      const isPip = Number(payload.data.layout_mode) === 1;
+      document.body.classList.toggle("is-pip", isPip);
+    }
+  });
+
   try {
-    const cfgResp = await fetch("/api/config");
+    const cfgResp = await fetch("/api/config", { cache: "no-store" });
+    if (!cfgResp.ok) return;
     const cfg = await cfgResp.json();
-    if (!cfg.clientId || window.parent === window) {
-      return;
-    }
+    if (!cfg?.clientId) return;
 
-    const { DiscordSDK } = await import("https://esm.sh/@discord/embedded-app-sdk@1");
-    const discordSdk = new DiscordSDK(cfg.clientId);
-    await discordSdk.ready();
-
-    if (discordSdk.channelId) {
-      channelId = discordSdk.channelId;
-    }
-
-    const { code } = await discordSdk.commands.authorize({
-      client_id: cfg.clientId,
-      response_type: "code",
-      state: "",
-      prompt: "none",
-      scope: ["identify", "guilds"],
-    });
-
-    const tokenResp = await fetch("/api/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code }),
-    });
-    if (tokenResp.ok) {
-      const { access_token } = await tokenResp.json();
-      const auth = await discordSdk.commands.authenticate({ access_token });
-      if (auth?.user) {
-        currentUser = {
-          id: auth.user.id,
-          name: auth.user.global_name || auth.user.username || "Usuario Discord",
-        };
-      }
-    }
-  } catch (err) {
-    console.warn("Discord SDK fallback (standalone mode):", err);
-  }
+    window.parent.postMessage(
+      [
+        0,
+        {
+          v: 1,
+          encoding: "json",
+          client_id: String(cfg.clientId),
+          frame_id: frameId || undefined,
+        },
+      ],
+      "*"
+    );
+  } catch (_) {}
 }
 
 el.btnMute.addEventListener("click", () => {
@@ -287,50 +438,15 @@ el.btnMute.addEventListener("click", () => {
     if (videoMuted) ytPlayer.mute();
     else ytPlayer.unMute();
   }
-  el.btnMute.textContent = videoMuted
-    ? "🔇 Video silenciado (Audio en VC)"
-    : "🔊 Audio local del video activo";
-});
-
-el.btnPause.addEventListener("click", () => sendAction({ type: "toggle_pause" }));
-el.btnSkip.addEventListener("click", () => sendAction({ type: "skip" }));
-el.btnRepeat.addEventListener("click", () => sendAction({ type: "cycle_repeat" }));
-el.btnShuffle.addEventListener("click", () => sendAction({ type: "shuffle" }));
-el.btnLyrics.addEventListener("click", () => {
-  selectTab("lyrics");
-  el.lyricsContent.textContent = "Buscando letra...";
-  sendAction({ type: "lyrics" });
-});
-
-el.tabQueue.addEventListener("click", () => selectTab("queue"));
-el.tabLyrics.addEventListener("click", () => selectTab("lyrics"));
-
-el.seekSlider.addEventListener("input", () => {
-  isScrubbing = true;
-  el.timeCurrent.textContent = formatTime(el.seekSlider.value);
-});
-el.seekSlider.addEventListener("change", () => {
-  isScrubbing = false;
-  sendAction({ type: "seek", positionSecs: Number(el.seekSlider.value) });
-});
-
-el.enqueueForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  const query = el.queryInput.value.trim();
-  if (!query) return;
-  sendAction({ type: "play", query });
-  el.queryInput.value = "";
-  showToast("Agregando a la cola...");
+  el.btnMute.classList.toggle("is-active", !videoMuted);
+  el.btnMute.textContent = videoMuted ? "🔇 Audio en VC" : "🔊 Audio local";
 });
 
 setInterval(() => {
-  if (!roomState?.current || isScrubbing) return;
-  const pos = estimatedPosition();
-  el.timeCurrent.textContent = formatTime(pos);
-  el.seekSlider.value = String(Math.floor(pos));
+  if (!roomState?.active || !roomState.current) return;
+  updateProgressUI();
 }, 500);
 
-(async () => {
-  await initDiscordSdk();
-  connectWebSocket();
-})();
+applySavedAppearance();
+initDiscordHandshake();
+connectWebSocket();

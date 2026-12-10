@@ -8,6 +8,7 @@
     { "source": "/activity/", "destination": "/activity/index.html" },
     { "source": "/styles.css", "destination": "/activity/styles.css" },
     { "source": "/app.js", "destination": "/activity/app.js" },
+    { "source": "/playzi-logo.png", "destination": "/activity/playzi-logo.png" },
     { "source": "/", "destination": "/activity/index.html" }
   ],
   "headers": [
