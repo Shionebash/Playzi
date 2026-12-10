@@ -84,11 +84,11 @@ impl BotConfig {
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|&p| p > 0)
             .unwrap_or(8770);
-        let activity_bridge_url = get_var("DISCORD_ACTIVITY_BRIDGE_URL")
-            .or_else(|| get_var("DISCORD_ACTIVITY_PUBLIC_URL"))
-            .or_else(|| social_hub_url.clone())
-            .as_deref()
-            .and_then(playzi_core::social::normalize_hub_http_base);
+        let activity_bridge_url = resolve_activity_bridge_url(
+            get_var("DISCORD_ACTIVITY_BRIDGE_URL").as_deref(),
+            get_var("DISCORD_ACTIVITY_PUBLIC_URL").as_deref(),
+            social_hub_url.as_deref(),
+        );
         let activity_bridge_secret = get_var("DISCORD_ACTIVITY_BRIDGE_SECRET")
             .or_else(|| discord_client_secret.clone());
 
@@ -206,6 +206,47 @@ pub fn resolve_ytdlp_path(
     }
 
     exe_name.to_string()
+}
+
+pub fn normalize_valid_bridge_url(raw: &str) -> Option<String> {
+    let base = playzi_core::social::normalize_hub_http_base(raw)?;
+    let without_scheme = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))?;
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let valid_host = !host.is_empty()
+        && (host.eq_ignore_ascii_case("localhost")
+            || host.contains('.')
+            || host.starts_with('['));
+    valid_host.then_some(base)
+}
+
+pub fn resolve_activity_bridge_url(
+    bridge_url: Option<&str>,
+    public_url: Option<&str>,
+    social_hub_url: Option<&str>,
+) -> Option<String> {
+    for (name, candidate) in [
+        ("DISCORD_ACTIVITY_BRIDGE_URL", bridge_url),
+        ("DISCORD_ACTIVITY_PUBLIC_URL", public_url),
+        ("SOCIAL_HUB_URL", social_hub_url),
+    ] {
+        let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(valid) = normalize_valid_bridge_url(raw) {
+            return Some(valid);
+        }
+        tracing::warn!(
+            "Ignorando {name} porque no es una URL HTTP válida (¿pusiste el secreto en la variable URL en lugar de DISCORD_ACTIVITY_BRIDGE_SECRET?)."
+        );
+    }
+    None
 }
 
 fn find_repo_root() -> PathBuf {

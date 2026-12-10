@@ -149,7 +149,9 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::audio::adjust_seek_past_segment;
-    use crate::config::{GuildConfigStore, parse_dotenv_str, resolve_ffmpeg_path};
+    use crate::config::{
+        GuildConfigStore, parse_dotenv_str, resolve_activity_bridge_url, resolve_ffmpeg_path,
+    };
     use crate::state::{
         GuildSession, QueuedTrack, RepeatMode, RoomControlMode, parse_timestamp_secs,
         vote_skip_threshold,
@@ -318,5 +320,21 @@ mod tests {
             dir.path(),
         );
         assert_ne!(fallback, "C:\\nonexistent\\chocolatey\\bin\\ffmpeg.exe");
+    }
+
+    #[test]
+    fn activity_bridge_url_rejects_hex_secret_and_falls_back_to_social_hub() {
+        let resolved = resolve_activity_bridge_url(
+            Some("e94431149779a5b60e721e793eb3d3b78153589e37fc13b2114a586f1c3d2e50"),
+            None,
+            Some("https://playzi-vercel-hub.vercel.app"),
+        );
+        assert_eq!(
+            resolved.as_deref(),
+            Some("https://playzi-vercel-hub.vercel.app")
+        );
+
+        let local = resolve_activity_bridge_url(Some("http://localhost:8770"), None, None);
+        assert_eq!(local.as_deref(), Some("http://localhost:8770"));
     }
 }
