@@ -2,11 +2,16 @@
 .env.*
 !.env.example
 .venv/
+.venv-dev/
 .vercel/
 .dev.vars
 node_modules/
 data/
+data-dev/
+data-dev-desktop/
 media/
+media-dev/
+compañera assets/
 ERR
 *.log
 cookies*.txt

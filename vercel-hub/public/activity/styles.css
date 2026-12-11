@@ -206,12 +206,93 @@ code {
   overflow-wrap: anywhere;
 }
 
-/* Floating local audio button */
-.floating-mute {
+/* Subtle quality fallback notice (top-left) */
+.quality-notice {
+  position: fixed;
+  top: 14px;
+  left: 14px;
+  z-index: 6;
+  max-width: min(420px, calc(100vw - 260px));
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: rgba(17, 17, 22, .84);
+  backdrop-filter: blur(10px);
+  color: var(--tx);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .45);
+  pointer-events: none;
+}
+
+/* Floating top-right controls (A/V sync + local audio toggle) */
+.floating-controls {
   position: fixed;
   top: 14px;
   right: 14px;
   z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: .55;
+  transition: opacity 180ms ease;
+}
+
+.floating-controls:hover,
+.floating-controls:focus-within {
+  opacity: 1;
+}
+
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--br);
+  background: rgba(17, 17, 22, .72);
+  backdrop-filter: blur(10px);
+  overflow: hidden;
+}
+
+.sync-btn,
+.sync-label {
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--tx);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+.sync-btn {
+  width: 28px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.sync-label {
+  padding: 0 8px;
+  min-width: 72px;
+  text-align: center;
+  border-left: 1px solid rgba(255, 255, 255, .08);
+  border-right: 1px solid rgba(255, 255, 255, .08);
+}
+
+.sync-btn:hover,
+.sync-label:hover {
+  background: rgba(255, 255, 255, .09);
+}
+
+.sync-label.is-adjusted {
+  color: var(--accent);
+}
+
+.floating-mute {
   height: 34px;
   padding: 0 12px;
   border-radius: 999px;
@@ -223,13 +304,7 @@ code {
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  opacity: .55;
-  transition: opacity 180ms ease, background 180ms ease, border-color 180ms ease;
-}
-
-.floating-mute:hover,
-.floating-mute.is-active {
-  opacity: 1;
+  transition: background 180ms ease, border-color 180ms ease;
 }
 
 .floating-mute.is-active {
@@ -258,7 +333,8 @@ code {
 }
 
 /* Discord miniature / PiP tile adjustments */
-body.is-pip .floating-mute,
+body.is-pip .quality-notice,
+body.is-pip .floating-controls,
 body.is-pip .stage-sub,
 body.is-pip .empty-sub,
 body.is-pip .empty-diag {
@@ -272,7 +348,8 @@ body.is-pip .empty-title { font-size: 13px; }
 body.is-pip .stage-title { font-size: 13px; }
 
 @media (max-width: 560px), (max-height: 360px) {
-  .floating-mute,
+  .quality-notice,
+  .floating-controls,
   .stage-sub,
   .empty-sub,
   .empty-diag {

@@ -115,15 +115,52 @@ function _ensureMediaAudioGraph(mediaEl) {
       gain.connect(limiter);
       tail = limiter;
     }
+    let analyser = null;
+    if (typeof ctx.createAnalyser === "function") {
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+      tail.connect(analyser);
+    }
     source.connect(eq.input);
     eq.output.connect(gain);
     tail.connect(ctx.destination);
-    const graph = { ctx, source, eq, gain, limiter };
+    const graph = { ctx, source, eq, gain, limiter, analyser, freqBins: analyser ? new Uint8Array(analyser.frequencyBinCount) : null };
     _mediaAudioGraphs.set(mediaEl, graph);
     return graph;
   } catch (_) {
     return null;
   }
+}
+
+export function getMascotAudioLevels() {
+  const candidates = [
+    _getAudioEl(),
+    _getVideoMediaEl(state.player?.vjs),
+  ];
+  for (const mediaEl of candidates) {
+    if (!mediaEl || mediaEl.paused || mediaEl.ended) continue;
+    const graph = _mediaAudioGraphs.get(mediaEl);
+    if (!graph?.analyser || !graph.freqBins || graph.ctx?.state !== "running") continue;
+    graph.analyser.getByteFrequencyData(graph.freqBins);
+    const bins = graph.freqBins;
+    // Sample rate ~48kHz, fftSize 256 -> ~187Hz per bin
+    let bass = 0;
+    for (let i = 0; i < 4; i++) bass += bins[i];
+    bass = Math.min(1, bass / (4 * 235));
+
+    let mid = 0;
+    for (let i = 4; i < 20; i++) mid += bins[i];
+    mid = Math.min(1, mid / (16 * 200));
+
+    let high = 0;
+    for (let i = 20; i < 48; i++) high += bins[i];
+    high = Math.min(1, high / (28 * 170));
+
+    const energy = Math.min(1, bass * 0.45 + mid * 0.4 + high * 0.15);
+    return { bass, mid, high, energy, active: true };
+  }
+  return { bass: 0, mid: 0, high: 0, energy: 0, active: false };
 }
 
 export function _setGraphGain(graph, value) {

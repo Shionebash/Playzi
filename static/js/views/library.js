@@ -1,7 +1,7 @@
 import { _isMembersOnlyError, api } from "../api.js";
 import { _hasCookiesConfigured, _musicAuthBanner, refreshSection } from "../auth.js";
 import { _getWatchedPercent } from "../player/engine.js";
-import { MASCOT_MOODS, MASCOT_ORDER, isMascotEnabled } from "../player/mascot.js";
+import { isMascotEnabled } from "../player/mascot.js";
 import {
   $,
   COLOR_PRESETS,
@@ -278,28 +278,27 @@ function _formatUpdateStatusHtml() {
   const curVer = u.currentVersion ? `v${escapeHtml(u.currentVersion)}` : "Desconocida";
   const latestVer = u.latestVersion ? `v${escapeHtml(u.latestVersion)}` : "";
   const busy = u.status === "checking" || u.status === "downloading" || u.status === "installing";
-  let msg = "Las actualizaciones se revisan e instalan automáticamente al iniciar.";
-  if (u.status === "checking") msg = "Buscando nuevas versiones en GitHub Releases...";
-  else if (u.status === "up-to-date") msg = `Tienes la última versión disponible (${curVer}).`;
-  else if (u.status === "available") msg = `Nueva versión ${latestVer} disponible. Preparando descarga...`;
+  let msg = "Revisión automática al iniciar.";
+  if (u.status === "checking") msg = "Buscando nuevas versiones...";
+  else if (u.status === "up-to-date") msg = `Estás al día (${curVer}).`;
+  else if (u.status === "available") msg = `Versión ${latestVer} disponible. Preparando descarga...`;
   else if (u.status === "downloading") msg = `Descargando ${latestVer} (${Math.round(u.progress || 0)}%)...`;
-  else if (u.status === "installing") msg = `Instalando ${latestVer}... La aplicación se reiniciará automáticamente.`;
-  else if (u.status === "error") msg = `Error al revisar actualizaciones: ${escapeHtml(u.error || "desconocido")}`;
+  else if (u.status === "installing") msg = `Instalando ${latestVer}... Se reiniciará automáticamente.`;
+  else if (u.status === "error") msg = `Error: ${escapeHtml(u.error || "desconocido")}`;
 
   const progressBar = u.status === "downloading" ? `
-    <div style="margin-top:10px;height:6px;background:var(--bg3);border-radius:999px;overflow:hidden">
-      <div style="height:100%;width:${Math.min(100, Math.max(0, Number(u.progress || 0)))}%;background:var(--accent);transition:width .2s ease"></div>
+    <div class="config-update-progress">
+      <div style="width:${Math.min(100, Math.max(0, Number(u.progress || 0)))}%"></div>
     </div>` : "";
 
   return `
-    <div class="config-panel">
-      <div class="config-card-hdr"><span class="section-title">Actualizaciones</span></div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div>
-          <div style="font-weight:600;margin-bottom:4px">Playzi ${curVer}</div>
-          <div style="font-size:13px;color:var(--tx2)">${msg}</div>
+    <div class="config-panel config-update-bar">
+      <div class="config-update-row">
+        <div class="config-update-info">
+          <span class="config-update-ver">Playzi ${curVer}</span>
+          <span class="config-update-msg">${msg}</span>
         </div>
-        <button type="button" class="btn btn-primary" data-action="check-app-updates" ${busy ? "disabled" : ""}>
+        <button type="button" class="btn btn-primary btn-sm" data-action="check-app-updates" ${busy ? "disabled" : ""}>
           ${busy ? "Actualizando..." : "Buscar actualizaciones"}
         </button>
       </div>
@@ -377,6 +376,10 @@ function _storagePanelBodyHtml() {
 function _renderStoragePanelBody() {
   const el = $("#storagePanelBody");
   if (el) el.innerHTML = _storagePanelBodyHtml();
+  const badge = $("#storageTotalBadge");
+  if (badge && state.storageStats) {
+    badge.textContent = _formatBytes(state.storageStats.totalBytes);
+  }
 }
 
 export function renderConfig() {
@@ -386,51 +389,48 @@ export function renderConfig() {
   const queuePrefetchDelaySecs = Number.isFinite(Number(c.queuePrefetchDelaySecs)) ? Number(c.queuePrefetchDelaySecs) : 30;
   const curColor = document.documentElement.dataset.color || "pink";
   const updateCardHtml = _formatUpdateStatusHtml();
+  const discordPillHtml = (() => {
+    const d = state.discord || {};
+    if (c.discordEnabled === false) return `<span class="party-pill">Desactivado</span>`;
+    if (d.connected) {
+      const label = d.globalName || d.username || "Conectado";
+      return `<span class="party-pill party-pill--ok">${escapeHtml(label)}</span>`;
+    }
+    if (d.configured === false) return `<span class="party-pill party-pill--warn">No disponible</span>`;
+    return `<span class="party-pill party-pill--warn">Desconectado</span>`;
+  })();
+  const storageTotalText = state.storageStats ? _formatBytes(state.storageStats.totalBytes) : "Calculando...";
   $("#view-config").innerHTML = `
     <div class="config-layout">
-      <div class="config-top-row${updateCardHtml ? "" : " config-top-row--single"}">
-        ${updateCardHtml}
-        <div class="config-panel">
-          <div class="config-card-hdr"><span class="section-title">Apariencia</span></div>
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:18px;flex-wrap:wrap">
-            <div>
-              <div class="section-title" style="margin-bottom:10px">Tema</div>
-              <div style="display:flex;gap:8px">
-                <button type="button" class="btn ${state.theme === "dark" ? "btn-primary" : "btn-ghost"}" data-set-theme="dark" style="gap:7px">${MOON_SVG} Oscuro</button>
-                <button type="button" class="btn ${state.theme === "light" ? "btn-primary" : "btn-ghost"}" data-set-theme="light" style="gap:7px">${SUN_SVG} Claro</button>
-              </div>
-            </div>
-            <div>
-              <div class="section-title" style="margin-bottom:10px">Color de acento</div>
-              <div style="display:flex;gap:14px;flex-wrap:wrap">
-                ${COLOR_PRESETS.map(([id, label]) => `
-                  <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
-                    <button class="color-dot${curColor === id ? " active" : ""}" data-color-preset="${id}" style="width:36px;height:36px"></button>
-                    <span style="font-size:11px;color:var(--tx2)">${label}</span>
-                  </div>`).join("")}
-              </div>
+      ${updateCardHtml}
+
+      <div class="config-panel">
+        <div class="config-card-hdr"><span class="section-title">Apariencia</span></div>
+        <div class="config-appearance-row">
+          <div>
+            <div class="config-sub-label">Tema</div>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn btn-sm ${state.theme === "dark" ? "btn-primary" : "btn-ghost"}" data-set-theme="dark" style="gap:6px">${MOON_SVG} Oscuro</button>
+              <button type="button" class="btn btn-sm ${state.theme === "light" ? "btn-primary" : "btn-ghost"}" data-set-theme="light" style="gap:6px">${SUN_SVG} Claro</button>
             </div>
           </div>
-          <div class="mascot-config-block">
-            <label class="config-toggle mascot-config-toggle">
-              <input type="checkbox" id="mascotActiveToggle" ${isMascotEnabled() ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Mascota activa (Compañera reactiva)</div>
-                <div class="config-toggle-sub">Muestra la idol de Playzi en el reproductor y el mini-reproductor cambiando de expresión según tu estado (DJ, Vibing, Party, Sleep, Cargando o Pausa).</div>
-              </div>
-            </label>
-            <div class="mascot-preview-strip${isMascotEnabled() ? "" : " is-dimmed"}" id="mascotPreviewStrip">
-              ${MASCOT_ORDER.map((id) => {
-                const m = MASCOT_MOODS[id];
-                return `
-                  <button type="button" class="mascot-preview-item" data-mascot-cycle="1" data-mascot-mood="${escapeHtml(m.id)}" title="${escapeHtml(m.badge)}: ${escapeHtml(m.caption)}">
-                    <img src="${escapeHtml(m.src)}" alt="${escapeHtml(m.label)}" loading="lazy">
-                    <span>${escapeHtml(m.label)}</span>
-                  </button>
-                `;
-              }).join("")}
+          <div>
+            <div class="config-sub-label">Color de acento</div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap">
+              ${COLOR_PRESETS.map(([id, label]) => `
+                <div style="display:flex;flex-direction:column;align-items:center;gap:4px">
+                  <button class="color-dot${curColor === id ? " active" : ""}" data-color-preset="${id}" style="width:30px;height:30px"></button>
+                  <span style="font-size:10.5px;color:var(--tx2)">${label}</span>
+                </div>`).join("")}
             </div>
           </div>
+          <label class="config-toggle mascot-config-toggle">
+            <input type="checkbox" id="mascotActiveToggle" ${isMascotEnabled() ? "checked" : ""}>
+            <div>
+              <div class="config-toggle-title">Compañera activa</div>
+              <div class="config-toggle-sub">Avatar reactivo según lo que reproduces.</div>
+            </div>
+          </label>
         </div>
       </div>
 
@@ -438,33 +438,22 @@ export function renderConfig() {
         <div class="config-panel">
           <div class="config-card-hdr"><span class="section-title">Configuración general</span></div>
           <div class="edit-config">
-            <label>MEDIA_ROOT<input class="form-input" name="mediaRoot" value="${escapeHtml(c.mediaRoot || "")}"></label>
-            <label>Reproductor por defecto
-              <select class="form-input" name="defaultPlayer">
-                <option value="mpv" ${c.defaultPlayer === "mpv" ? "selected" : ""}>mpv</option>
-                <option value="vlc" ${c.defaultPlayer === "vlc" ? "selected" : ""}>VLC</option>
-              </select>
-            </label>
-            <label>Ruta mpv<input class="form-input" name="mpvPath" value="${escapeHtml(c.players?.mpv || "")}"></label>
-            <label>Ruta VLC<input class="form-input" name="vlcPath" value="${escapeHtml(c.players?.vlc || "")}"></label>
-            <label>Ruta ffmpeg<input class="form-input" name="ffmpegPath" value="${escapeHtml(c.ffmpeg || "")}"></label>
-            <label>Formato audio
-              <select class="form-input" name="audioFormat">
-                ${["opus", "mp3", "m4a"].map((fmt) => `<option value="${fmt}" ${c.audioFormat === fmt ? "selected" : ""}>${fmt}</option>`).join("")}
-              </select>
-            </label>
             <label>Calidad reproducción
               <select class="form-input" name="playbackQuality">
                 ${["best", "2160p", "1440p", "1080p", "720p", "480p", "360p"].map((q) => `<option value="${q}" ${playbackQuality === q ? "selected" : ""}>${q}</option>`).join("")}
               </select>
             </label>
-            <label>Límite búsqueda<input class="form-input" name="searchLimit" type="number" min="1" max="50" value="${escapeHtml(c.searchLimit || 12)}"></label>
-            <label>Navegador para cookies automáticas
+            <label>Formato audio
+              <select class="form-input" name="audioFormat">
+                ${["opus", "mp3", "m4a"].map((fmt) => `<option value="${fmt}" ${c.audioFormat === fmt ? "selected" : ""}>${fmt}</option>`).join("")}
+              </select>
+            </label>
+            <label>Navegador para cookies
               <select class="form-input" name="cookiesBrowser">
                 ${["", "playzi", "dia", "zen", "firefox", "chrome", "edge", "brave", "chromium", "opera", "opera-gx", "vivaldi"].map((b) => {
                   const labels = {
                     "": "Ninguno",
-                    playzi: "Navegador predeterminado (automático)",
+                    playzi: "Predeterminado (automático)",
                     dia: "Dia",
                     zen: "Zen Browser",
                     firefox: "Firefox",
@@ -480,156 +469,215 @@ export function renderConfig() {
                 }).join("")}
               </select>
             </label>
-            <label>Archivo cookies.txt (alternativo; carpeta cookies/ de Playzi)
-              <input class="form-input" name="cookiesFile" value="${escapeHtml(c.cookiesFile || "")}" placeholder="C:\\ruta\\cookies.txt">
+            <label>Reproductor externo
+              <select class="form-input" name="defaultPlayer">
+                <option value="mpv" ${c.defaultPlayer === "mpv" ? "selected" : ""}>mpv</option>
+                <option value="vlc" ${c.defaultPlayer === "vlc" ? "selected" : ""}>VLC</option>
+              </select>
             </label>
           </div>
-          <div class="config-toggles-grid">
-            <label class="config-toggle">
-              <input type="checkbox" name="volumeNormalization" ${c.volumeNormalization !== false ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Normalizar volumen (estilo YouTube)</div>
-                <div class="config-toggle-sub">Nivela automáticamente canciones y videos muy fuertes usando la referencia de sonoridad de YouTube (-14 LUFS) para mantener un volumen parejo.</div>
-              </div>
-            </label>
-            <label class="config-toggle">
-              <input type="checkbox" name="showShorts" ${c.showShorts ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Mostrar sección de YouTube Shorts</div>
-                <div class="config-toggle-sub">Por defecto los Shorts se ocultan y se separan de los videos normales. Activa esta opción para ver la sección de Shorts.</div>
-              </div>
-            </label>
-            <label class="config-toggle">
-              <input type="checkbox" name="minimizeToTray" ${c.minimizeToTray ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Minimizar a la bandeja del sistema al cerrar</div>
-                <div class="config-toggle-sub">Al cerrar la ventana, Playzi seguirá reproduciendo en segundo plano desde el icono de la bandeja (Tray).</div>
-              </div>
-            </label>
-            <label class="config-toggle">
-              <input type="checkbox" name="globalShortcutsEnabled" ${c.globalShortcutsEnabled !== false ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Atajos globales del sistema (Ctrl+Alt+Espacio / ← / →)</div>
-                <div class="config-toggle-sub">Permite pausar o cambiar de pista incluso cuando Playzi está minimizado o en segundo plano.</div>
-              </div>
-            </label>
-            <label class="config-toggle">
-              <input type="checkbox" name="hardwareAcceleration" ${c.hardwareAcceleration !== false ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Aceleración por hardware (GPU) para video</div>
-                <div class="config-toggle-sub">Prioriza la GPU (D3D11) para decodificar y renderizar video con menor uso de CPU. Requiere reiniciar Playzi al cambiar esta opción.</div>
-              </div>
-            </label>
-            <label class="config-toggle">
-              <input type="checkbox" name="dynamicAmbientLight" ${c.dynamicAmbientLight ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Modo Ambiente dinámico en video (muestreo de frames)</div>
-                <div class="config-toggle-sub">Actualiza el resplandor de fondo en tiempo real desde el video (5 fps). Desactivado por defecto para mantener el video en hardware overlay de GPU con 0% CPU extra.</div>
-              </div>
-            </label>
-          </div>
+
           <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px">
+            <label style="display:flex;align-items:center;gap:8px;font-size:12.5px">
               <span>Crossfade música (seg.):</span>
-              <input class="form-input" name="crossfadeSecs" type="number" min="0" max="12" value="${escapeHtml(c.crossfadeSecs ?? 0)}" style="width:76px">
+              <input class="form-input" name="crossfadeSecs" type="number" min="0" max="12" value="${escapeHtml(c.crossfadeSecs ?? 0)}" style="width:70px">
             </label>
             <button class="btn btn-ghost btn-sm" type="button" data-eq-open="1">Abrir Ecualizador (10 bandas)</button>
           </div>
+
+          <details class="config-sub-details" open>
+            <summary class="config-sub-summary">
+              <span>Preferencias de reproducción y sistema</span>
+              <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="config-toggles-grid">
+              <label class="config-toggle">
+                <input type="checkbox" name="volumeNormalization" ${c.volumeNormalization !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Normalizar volumen</div>
+                  <div class="config-toggle-sub">Nivela pistas fuertes (-14 LUFS).</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="showShorts" ${c.showShorts ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Mostrar YouTube Shorts</div>
+                  <div class="config-toggle-sub">Muestra la sección de Shorts en inicio.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="minimizeToTray" ${c.minimizeToTray ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Minimizar a la bandeja</div>
+                  <div class="config-toggle-sub">Sigue reproduciendo al cerrar la ventana.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="globalShortcutsEnabled" ${c.globalShortcutsEnabled !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Atajos globales</div>
+                  <div class="config-toggle-sub">Ctrl+Alt+Espacio / ← / → en segundo plano.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="hardwareAcceleration" ${c.hardwareAcceleration !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Aceleración GPU</div>
+                  <div class="config-toggle-sub">Prioriza GPU (D3D11). Requiere reiniciar.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="dynamicAmbientLight" ${c.dynamicAmbientLight ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Modo Ambiente dinámico</div>
+                  <div class="config-toggle-sub">Resplandor en vivo (5 fps, usa algo de CPU).</div>
+                </div>
+              </label>
+            </div>
+          </details>
+
+          <details class="config-sub-details">
+            <summary class="config-sub-summary">
+              <span>Rutas y opciones avanzadas</span>
+              <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+            </summary>
+            <div class="edit-config" style="margin-top:10px">
+              <label>MEDIA_ROOT<input class="form-input" name="mediaRoot" value="${escapeHtml(c.mediaRoot || "")}"></label>
+              <label>Límite búsqueda<input class="form-input" name="searchLimit" type="number" min="1" max="50" value="${escapeHtml(c.searchLimit || 12)}"></label>
+              <label>Ruta mpv<input class="form-input" name="mpvPath" value="${escapeHtml(c.players?.mpv || "")}"></label>
+              <label>Ruta VLC<input class="form-input" name="vlcPath" value="${escapeHtml(c.players?.vlc || "")}"></label>
+              <label>Ruta ffmpeg<input class="form-input" name="ffmpegPath" value="${escapeHtml(c.ffmpeg || "")}"></label>
+              <label>Archivo cookies.txt (alternativo)
+                <input class="form-input" name="cookiesFile" value="${escapeHtml(c.cookiesFile || "")}" placeholder="C:\\ruta\\cookies.txt">
+              </label>
+            </div>
+          </details>
         </div>
 
         <div class="config-side-stack">
-          <div class="config-panel">
-            <div class="config-card-hdr"><span class="section-title">SponsorBlock (YouTube)</span></div>
-            <label class="config-toggle" style="margin-bottom:10px">
-              <input type="checkbox" name="sponsorblockEnabled" ${c.sponsorblockEnabled !== false ? "checked" : ""}>
-              <div>
-                <div class="config-toggle-title">Saltar segmentos automáticamente</div>
-                <div class="config-toggle-sub">Omite patrocinios, intros, outros y partes sin música usando SponsorBlock (con opción de Deshacer).</div>
+          <details class="config-panel config-collapsible">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">SponsorBlock (YouTube)</span>
+              <div class="config-collapsible-meta">
+                <span class="party-pill${c.sponsorblockEnabled !== false ? " party-pill--ok" : ""}">${c.sponsorblockEnabled !== false ? "Activo" : "Inactivo"}</span>
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
               </div>
-            </label>
-            <div class="sb-cats-grid">
-              ${[
-                ["sponsor", "Patrocinios"],
-                ["selfpromo", "Autopromoción"],
-                ["interaction", "Recordatorios"],
-                ["intro", "Intros"],
-                ["outro", "Outros"],
-                ["music_offtopic", "Sin música"],
-              ].map(([cat, label]) => {
-                const activeCats = Array.isArray(c.sponsorblockCategories) ? c.sponsorblockCategories : ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
-                return `<label class="sb-cat-chip"><input type="checkbox" name="sbCat" value="${cat}" ${activeCats.includes(cat) ? "checked" : ""}><span>${label}</span></label>`;
-              }).join("")}
-            </div>
-          </div>
-          <div class="config-panel">
-            <div class="config-card-hdr"><span class="section-title">Caché de cola</span></div>
-            <div class="edit-config">
-              <label>Videos en cola a cachear
-                <input class="form-input" name="queuePrefetchCount" type="number" min="0" max="10" value="${escapeHtml(queuePrefetchCount)}">
+            </summary>
+            <div class="config-collapsible-body">
+              <label class="config-toggle" style="margin-bottom:10px">
+                <input type="checkbox" name="sponsorblockEnabled" ${c.sponsorblockEnabled !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Saltar segmentos automáticamente</div>
+                  <div class="config-toggle-sub">Omite patrocinios, intros y outros (con Deshacer).</div>
+                </div>
               </label>
-              <label>Inicio de caché (segundos)
-                <input class="form-input" name="queuePrefetchDelaySecs" type="number" min="0" max="600" value="${escapeHtml(queuePrefetchDelaySecs)}">
-              </label>
+              <div class="sb-cats-grid">
+                ${[
+                  ["sponsor", "Patrocinios"],
+                  ["selfpromo", "Autopromoción"],
+                  ["interaction", "Recordatorios"],
+                  ["intro", "Intros"],
+                  ["outro", "Outros"],
+                  ["music_offtopic", "Sin música"],
+                ].map(([cat, label]) => {
+                  const activeCats = Array.isArray(c.sponsorblockCategories) ? c.sponsorblockCategories : ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
+                  return `<label class="sb-cat-chip"><input type="checkbox" name="sbCat" value="${cat}" ${activeCats.includes(cat) ? "checked" : ""}><span>${label}</span></label>`;
+                }).join("")}
+              </div>
             </div>
-            <div class="config-field-hint">
-              Precarga por adelantado las peticiones de los próximos videos en cola (0 para desactivar). Los videos añadidos a la cola durante la reproducción esperan 5 segundos antes de cachearse para evitar precargar elementos sumados por error.
-            </div>
-          </div>
+          </details>
 
-          <div class="config-panel">
-            <div class="config-card-hdr">
-              <span class="section-title">Integración con Discord</span>
-              <div style="display:flex;align-items:center;gap:8px">
-                ${(() => {
-                  const d = state.discord || {};
-                  if (!c.discordEnabled) return `<span class="party-pill">Desactivado</span>`;
-                  if (d.connected) {
-                    const label = d.globalName || d.username || "Conectado";
-                    return `<span class="party-pill party-pill--ok">Conectado: ${escapeHtml(label)}</span>`;
-                  }
-                  if (d.configured === false) return `<span class="party-pill party-pill--warn">No disponible</span>`;
-                  return `<span class="party-pill party-pill--warn">Desconectado</span>`;
-                })()}
-                <button class="btn btn-ghost" type="button" data-discord-reconnect="1" style="padding:4px 10px;font-size:.78rem">Reconectar</button>
+          <details class="config-panel config-collapsible">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">Caché de cola</span>
+              <div class="config-collapsible-meta">
+                <span class="party-pill">${queuePrefetchCount > 0 ? `${queuePrefetchCount} sig.` : "Desactivado"}</span>
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="config-collapsible-body">
+              <div class="edit-config">
+                <label>Videos a cachear
+                  <input class="form-input" name="queuePrefetchCount" type="number" min="0" max="10" value="${escapeHtml(queuePrefetchCount)}">
+                </label>
+                <label>Inicio de caché (seg.)
+                  <input class="form-input" name="queuePrefetchDelaySecs" type="number" min="0" max="600" value="${escapeHtml(queuePrefetchDelaySecs)}">
+                </label>
+              </div>
+              <div class="config-field-hint">
+                Precarga los próximos elementos en cola (0 para desactivar).
               </div>
             </div>
-            ${state.discord?.lastError && c.discordEnabled ? `<div class="muted" style="font-size:.8rem;color:#fbbf24;margin-bottom:10px">${escapeHtml(state.discord.lastError)}</div>` : ""}
-            <div style="display:flex;flex-direction:column;gap:10px">
-              <label class="config-toggle">
-                <input type="checkbox" name="discordEnabled" ${c.discordEnabled !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Activar integración con Discord (Rich Presence)</div>
-                  <div class="config-toggle-sub">Conecta Playzi con tu aplicación de escritorio de Discord para mostrar tu actividad y habilitar invitaciones.</div>
-                </div>
-              </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="discordShowMedia" ${c.discordShowMedia !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Mostrar en el perfil lo que estás viendo o escuchando</div>
-                  <div class="config-toggle-sub">Muestra el título, canal/artista, miniatura y progreso de reproducción en tu perfil de Discord.</div>
-                </div>
-              </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="discordShowParty" ${c.discordShowParty !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Mostrar sala activa y permitir invitaciones / solicitudes de unión</div>
-                  <div class="config-toggle-sub">Muestra que estás en una sala con tus amigos, habilita el botón de invitar (+) en Discord y permite recibir solicitudes de "Pedir unirse".</div>
-                </div>
-              </label>
+          </details>
+
+          <details class="config-panel config-collapsible">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">Integración con Discord</span>
+              <div class="config-collapsible-meta">
+                ${discordPillHtml}
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="config-collapsible-body">
+              ${state.discord?.lastError && c.discordEnabled ? `<div class="muted" style="font-size:.78rem;color:#fbbf24;margin-bottom:8px">${escapeHtml(state.discord.lastError)}</div>` : ""}
+              <div style="display:flex;flex-direction:column;gap:8px">
+                <label class="config-toggle">
+                  <input type="checkbox" name="discordEnabled" ${c.discordEnabled !== false ? "checked" : ""}>
+                  <div>
+                    <div class="config-toggle-title">Rich Presence de Discord</div>
+                    <div class="config-toggle-sub">Muestra tu actividad e invitaciones en Discord.</div>
+                  </div>
+                </label>
+                <label class="config-toggle">
+                  <input type="checkbox" name="discordShowMedia" ${c.discordShowMedia !== false ? "checked" : ""}>
+                  <div>
+                    <div class="config-toggle-title">Mostrar reproducción en perfil</div>
+                    <div class="config-toggle-sub">Título, artista, miniatura y progreso.</div>
+                  </div>
+                </label>
+                <label class="config-toggle">
+                  <input type="checkbox" name="discordShowParty" ${c.discordShowParty !== false ? "checked" : ""}>
+                  <div>
+                    <div class="config-toggle-title">Sala activa e invitaciones</div>
+                    <div class="config-toggle-sub">Permite invitar y recibir solicitudes de unión.</div>
+                  </div>
+                </label>
+              </div>
+              <div style="margin-top:10px;display:flex;justify-content:flex-end">
+                <button class="btn btn-ghost btn-sm" type="button" data-discord-reconnect="1">Reconectar Discord</button>
+              </div>
             </div>
-          </div>
-          <div class="config-panel">
-            <div class="config-card-hdr"><span class="section-title">Almacenamiento y caché</span></div>
-            <div id="storagePanelBody">${_storagePanelBodyHtml()}</div>
-          </div>
-          <div class="config-panel donate-panel">
-            <div class="config-card-hdr"><span class="section-title">Apoyar a Playzi</span></div>
-            <p class="donate-panel-copy">Playzi es gratuito y de código abierto. Si te resulta útil, puedes apoyar su desarrollo invitando un café en Ko-fi.</p>
-            <div class="donate-panel-actions">
-              <button type="button" class="btn btn-primary btn-donate" data-external-url="https://ko-fi.com/clarexhareki">♥ Apoyar en Ko-fi</button>
-              <span class="meta">ko-fi.com/clarexhareki</span>
+          </details>
+
+          <details class="config-panel config-collapsible">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">Almacenamiento y caché</span>
+              <div class="config-collapsible-meta">
+                <span class="party-pill" id="storageTotalBadge">${escapeHtml(storageTotalText)}</span>
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="config-collapsible-body">
+              <div id="storagePanelBody">${_storagePanelBodyHtml()}</div>
             </div>
-          </div>
+          </details>
+
+          <details class="config-panel config-collapsible donate-panel">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">Apoyar a Playzi</span>
+              <div class="config-collapsible-meta">
+                <span class="party-pill">Ko-fi</span>
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="config-collapsible-body">
+              <p class="donate-panel-copy">Playzi es gratuito y de código abierto. Puedes apoyar su desarrollo en Ko-fi.</p>
+              <div class="donate-panel-actions">
+                <button type="button" class="btn btn-primary btn-sm btn-donate" data-external-url="https://ko-fi.com/clarexhareki">♥ Apoyar en Ko-fi</button>
+                <span class="meta">ko-fi.com/clarexhareki</span>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="config-form-actions">

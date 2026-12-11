@@ -12,7 +12,7 @@ use crate::hub_bridge;
 use crate::panel;
 use crate::rooms;
 use crate::state::{
-    BotState, HubOutboundEvent, RepeatMode, RoomControlMode, parse_timestamp_secs,
+    BotState, HubOutboundEvent, RepeatMode, RoomControlMode, VideoQuality, parse_timestamp_secs,
     vote_skip_threshold,
 };
 
@@ -54,6 +54,29 @@ impl From<RepeatChoice> for RepeatMode {
             RepeatChoice::Off => RepeatMode::Off,
             RepeatChoice::Track => RepeatMode::Track,
             RepeatChoice::Queue => RepeatMode::Queue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ChoiceParameter)]
+pub enum VideoQualityChoice {
+    #[name = "720p (por defecto)"]
+    P720,
+    #[name = "1080p (Full HD)"]
+    P1080,
+    #[name = "1440p (2K)"]
+    P1440,
+    #[name = "4K / Superior (2160p+)"]
+    P2160,
+}
+
+impl From<VideoQualityChoice> for VideoQuality {
+    fn from(value: VideoQualityChoice) -> Self {
+        match value {
+            VideoQualityChoice::P720 => VideoQuality::P720,
+            VideoQualityChoice::P1080 => VideoQuality::P1080,
+            VideoQualityChoice::P1440 => VideoQuality::P1440,
+            VideoQualityChoice::P2160 => VideoQuality::P2160,
         }
     }
 }
@@ -569,6 +592,119 @@ pub async fn repeat(
     panel::upsert_panel(ctx.serenity_context(), ctx.data(), guild_id).await;
     ctx.data().notify_activity(guild_id);
     reply_ephemeral(&ctx, format!("🔁 Modo de repetición: **{}**.", repeat_mode.label())).await?;
+    Ok(())
+}
+
+/// Cambia la calidad del video en la Activity (por defecto 720p, o alternar a 1080p / superior).
+#[poise::command(
+    slash_command,
+    guild_only,
+    rename = "video-calidad",
+    description_localized(
+        "es-ES",
+        "Cambia la calidad de video de la Activity (720p por defecto, 1080p o superior)"
+    )
+)]
+pub async fn video_calidad(
+    ctx: Context<'_>,
+    #[description = "Calidad deseada (si se omite, muestra la actual)"]
+    calidad: Option<VideoQualityChoice>,
+) -> Result<(), Error> {
+    let guild_id = ctx.guild_id().expect("guild_only");
+    let current_quality = ctx.data().guild_configs.get(guild_id.get()).video_quality;
+
+    let Some(choice) = calidad else {
+        reply_ephemeral(
+            &ctx,
+            format!(
+                "🎬 Calidad de video actual: **{}**.\nUsa `/video-calidad calidad:...` para alternar entre **720p**, **1080p**, **1440p (2K)** o **4K / Superior**.",
+                current_quality.label()
+            ),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    if let Some(session_arc) = ctx.data().get_session(guild_id).await {
+        let is_admin = user_is_admin(&ctx).await;
+        if !session_arc.lock().await.can_control(ctx.author().id, is_admin) {
+            reply_ephemeral(&ctx, "Solo el Host/DJ puede cambiar la calidad de video.").await?;
+            return Ok(());
+        }
+    }
+
+    let target_quality: VideoQuality = choice.into();
+    ctx.data()
+        .guild_configs
+        .update(guild_id.get(), |cfg| {
+            cfg.video_quality = target_quality;
+        })?;
+
+    let current_video_id = if let Some(session_arc) = ctx.data().get_session(guild_id).await {
+        let mut guard = session_arc.lock().await;
+        guard.video_quality_notice = None;
+        guard.current.as_ref().and_then(|t| t.video_id.clone())
+    } else {
+        None
+    };
+
+    let Some(vid) = current_video_id else {
+        ctx.data().notify_activity(guild_id);
+        ctx.say(format!(
+            "🎬 Calidad de video configurada en **{}**.",
+            target_quality.label()
+        ))
+        .await?;
+        return Ok(());
+    };
+
+    ctx.defer().await?;
+
+    match audio::resolve_direct_video_stream(ctx.data(), &vid, target_quality).await {
+        Ok(resolved) => {
+            let notice = target_quality.fallback_notice(resolved.height);
+            if let Some(session_arc) = ctx.data().get_session(guild_id).await {
+                session_arc.lock().await.video_quality_notice = notice.clone();
+            }
+            ctx.data().notify_activity(guild_id);
+
+            if let Some(fallback_msg) = notice {
+                ctx.say(format!(
+                    "⚠️ Calidad preferida guardada en **{}**.\n{}",
+                    target_quality.label(),
+                    fallback_msg
+                ))
+                .await?;
+            } else {
+                let actual_suffix = resolved
+                    .height
+                    .map(|h| format!(" (reproduciendo en **{h}p**)"))
+                    .unwrap_or_default();
+                ctx.say(format!(
+                    "🎬 Calidad de video cambiada a **{}**{actual_suffix}.",
+                    target_quality.label()
+                ))
+                .await?;
+            }
+        }
+        Err(_) => {
+            let fallback_notice = format!(
+                "No se encontró la fuente en {}; se reproducirá en una calidad menor.",
+                target_quality.short_label()
+            );
+            if let Some(session_arc) = ctx.data().get_session(guild_id).await {
+                session_arc.lock().await.video_quality_notice = Some(fallback_notice.clone());
+            }
+            ctx.data().notify_activity(guild_id);
+            ctx.say(format!(
+                "⚠️ Calidad preferida guardada en **{}**.\n{}",
+                target_quality.label(),
+                fallback_notice
+            ))
+            .await?;
+        }
+    }
+
     Ok(())
 }
 

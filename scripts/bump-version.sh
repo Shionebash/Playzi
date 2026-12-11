@@ -7,6 +7,7 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 CARGO_TOML="$REPO_ROOT/Cargo.toml"
 TAURI_CONF="$REPO_ROOT/crates/playzi-desktop/tauri.conf.json"
 CARGO_LOCK="$REPO_ROOT/Cargo.lock"
+ACTIVITY_APP="$REPO_ROOT/vercel-hub/public/activity/app.js"
 
 ARG="${1:-}"
 
@@ -23,6 +24,43 @@ CURRENT_VERSION=$(awk '
 if [ -z "$CURRENT_VERSION" ]; then
   echo "Error: Could not find [workspace.package] version in $CARGO_TOML" >&2
   exit 1
+fi
+
+if [ "$ARG" = "--check" ]; then
+  FAILED=0
+  if [ -f "$TAURI_CONF" ]; then
+    TAURI_VER=$(awk '/"version"[[:space:]]*:/ { sub(/.*"version"[[:space:]]*:[[:space:]]*"/, ""); sub(/".*/, ""); print; exit }' "$TAURI_CONF")
+    if [ "$TAURI_VER" != "$CURRENT_VERSION" ]; then
+      echo "Version mismatch in tauri.conf.json: $TAURI_VER (expected $CURRENT_VERSION)" >&2
+      FAILED=1
+    fi
+  fi
+  if [ -f "$CARGO_LOCK" ]; then
+    LOCK_BAD=$(awk -v ver="$CURRENT_VERSION" '
+      /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ || /^name = "playzi-discord-bot"$/ { pkg = $0; target = 1; next }
+      target && /^version = "/ {
+        v = $0; gsub(/.*"|".*/, "", v)
+        if (v != ver) print pkg " -> " v
+        target = 0
+      }
+    ' "$CARGO_LOCK")
+    if [ -n "$LOCK_BAD" ]; then
+      echo "Version mismatch in Cargo.lock (expected $CURRENT_VERSION): $LOCK_BAD" >&2
+      FAILED=1
+    fi
+  fi
+  if [ -f "$ACTIVITY_APP" ]; then
+    ACT_VER=$(awk '/const[[:space:]]+ACTIVITY_VERSION[[:space:]]*=/ { sub(/.*"v/, ""); sub(/".*/, ""); print; exit }' "$ACTIVITY_APP")
+    if [ "$ACT_VER" != "$CURRENT_VERSION" ]; then
+      echo "Version mismatch in vercel-hub/public/activity/app.js: $ACT_VER (expected $CURRENT_VERSION)" >&2
+      FAILED=1
+    fi
+  fi
+  if [ "$FAILED" -ne 0 ]; then
+    exit 1
+  fi
+  echo "All Playzi versions are aligned: $CURRENT_VERSION"
+  exit 0
 fi
 
 OLD_IFS=$IFS
@@ -85,6 +123,17 @@ if [ -f "$CARGO_LOCK" ]; then
     }
     { print }
   ' "$CARGO_LOCK" > "$CARGO_LOCK.tmp" && mv "$CARGO_LOCK.tmp" "$CARGO_LOCK"
+fi
+
+# Update Discord Activity version in vercel-hub/public/activity/app.js
+if [ -f "$ACTIVITY_APP" ]; then
+  awk -v new_ver="$NEW_VERSION" '
+    !done && /const[[:space:]]+ACTIVITY_VERSION[[:space:]]*=/ {
+      sub(/"v[0-9]+\.[0-9]+\.[0-9]+"/, "\"v" new_ver "\"")
+      done = 1
+    }
+    { print }
+  ' "$ACTIVITY_APP" > "$ACTIVITY_APP.tmp" && mv "$ACTIVITY_APP.tmp" "$ACTIVITY_APP"
 fi
 
 echo "Playzi version updated: $CURRENT_VERSION -> $NEW_VERSION"

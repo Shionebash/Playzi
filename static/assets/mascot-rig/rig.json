@@ -1,0 +1,200 @@
+{
+  "version": 4,
+  "canvas": [
+    768,
+    768
+  ],
+  "pivots": {
+    "body": [
+      0.5,
+      0.96
+    ],
+    "head": [
+      0.5,
+      0.459
+    ],
+    "pigtail_L": [
+      0.348,
+      0.193
+    ],
+    "pigtail_R": [
+      0.652,
+      0.193
+    ],
+    "eyes": [
+      0.5,
+      0.339
+    ],
+    "mouth": [
+      0.5,
+      0.425
+    ]
+  },
+  "eyeTracking": {
+    "rangeX": 5.2,
+    "rangeY": 3.0
+  },
+  "transforms": {},
+  "layers": {
+    "hair_pigtail_L": {
+      "file": "layers/01_hair_pigtail_L.png",
+      "pivot": [
+        0.3477,
+        0.1934
+      ],
+      "group": "back_hair"
+    },
+    "hair_pigtail_R": {
+      "file": "layers/02_hair_pigtail_R.png",
+      "pivot": [
+        0.6523,
+        0.1934
+      ],
+      "group": "back_hair"
+    },
+    "torso": {
+      "file": "layers/03_torso.png",
+      "pivot": [
+        0.5,
+        0.957
+      ],
+      "group": "body"
+    },
+    "head_base": {
+      "file": "layers/04_head_base.png",
+      "pivot": [
+        0.5,
+        0.459
+      ],
+      "group": "head"
+    },
+    "eyes_sclera": {
+      "file": "layers/05_eyes_sclera.png",
+      "pivot": [
+        0.5,
+        0.3389
+      ],
+      "group": "eyes"
+    },
+    "eyes_iris": {
+      "file": "layers/06_eyes_iris.png",
+      "pivot": [
+        0.5,
+        0.3428
+      ],
+      "group": "eyes"
+    },
+    "eyes_lashes": {
+      "file": "layers/07_eyes_lashes.png",
+      "pivot": [
+        0.5,
+        0.3389
+      ],
+      "group": "eyes"
+    },
+    "eyes_open": {
+      "file": "layers/08_eyes_open.png",
+      "pivot": [
+        0.5,
+        0.3389
+      ],
+      "group": "eyes_alt"
+    },
+    "eyes_half": {
+      "file": "layers/09_eyes_half.png",
+      "pivot": [
+        0.5,
+        0.3408
+      ],
+      "group": "eyes_alt"
+    },
+    "eyes_happy": {
+      "file": "layers/10_eyes_happy.png",
+      "pivot": [
+        0.5,
+        0.3408
+      ],
+      "group": "eyes_alt"
+    },
+    "eyes_sleep": {
+      "file": "layers/11_eyes_sleep.png",
+      "pivot": [
+        0.5,
+        0.3447
+      ],
+      "group": "eyes_alt"
+    },
+    "eyebrows_neutral": {
+      "file": "layers/12_eyebrows_neutral.png",
+      "pivot": [
+        0.5,
+        0.29
+      ],
+      "group": "eyebrows"
+    },
+    "eyebrows_happy": {
+      "file": "layers/13_eyebrows_happy.png",
+      "pivot": [
+        0.5,
+        0.2861
+      ],
+      "group": "eyebrows"
+    },
+    "mouth_closed": {
+      "file": "layers/14_mouth_closed.png",
+      "pivot": [
+        0.5,
+        0.4248
+      ],
+      "group": "mouth"
+    },
+    "mouth_smile": {
+      "file": "layers/15_mouth_smile.png",
+      "pivot": [
+        0.5,
+        0.4268
+      ],
+      "group": "mouth"
+    },
+    "mouth_open_e": {
+      "file": "layers/16_mouth_open_e.png",
+      "pivot": [
+        0.5,
+        0.4268
+      ],
+      "group": "mouth"
+    },
+    "mouth_open_a": {
+      "file": "layers/17_mouth_open_a.png",
+      "pivot": [
+        0.5,
+        0.4287
+      ],
+      "group": "mouth"
+    },
+    "mouth_open_o": {
+      "file": "layers/18_mouth_open_o.png",
+      "pivot": [
+        0.5,
+        0.4287
+      ],
+      "group": "mouth"
+    },
+    "front_hair_headphones": {
+      "file": "layers/19_front_hair_headphones.png",
+      "pivot": [
+        0.5,
+        0.2344
+      ],
+      "group": "front_hair"
+    },
+    "headphones_glow": {
+      "file": "layers/20_headphones_glow.png",
+      "pivot": [
+        0.5,
+        0.3418
+      ],
+      "group": "fx"
+    }
+  }
+}

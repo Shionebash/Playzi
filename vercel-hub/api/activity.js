@@ -26,10 +26,13 @@ function inactiveSnapshot(channelId) {
     active: false,
     channelId: channelId || "",
     paused: false,
+    buffering: false,
     positionSecs: 0,
     repeatLabel: "Desactivado",
     controlModeLabel: "Sin sala",
     linkedPartyCode: null,
+    videoQuality: "720p",
+    videoQualityNotice: null,
     current: null,
     queue: [],
   };
@@ -94,12 +97,19 @@ export default async function handler(req, res) {
       }
 
       const botOnline = isRecordOnline(rec);
+      const nowMs = Date.now();
+      const snapshotAgeMs = botOnline
+        ? Math.max(0, nowMs - Number(rec.botLastSeenMs || nowMs))
+        : 0;
       const publicRoom = botOnline
         ? { ...rec.snapshot, linkedPartyCode: null }
         : inactiveSnapshot(channelId);
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       return res.status(200).json({
         ok: true,
         botOnline,
+        serverTimeMs: nowMs,
+        snapshotAgeMs,
         room: publicRoom,
       });
     }

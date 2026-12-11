@@ -78,10 +78,13 @@ pub struct ActivityRoomSnapshot {
     pub active: bool,
     pub channel_id: String,
     pub paused: bool,
+    pub buffering: bool,
     pub position_secs: f64,
     pub repeat_label: String,
     pub control_mode_label: String,
     pub linked_party_code: Option<String>,
+    pub video_quality: String,
+    pub video_quality_notice: Option<String>,
     pub current: Option<ActivityTrackDto>,
     pub queue: Vec<ActivityTrackDto>,
 }
@@ -103,6 +106,7 @@ pub fn build_router(state: Arc<BotState>) -> Router {
         .route("/media/video", get(video_proxy_handler))
         .route("/api/token", post(token_exchange_handler))
         .route("/api/room", get(room_snapshot_handler))
+        .route("/media/api/room", get(room_snapshot_handler))
         .route("/ws/activity", get(ws_activity_handler))
         .with_state(state)
 }
@@ -324,24 +328,33 @@ async fn thumb_proxy_handler(
     }
 }
 
-async fn is_video_active_in_any_session(state: &BotState, video_id: &str) -> bool {
-    let sessions: Vec<Arc<tokio::sync::Mutex<crate::state::GuildSession>>> = {
-        state.sessions.read().await.values().cloned().collect()
+async fn find_active_video_session(
+    state: &BotState,
+    video_id: &str,
+) -> Option<(GuildId, Arc<tokio::sync::Mutex<crate::state::GuildSession>>)> {
+    let entries: Vec<(GuildId, Arc<tokio::sync::Mutex<crate::state::GuildSession>>)> = {
+        state
+            .sessions
+            .read()
+            .await
+            .iter()
+            .map(|(&gid, s)| (gid, s.clone()))
+            .collect()
     };
-    for session_arc in sessions {
+    for (gid, session_arc) in entries {
         let guard = session_arc.lock().await;
         if guard.current.as_ref().and_then(|t| t.video_id.as_deref()) == Some(video_id) {
-            return true;
+            return Some((gid, session_arc.clone()));
         }
         if guard
             .queue
             .iter()
             .any(|t| t.video_id.as_deref() == Some(video_id))
         {
-            return true;
+            return Some((gid, session_arc.clone()));
         }
     }
-    false
+    None
 }
 
 async fn fetch_upstream_video(
@@ -370,22 +383,68 @@ async fn video_proxy_handler(
     if !is_valid_youtube_id(&vid) {
         return (StatusCode::BAD_REQUEST, "Invalid video id").into_response();
     }
-    if !is_video_active_in_any_session(&state, &vid).await {
+    let Some((guild_id, session_arc)) = find_active_video_session(&state, &vid).await else {
         return (StatusCode::NOT_FOUND, "Video not active in any session").into_response();
-    }
+    };
+
+    let requested_quality = query
+        .q
+        .as_deref()
+        .and_then(crate::state::VideoQuality::from_key)
+        .unwrap_or_else(|| state.guild_configs.get(guild_id.get()).video_quality);
 
     let range_header = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let mut resolved = match audio::resolve_direct_video_stream(&state, &vid).await {
+    let mut effective_quality = requested_quality;
+    let mut forced_fallback_notice: Option<String> = None;
+    let mut resolved = match audio::resolve_direct_video_stream(&state, &vid, requested_quality).await
+    {
         Ok(r) => r,
+        Err(err) if requested_quality != crate::state::VideoQuality::P720 => {
+            warn!(
+                "Activity video resolve failed for {vid} at {}: {err}; falling back to 720p",
+                requested_quality.key()
+            );
+            effective_quality = crate::state::VideoQuality::P720;
+            match audio::resolve_direct_video_stream(&state, &vid, effective_quality).await {
+                Ok(r) => {
+                    let actual_label = r
+                        .height
+                        .map(|h| format!("{h}p"))
+                        .unwrap_or_else(|| "720p".to_string());
+                    forced_fallback_notice = Some(format!(
+                        "No se encontró la fuente en {}; se reproducirá en una calidad menor ({actual_label}).",
+                        requested_quality.short_label()
+                    ));
+                    r
+                }
+                Err(fallback_err) => {
+                    warn!("Activity video 720p fallback failed for {vid}: {fallback_err}");
+                    return (StatusCode::BAD_GATEWAY, "Failed to resolve video stream")
+                        .into_response();
+                }
+            }
+        }
         Err(err) => {
             warn!("Activity video resolve failed for {vid}: {err}");
             return (StatusCode::BAD_GATEWAY, "Failed to resolve video stream").into_response();
         }
     };
+
+    let notice = forced_fallback_notice.or_else(|| requested_quality.fallback_notice(resolved.height));
+    {
+        let mut guard = session_arc.lock().await;
+        if guard.current.as_ref().and_then(|t| t.video_id.as_deref()) == Some(vid.as_str())
+            && guard.video_quality_notice != notice
+        {
+            guard.video_quality_notice = notice;
+            drop(guard);
+            state.notify_activity(guild_id);
+        }
+    }
 
     let mut upstream = match fetch_upstream_video(&state, &resolved, range_header.as_deref()).await
     {
@@ -400,8 +459,10 @@ async fn video_proxy_handler(
         upstream.status(),
         reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
     ) {
-        audio::invalidate_resolved_video(&state, &vid).await;
-        if let Ok(fresh) = audio::resolve_direct_video_stream(&state, &vid).await {
+        audio::invalidate_resolved_video(&state, &vid, Some(effective_quality)).await;
+        if let Ok(fresh) =
+            audio::resolve_direct_video_stream(&state, &vid, effective_quality).await
+        {
             resolved = fresh;
             if let Ok(retry_resp) =
                 fetch_upstream_video(&state, &resolved, range_header.as_deref()).await
@@ -528,17 +589,65 @@ pub async fn build_room_snapshot(
 
     if let Some(gid) = guild_id {
         if let Some(session_arc) = state.get_session(gid).await {
-            let guard = session_arc.lock().await;
+            let video_quality = state
+                .guild_configs
+                .get(gid.get())
+                .video_quality
+                .key()
+                .to_string();
+            let (
+                channel_id,
+                paused,
+                fallback_pos,
+                track_start_seek_secs,
+                current_handle,
+                repeat_label,
+                control_mode_label,
+                video_quality_notice,
+                current,
+                queue,
+            ) = {
+                let guard = session_arc.lock().await;
+                (
+                    guard.voice_channel_id.get().to_string(),
+                    guard.paused,
+                    guard.current_position_secs(),
+                    guard.track_start_seek_secs,
+                    guard.current_handle.clone(),
+                    guard.repeat_mode.label().to_string(),
+                    guard.control_mode.label().to_string(),
+                    guard.video_quality_notice.clone(),
+                    guard.current.as_ref().map(ActivityTrackDto::from),
+                    guard.queue.iter().map(ActivityTrackDto::from).collect(),
+                )
+            };
+
+            let (position_secs, buffering) = if let Some(handle) = current_handle {
+                match handle.get_info().await {
+                    Ok(info) => {
+                        let play_secs = info.play_time.as_secs_f64();
+                        let is_buffering = !paused && play_secs <= 0.001;
+                        (track_start_seek_secs + play_secs, is_buffering)
+                    }
+                    Err(_) => (fallback_pos, false),
+                }
+            } else {
+                (fallback_pos, false)
+            };
+
             return ActivityRoomSnapshot {
                 active: true,
-                channel_id: guard.voice_channel_id.get().to_string(),
-                paused: guard.paused,
-                position_secs: guard.current_position_secs(),
-                repeat_label: guard.repeat_mode.label().to_string(),
-                control_mode_label: guard.control_mode.label().to_string(),
+                channel_id,
+                paused,
+                buffering,
+                position_secs,
+                repeat_label,
+                control_mode_label,
                 linked_party_code: None,
-                current: guard.current.as_ref().map(ActivityTrackDto::from),
-                queue: guard.queue.iter().map(ActivityTrackDto::from).collect(),
+                video_quality,
+                video_quality_notice,
+                current,
+                queue,
             };
         }
     }
@@ -547,10 +656,13 @@ pub async fn build_room_snapshot(
         active: false,
         channel_id: channel_id_raw.to_string(),
         paused: false,
+        buffering: false,
         position_secs: 0.0,
         repeat_label: "Desactivado".to_string(),
         control_mode_label: "Sin sala".to_string(),
         linked_party_code: None,
+        video_quality: crate::state::VideoQuality::default().key().to_string(),
+        video_quality_notice: None,
         current: None,
         queue: Vec::new(),
     }
@@ -562,7 +674,13 @@ async fn room_snapshot_handler(
 ) -> impl IntoResponse {
     let ch = query.channel_id.unwrap_or_default();
     let snap = build_room_snapshot(&state, &ch, query.guild_id.as_deref()).await;
-    Json(snap)
+    (
+        [
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+        ],
+        Json(snap),
+    )
 }
 
 async fn ws_activity_handler(

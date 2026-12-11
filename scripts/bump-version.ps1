@@ -3,7 +3,8 @@ param(
     [string]$Version = "",
     [switch]$Major,
     [switch]$Minor,
-    [switch]$Patch
+    [switch]$Patch,
+    [switch]$Check
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +13,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $cargoTomlPath = Join-Path $repoRoot "Cargo.toml"
 $tauriConfPath = Join-Path $repoRoot "crates\playzi-desktop\tauri.conf.json"
 $cargoLockPath = Join-Path $repoRoot "Cargo.lock"
+$activityAppPath = Join-Path $repoRoot "vercel-hub\public\activity\app.js"
 
 $cargoContent = Get-Content -LiteralPath $cargoTomlPath -Raw
 $versionMatch = [regex]::Match($cargoContent, '(?ms)(\[workspace\.package\][^\[]*?version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")')
@@ -23,6 +25,38 @@ $curMajor = [int]$versionMatch.Groups[2].Value
 $curMinor = [int]$versionMatch.Groups[3].Value
 $curPatch = [int]$versionMatch.Groups[4].Value
 $oldVersion = "$curMajor.$curMinor.$curPatch"
+
+if ($Check) {
+    $mismatches = @()
+    if (Test-Path -LiteralPath $tauriConfPath) {
+        $tauriMatch = [regex]::Match((Get-Content -LiteralPath $tauriConfPath -Raw), '"version"\s*:\s*"(\d+\.\d+\.\d+)"')
+        if (-not $tauriMatch.Success -or $tauriMatch.Groups[1].Value -ne $oldVersion) {
+            $found = if ($tauriMatch.Success) { $tauriMatch.Groups[1].Value } else { "<missing>" }
+            $mismatches += "crates/playzi-desktop/tauri.conf.json: $found (expected $oldVersion)"
+        }
+    }
+    if (Test-Path -LiteralPath $cargoLockPath) {
+        $lockMatches = [regex]::Matches((Get-Content -LiteralPath $cargoLockPath -Raw), '(?m)name\s*=\s*"(playzi-core|playzi-desktop|playzi-discord-bot)"\r?\nversion\s*=\s*"(\d+\.\d+\.\d+)"')
+        foreach ($m in $lockMatches) {
+            if ($m.Groups[2].Value -ne $oldVersion) {
+                $mismatches += "Cargo.lock ($($m.Groups[1].Value)): $($m.Groups[2].Value) (expected $oldVersion)"
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $activityAppPath) {
+        $actMatch = [regex]::Match((Get-Content -LiteralPath $activityAppPath -Raw), 'const\s+ACTIVITY_VERSION\s*=\s*"v(\d+\.\d+\.\d+)"')
+        if (-not $actMatch.Success -or $actMatch.Groups[1].Value -ne $oldVersion) {
+            $found = if ($actMatch.Success) { $actMatch.Groups[1].Value } else { "<missing>" }
+            $mismatches += "vercel-hub/public/activity/app.js: $found (expected $oldVersion)"
+        }
+    }
+    if ($mismatches.Count -gt 0) {
+        Write-Error ("Version mismatch detected (Cargo.toml = $oldVersion):`n - " + ($mismatches -join "`n - "))
+        exit 1
+    }
+    Write-Output "All Playzi versions are aligned: $oldVersion"
+    exit 0
+}
 
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
     $cleaned = $Version.Trim().TrimStart('v', 'V')
@@ -68,6 +102,18 @@ if (Test-Path -LiteralPath $cargoLockPath) {
         ('${1}' + $newVersion + '${2}')
     )
     [System.IO.File]::WriteAllText($cargoLockPath, $updatedLock, [System.Text.UTF8Encoding]::new($false))
+}
+
+# 4. Update Discord Activity version in vercel-hub/public/activity/app.js
+if (Test-Path -LiteralPath $activityAppPath) {
+    $activityContent = Get-Content -LiteralPath $activityAppPath -Raw
+    $updatedActivity = [regex]::Replace(
+        $activityContent,
+        '(const\s+ACTIVITY_VERSION\s*=\s*"v)\d+\.\d+\.\d+(")',
+        ('${1}' + $newVersion + '${2}'),
+        1
+    )
+    [System.IO.File]::WriteAllText($activityAppPath, $updatedActivity, [System.Text.UTF8Encoding]::new($false))
 }
 
 Write-Output "Playzi version updated: $oldVersion -> $newVersion"

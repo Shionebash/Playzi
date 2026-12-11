@@ -46,6 +46,10 @@ jobs:
         working-directory: yt-worker
         run: npm ci --omit=dev
 
+      - name: Verify aligned workspace versions
+        shell: pwsh
+        run: pwsh -File scripts/bump-version.ps1 -Check
+
       - name: Run Rust workspace tests
         run: cargo test --workspace
 

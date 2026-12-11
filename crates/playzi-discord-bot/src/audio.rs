@@ -183,9 +183,15 @@ async fn resolve_ytdlp_stream(
         })
         .unwrap_or_default();
 
+    let height = value
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .and_then(|h| u32::try_from(h).ok());
+
     Ok(ResolvedAudioStream {
         stream_url,
         http_headers,
+        height,
         expires_at: Instant::now() + Duration::from_secs(20 * 60),
     })
 }
@@ -221,40 +227,55 @@ pub async fn resolve_direct_audio_stream(
     Ok(resolved)
 }
 
-/// Resolves a browser-playable H.264/MP4 video stream URL (<=720p) for the Discord Activity
-/// HTML5 `<video>` player. Shares the host's IP with `video_proxy_handler` to avoid 403s.
+/// Resolves a browser-playable video stream URL at the requested `quality` (default 720p)
+/// for the Discord Activity HTML5 `<video>` player. Shares the host's IP with
+/// `video_proxy_handler` to avoid 403s.
 pub async fn resolve_direct_video_stream(
     state: &BotState,
     video_id: &str,
+    quality: crate::state::VideoQuality,
 ) -> Result<ResolvedAudioStream> {
     let canonical_url =
         canonicalize_youtube_track_url(&format!("https://www.youtube.com/watch?v={video_id}"))?;
+    let cache_key = format!("{video_id}:{}", quality.key());
     let now = Instant::now();
     {
         let cache = state.resolved_videos.read().await;
-        if let Some(entry) = cache.get(video_id) {
+        if let Some(entry) = cache.get(&cache_key) {
             if entry.expires_at > now {
                 return Ok(entry.clone());
             }
         }
     }
 
-    let format = "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=720]/best[ext=mp4]/bestvideo[height<=720]";
-    let resolved = resolve_ytdlp_stream(state, &canonical_url, format).await?;
+    let resolved = resolve_ytdlp_stream(state, &canonical_url, quality.format_selector()).await?;
 
     {
         let mut cache = state.resolved_videos.write().await;
         if cache.len() > 32 {
             cache.retain(|_, v| v.expires_at > now);
         }
-        cache.insert(video_id.to_string(), resolved.clone());
+        cache.insert(cache_key, resolved.clone());
     }
 
     Ok(resolved)
 }
 
-pub async fn invalidate_resolved_video(state: &BotState, video_id: &str) {
-    state.resolved_videos.write().await.remove(video_id);
+pub async fn invalidate_resolved_video(
+    state: &BotState,
+    video_id: &str,
+    quality: Option<crate::state::VideoQuality>,
+) {
+    let mut cache = state.resolved_videos.write().await;
+    match quality {
+        Some(q) => {
+            cache.remove(&format!("{video_id}:{}", q.key()));
+        }
+        None => {
+            let prefix = format!("{video_id}:");
+            cache.retain(|k, _| !k.starts_with(&prefix));
+        }
+    }
 }
 
 /// Starts playing `track` in `guild_id` from `seek_secs` using `.venv` `yt-dlp` direct stream resolution
@@ -331,10 +352,12 @@ pub async fn start_track_playback(
         guard.current = Some(track.clone());
         guard.current_handle = Some(handle.clone());
         guard.current_segments = segments.clone();
+        guard.track_start_seek_secs = effective_seek;
         guard.playback_offset_secs = effective_seek;
         guard.playback_started_at = Some(Instant::now());
         guard.paused = false;
         guard.vote_skip_users.clear();
+        guard.video_quality_notice = None;
 
         if !segments.is_empty() {
             guard.sponsor_task = Some(spawn_sponsorblock_watcher(
@@ -408,9 +431,11 @@ pub async fn advance_queue(
             }
             guard.current = None;
             guard.current_segments.clear();
+            guard.track_start_seek_secs = 0.0;
             guard.playback_offset_secs = 0.0;
             guard.playback_started_at = None;
             guard.paused = false;
+            guard.video_quality_notice = None;
             guard.notify_hub(HubOutboundEvent::SyncState);
         }
         next
@@ -513,10 +538,12 @@ pub async fn stop_playback(
         guard.current = None;
         guard.current_segments.clear();
         guard.queue.clear();
+        guard.track_start_seek_secs = 0.0;
         guard.playback_offset_secs = 0.0;
         guard.playback_started_at = None;
         guard.paused = false;
         guard.vote_skip_users.clear();
+        guard.video_quality_notice = None;
         guard.notify_hub(HubOutboundEvent::SyncState);
     }
     panel::upsert_panel(ctx, state, guild_id).await;

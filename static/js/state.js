@@ -77,6 +77,7 @@ export const state = {
   updateStatus: null,
   theme: localStorage.getItem("playzi-theme") || "dark",
   mascotEnabled: localStorage.getItem("playzi-mascot-enabled") !== "0",
+  mascotMinimized: localStorage.getItem("playzi-mascot-minimized") === "1",
   sidebarCollapsed: localStorage.getItem("playzi-sidebar-collapsed") === "1",
   watchSidebarCollapsed: { users: false, lyrics: true, queue: false, related: false },
   channelView: { url: "", name: "", tab: "videos", items: [], page: 1, hasMore: false, loading: false, meta: null, error: "" },

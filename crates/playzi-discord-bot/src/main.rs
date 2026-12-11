@@ -51,6 +51,7 @@ async fn main() -> Result<()> {
         commands::vincular(),
         commands::watchparty(),
         commands::activity(),
+        commands::video_calidad(),
     ];
 
     let state_for_setup = bot_state.clone();
@@ -153,7 +154,7 @@ mod tests {
         GuildConfigStore, parse_dotenv_str, resolve_activity_bridge_url, resolve_ffmpeg_path,
     };
     use crate::state::{
-        GuildSession, QueuedTrack, RepeatMode, RoomControlMode, parse_timestamp_secs,
+        GuildSession, QueuedTrack, RepeatMode, RoomControlMode, VideoQuality, parse_timestamp_secs,
         vote_skip_threshold,
     };
 
@@ -336,5 +337,44 @@ mod tests {
 
         let local = resolve_activity_bridge_url(Some("http://localhost:8770"), None, None);
         assert_eq!(local.as_deref(), Some("http://localhost:8770"));
+    }
+
+    #[test]
+    fn video_quality_defaults_to_720p_and_detects_lower_fallbacks() {
+        assert_eq!(VideoQuality::default(), VideoQuality::P720);
+        assert_eq!(VideoQuality::from_key("720p"), Some(VideoQuality::P720));
+        assert_eq!(VideoQuality::from_key("1080p"), Some(VideoQuality::P1080));
+        assert_eq!(VideoQuality::from_key("1440p"), Some(VideoQuality::P1440));
+        assert_eq!(VideoQuality::from_key("4k"), Some(VideoQuality::P2160));
+        assert_eq!(VideoQuality::from_key("superior"), Some(VideoQuality::P2160));
+        assert_eq!(VideoQuality::from_key("invalid"), None);
+
+        // Meeting requested tier produces no fallback notice
+        assert_eq!(VideoQuality::P720.fallback_notice(Some(720)), None);
+        assert_eq!(VideoQuality::P1080.fallback_notice(Some(1080)), None);
+        assert_eq!(VideoQuality::P1440.fallback_notice(Some(1440)), None);
+        assert_eq!(VideoQuality::P2160.fallback_notice(Some(2160)), None);
+
+        // Lower resolved height produces a clear Spanish fallback notice
+        let msg_1080 = VideoQuality::P1080.fallback_notice(Some(720)).unwrap();
+        assert!(msg_1080.contains("1080p"));
+        assert!(msg_1080.contains("720p"));
+
+        let msg_4k = VideoQuality::P2160.fallback_notice(Some(1080)).unwrap();
+        assert!(msg_4k.contains("4K"));
+        assert!(msg_4k.contains("1080p"));
+
+        // Persists in GuildConfigStore alongside existing fields
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("guilds-video.json");
+        let store = GuildConfigStore::load(&path);
+        assert_eq!(store.get(42).video_quality, VideoQuality::P720);
+        store
+            .update(42, |cfg| cfg.video_quality = VideoQuality::P1080)
+            .unwrap();
+        assert_eq!(
+            GuildConfigStore::load(&path).get(42).video_quality,
+            VideoQuality::P1080
+        );
     }
 }

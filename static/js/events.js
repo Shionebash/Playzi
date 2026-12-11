@@ -44,7 +44,12 @@ import {
   toggleShuffle,
 } from "./player/engine.js";
 import { openEqualizerModal } from "./player/equalizer.js";
-import { cycleMascotPreview, setMascotEnabled } from "./player/mascot.js";
+import {
+  setMascotEnabled,
+  toggleMascotMinimized,
+  triggerMascotReaction,
+  updateMascotWidgets,
+} from "./player/mascot.js";
 import { openSleepTimerModal } from "./player/sleep_timer.js";
 import { _maybePrefetchNextItem, _scheduleAddedQueuePrefetch, _setupHoverPrefetch } from "./player/prefetch.js";
 import { _toggleWatchSidebarSection, _updateWatchMeta } from "./player/watch_ui.js";
@@ -164,6 +169,7 @@ export async function togglePipMode(forceVal = null) {
         setView("watch");
       }
       _syncAmbientState();
+      updateMascotWidgets();
     } catch (err) {
       toast(String(err || "No se pudo cambiar el modo PiP."));
     }
@@ -328,15 +334,18 @@ export function bindEvents() {
     if (ev.target?.id === "mascotActiveToggle") {
       const enabled = Boolean(ev.target.checked);
       setMascotEnabled(enabled);
-      const strip = document.getElementById("mascotPreviewStrip");
-      if (strip) strip.classList.toggle("is-dimmed", !enabled);
-      toast(enabled ? "Mascota activada" : "Mascota oculta");
+      toast(enabled ? "Compañera activada" : "Compañera oculta");
     }
   });
   document.body.addEventListener("click", async (ev) => {
-    const mascotBtn = ev.target.closest("[data-mascot-cycle]");
-    if (mascotBtn) {
-      cycleMascotPreview(mascotBtn.dataset.mascotMood || null);
+    const mascotMinBtn = ev.target.closest("[data-mascot-minimize]");
+    if (mascotMinBtn) {
+      toggleMascotMinimized();
+      return;
+    }
+    const mascotReact = ev.target.closest("[data-mascot-react]");
+    if (mascotReact) {
+      triggerMascotReaction();
       return;
     }
     const musicFilter = ev.target.closest("[data-music-filter]");

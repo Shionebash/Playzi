@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::state::RoomControlMode;
+use crate::state::{RoomControlMode, VideoQuality};
 
 #[derive(Debug, Clone)]
 pub struct BotConfig {
@@ -312,6 +312,7 @@ pub struct GuildSettings {
     pub sponsorblock_enabled: bool,
     pub sponsorblock_categories: Vec<String>,
     pub empty_grace_secs: u64,
+    pub video_quality: VideoQuality,
 }
 
 impl Default for GuildSettings {
@@ -328,6 +329,7 @@ impl Default for GuildSettings {
                 "music_offtopic".to_string(),
             ],
             empty_grace_secs: 10,
+            video_quality: VideoQuality::P720,
         }
     }
 }

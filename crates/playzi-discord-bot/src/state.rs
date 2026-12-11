@@ -45,6 +45,94 @@ pub enum RepeatMode {
     Queue,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQuality {
+    #[default]
+    P720,
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl VideoQuality {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::P2160 => "2160p",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p (2K)",
+            Self::P2160 => "4K (2160p+)",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P720 => "720p (por defecto)",
+            Self::P1080 => "1080p (Full HD)",
+            Self::P1440 => "1440p (2K)",
+            Self::P2160 => "4K / Superior (2160p+)",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "720" | "720p" => Some(Self::P720),
+            "1080" | "1080p" => Some(Self::P1080),
+            "1440" | "1440p" | "2k" => Some(Self::P1440),
+            "2160" | "2160p" | "4k" | "max" | "superior" => Some(Self::P2160),
+            _ => None,
+        }
+    }
+
+    /// Returns the `yt-dlp -f` selector prioritizing browser-playable formats at the requested tier,
+    /// falling back gracefully to lower resolutions when the target tier is unavailable.
+    pub fn format_selector(self) -> &'static str {
+        match self {
+            Self::P720 => {
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=720]/best[ext=mp4]/bestvideo[height<=720]"
+            }
+            Self::P1080 => {
+                "bestvideo[ext=mp4][vcodec^=avc1][height>720][height<=1080]/bestvideo[ext=mp4][vcodec^=av01][height>720][height<=1080]/bestvideo[ext=webm][vcodec^=vp9][height>720][height<=1080]/bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=1080]/bestvideo[ext=webm][height<=1080]/best[ext=mp4]/bestvideo"
+            }
+            Self::P1440 => {
+                "bestvideo[ext=mp4][vcodec^=avc1][height>1080][height<=1440]/bestvideo[ext=mp4][vcodec^=av01][height>1080][height<=1440]/bestvideo[ext=webm][vcodec^=vp9][height>1080][height<=1440]/bestvideo[ext=mp4][vcodec^=avc1][height>720][height<=1080]/bestvideo[ext=mp4][vcodec^=av01][height>720][height<=1080]/bestvideo[ext=webm][vcodec^=vp9][height>720][height<=1080]/bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[ext=mp4][height<=1440]/bestvideo[ext=webm][height<=1440]/best[ext=mp4]/bestvideo"
+            }
+            Self::P2160 => {
+                "bestvideo[ext=mp4][vcodec^=av01][height>1440]/bestvideo[ext=webm][vcodec^=vp9][height>1440]/bestvideo[ext=mp4][height>1440]/bestvideo[ext=webm][height>1440]/bestvideo[ext=mp4][vcodec^=av01][height>1080][height<=1440]/bestvideo[ext=webm][vcodec^=vp9][height>1080][height<=1440]/bestvideo[ext=mp4][vcodec^=avc1][height>720][height<=1080]/bestvideo[ext=mp4][vcodec^=av01][height>720][height<=1080]/bestvideo[ext=webm][vcodec^=vp9][height>720][height<=1080]/bestvideo[ext=mp4][vcodec^=avc1][height<=720]/best[ext=mp4][height<=720]/bestvideo[ext=mp4]/bestvideo[ext=webm]/best[ext=mp4]/bestvideo"
+            }
+        }
+    }
+
+    /// Returns a Spanish user-facing fallback notice if `actual_height` is below this quality tier.
+    pub fn fallback_notice(self, actual_height: Option<u32>) -> Option<String> {
+        let actual = actual_height?;
+        let min_height = match self {
+            Self::P720 => 530,
+            Self::P1080 => 721,
+            Self::P1440 => 1081,
+            Self::P2160 => 1441,
+        };
+        if actual < min_height {
+            Some(format!(
+                "No se encontró la fuente en {}; se reproducirá en una calidad menor ({}p).",
+                self.short_label(),
+                actual
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 impl RepeatMode {
     pub fn next(self) -> Self {
         match self {
@@ -138,6 +226,7 @@ pub struct GuildSession {
     pub current: Option<QueuedTrack>,
     pub current_handle: Option<TrackHandle>,
     pub current_segments: Vec<SponsorSegment>,
+    pub track_start_seek_secs: f64,
     pub playback_offset_secs: f64,
     pub playback_started_at: Option<Instant>,
     pub paused: bool,
@@ -151,6 +240,7 @@ pub struct GuildSession {
     pub hub_outbound_tx: Option<mpsc::UnboundedSender<HubOutboundEvent>>,
     pub hub_bridge_task: Option<JoinHandle<()>>,
     pub activity_invite_codes: Vec<String>,
+    pub video_quality_notice: Option<String>,
 }
 
 impl GuildSession {
@@ -171,6 +261,7 @@ impl GuildSession {
             current: None,
             current_handle: None,
             current_segments: Vec::new(),
+            track_start_seek_secs: 0.0,
             playback_offset_secs: 0.0,
             playback_started_at: None,
             paused: false,
@@ -184,6 +275,7 @@ impl GuildSession {
             hub_outbound_tx: None,
             hub_bridge_task: None,
             activity_invite_codes: Vec::new(),
+            video_quality_notice: None,
         }
     }
 
@@ -285,6 +377,7 @@ impl GuildSession {
 pub struct ResolvedAudioStream {
     pub stream_url: String,
     pub http_headers: HashMap<String, String>,
+    pub height: Option<u32>,
     pub expires_at: Instant,
 }
 

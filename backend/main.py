@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
 import re
 import subprocess
 import threading
@@ -932,3 +935,126 @@ def api_music_playlist_songs(payload: PlaylistSongsRequest):
 @app.post("/api/play")
 def api_play(payload: PlayRequest):
     return play(payload.target, payload.player, payload.title, payload.thumbnail, payload.channel)
+
+
+_MASCOT_RIG_JSON = STATIC_DIR / "assets" / "mascot-rig" / "rig.json"
+_COMPANERA_ASSETS_DIR = ROOT / "compañera assets"
+_MASCOT_MASTER_REF = _COMPANERA_ASSETS_DIR / "mascot-rig" / "master_neutral.jpg"
+
+
+def _require_dev_mode(request: Request) -> None:
+    if os.getenv("PLAYZI_DEV", "").strip().lower() not in {"1", "true", "yes"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo disponible en modo desarrollo local (PLAYZI_DEV=1).",
+        )
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host not in {"127.0.0.1", "::1", "localhost"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso restringido a localhost.",
+        )
+
+
+class MascotRigConfigUpdate(BaseModel):
+    transforms: dict[str, dict] = Field(default_factory=dict)
+    eyeTracking: dict[str, float] | None = None
+
+
+def _clamp_finite(value: object, lo: float, hi: float, default: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return round(max(lo, min(hi, num)), 4)
+
+
+@app.get("/dev/mascot-editor")
+def dev_mascot_editor_html(request: Request):
+    _require_dev_mode(request)
+    editor_html = _COMPANERA_ASSETS_DIR / "mascot-editor.html"
+    if not editor_html.is_file():
+        raise HTTPException(status_code=404, detail="mascot-editor.html no encontrado")
+    return FileResponse(editor_html, media_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/dev/mascot-editor/mascot_editor.js")
+def dev_mascot_editor_js(request: Request):
+    _require_dev_mode(request)
+    editor_js = _COMPANERA_ASSETS_DIR / "mascot_editor.js"
+    if not editor_js.is_file():
+        raise HTTPException(status_code=404, detail="mascot_editor.js no encontrado")
+    return FileResponse(
+        editor_js,
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/mascot-rig/reference")
+def api_mascot_rig_reference(request: Request):
+    _require_dev_mode(request)
+    if not _MASCOT_MASTER_REF.is_file():
+        raise HTTPException(status_code=404, detail="Imagen de referencia master_neutral.jpg no disponible")
+    return FileResponse(_MASCOT_MASTER_REF, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/mascot-rig/config")
+def api_save_mascot_rig_config(payload: MascotRigConfigUpdate, request: Request):
+    _require_dev_mode(request)
+    if not _MASCOT_RIG_JSON.is_file():
+        raise HTTPException(status_code=404, detail="rig.json no encontrado")
+    try:
+        current = json.loads(_MASCOT_RIG_JSON.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error leyendo rig.json: {exc}") from exc
+
+    valid_layers = set((current.get("layers") or {}).keys())
+    clean_transforms: dict[str, dict] = {}
+    for layer_id, raw in (payload.transforms or {}).items():
+        if layer_id not in valid_layers or not isinstance(raw, dict):
+            continue
+        x = _clamp_finite(raw.get("x", 0), -250.0, 250.0, 0.0)
+        y = _clamp_finite(raw.get("y", 0), -250.0, 250.0, 0.0)
+        sx = _clamp_finite(raw.get("scaleX", 1), 0.35, 2.0, 1.0)
+        sy = _clamp_finite(raw.get("scaleY", 1), 0.35, 2.0, 1.0)
+        rot = _clamp_finite(raw.get("rotation", 0), -45.0, 45.0, 0.0)
+        left_raw = raw.get("left") if isinstance(raw.get("left"), dict) else {}
+        right_raw = raw.get("right") if isinstance(raw.get("right"), dict) else {}
+        lx = _clamp_finite(left_raw.get("x", 0), -120.0, 120.0, 0.0)
+        ly = _clamp_finite(left_raw.get("y", 0), -120.0, 120.0, 0.0)
+        rx = _clamp_finite(right_raw.get("x", 0), -120.0, 120.0, 0.0)
+        ry = _clamp_finite(right_raw.get("y", 0), -120.0, 120.0, 0.0)
+        if x == 0 and y == 0 and sx == 1 and sy == 1 and rot == 0 and lx == 0 and ly == 0 and rx == 0 and ry == 0:
+            continue
+        entry: dict[str, object] = {
+            "x": x,
+            "y": y,
+            "scaleX": sx,
+            "scaleY": sy,
+            "rotation": rot,
+        }
+        if lx != 0 or ly != 0 or rx != 0 or ry != 0:
+            entry["left"] = {"x": lx, "y": ly}
+            entry["right"] = {"x": rx, "y": ry}
+        clean_transforms[layer_id] = entry
+
+    current["transforms"] = clean_transforms
+    if payload.eyeTracking is not None:
+        current["eyeTracking"] = {
+            "rangeX": _clamp_finite(payload.eyeTracking.get("rangeX", 5.2), 0.0, 20.0, 5.2),
+            "rangeY": _clamp_finite(payload.eyeTracking.get("rangeY", 3.0), 0.0, 20.0, 3.0),
+        }
+    current["version"] = int(current.get("version", 2)) + 1
+
+    tmp_path = _MASCOT_RIG_JSON.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, _MASCOT_RIG_JSON)
+    return {
+        "ok": True,
+        "version": current["version"],
+        "path": "static/assets/mascot-rig/rig.json",
+        "config": current,
+    }

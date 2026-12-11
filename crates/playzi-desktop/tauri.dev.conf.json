@@ -1,0 +1,12 @@
+{
+  "productName": "Playzi Dev",
+  "identifier": "com.playzi.desktop.dev",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Playzi (Dev)"
+      }
+    ]
+  }
+}

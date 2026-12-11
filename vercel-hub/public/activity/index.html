@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=5" />
+  <link rel="stylesheet" href="/styles.css?v=7" />
 </head>
 <body>
   <main class="player-stage" id="video-wrap">
@@ -48,10 +48,20 @@
       <p id="empty-diag" class="empty-diag" aria-live="polite"></p>
     </div>
 
-    <!-- Floating local audio toggle (hidden in PiP/miniature mode) -->
-    <button id="btn-mute-video" class="floating-mute hidden" type="button" title="El audio suena en el canal de voz de Discord">
-      🔇 Audio en VC
-    </button>
+    <!-- Subtle quality fallback notice (shown only when requested quality is unavailable) -->
+    <div id="quality-notice" class="quality-notice hidden" role="status" aria-live="polite"></div>
+
+    <!-- Floating controls (hidden in PiP/miniature mode) -->
+    <div id="floating-controls" class="floating-controls hidden">
+      <div class="sync-pill" role="group" aria-label="Ajuste de sincronización audio/video">
+        <button id="btn-sync-minus" class="sync-btn" type="button" title="Retrasar video 50 ms">−</button>
+        <button id="btn-sync-reset" class="sync-label" type="button" title="Restablecer desfase a 0 ms y resincronizar">Sync 0ms</button>
+        <button id="btn-sync-plus" class="sync-btn" type="button" title="Adelantar video 50 ms">+</button>
+      </div>
+      <button id="btn-mute-video" class="floating-mute" type="button" title="El audio suena en el canal de voz de Discord">
+        🔇 Audio en VC
+      </button>
+    </div>
 
     <!-- Thin Playzi accent progress bar along bottom edge -->
     <div class="progress-bar" id="progress-bar" role="progressbar" aria-label="Progreso" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -59,6 +69,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=6"></script>
+  <script type="module" src="/app.js?v=8"></script>
 </body>
 </html>
