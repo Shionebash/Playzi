@@ -14,7 +14,7 @@ const el = {
   progressFill: document.getElementById("progress-fill"),
 };
 
-const ACTIVITY_VERSION = "v1.4.3";
+const ACTIVITY_VERSION = "v1.4.6";
 const POLL_INTERVAL_MS = 1200;
 const SNOWFLAKE_RE = /^\d{1,30}$/;
 
@@ -98,7 +98,7 @@ function thumbUrl(videoId) {
 }
 
 function getVideoPrefixes() {
-  const base = ["/media", apiPrefix, apiPrefix === "/.proxy" ? "" : "/.proxy"];
+  const base = ["/media", "/.proxy/media", apiPrefix, apiPrefix === "/.proxy" ? "" : "/.proxy"];
   const ordered = workingVideoPrefix !== null ? [workingVideoPrefix, ...base] : base;
   return [...new Set(ordered)];
 }
