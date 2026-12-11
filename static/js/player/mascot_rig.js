@@ -236,6 +236,15 @@ export const RIG_LAYER_GROUPS = [
   { id: "fx", label: "Brillo ▶ neón", layers: ["headphones_glow"] },
 ];
 
+// Natural proportion adjustments for open-mouth sprites relative to mouth pivot
+const MOUTH_NATURAL_SCALE = {
+  mouth_closed: { sx: 1, sy: 1, dy: 0 },
+  mouth_smile: { sx: 0.76, sy: 0.66, dy: -1.5 },
+  mouth_open_e: { sx: 0.74, sy: 0.64, dy: -1.5 },
+  mouth_open_o: { sx: 0.76, sy: 0.62, dy: -1.5 },
+  mouth_open_a: { sx: 0.7, sy: 0.56, dy: -2.0 },
+};
+
 export class MascotRigController {
   constructor(canvas, getStateFn, options = {}) {
     this.canvas = canvas;
@@ -266,18 +275,21 @@ export class MascotRigController {
     this._blinkTimer = 2.2 + Math.random() * 2.5;
     this._blinkPhase = 0; // 0 = open, >0 = blinking progress
 
-    // Interactive click / headpat burst
+    // Interactive click / headpat burst & expression smoothing
     this._reactionTimer = 0;
+    this._happyEyesHold = 0;
+    this._happyEyesCooldown = 0;
     this._mouthHold = 0;
     this._mouthState = "mouth_closed";
+    this._resizeObserver = null;
 
     _bindPointerOnce();
   }
 
-  triggerReaction(duration = 1.65) {
+  triggerReaction(duration = 1.45) {
     this._reactionTimer = Math.max(this._reactionTimer, duration);
-    this._tailL.vel -= 2.4;
-    this._tailR.vel += 2.4;
+    this._tailL.vel -= 1.4;
+    this._tailR.vel += 1.4;
   }
 
   setGroupVisible(groupId, visible) {
@@ -297,6 +309,7 @@ export class MascotRigController {
     if (this._running) return;
     this._running = true;
     this._lastTs = performance.now();
+    this._attachResizeObserver();
     loadMascotRigAssets()
       .then(() => {
         if (this._running) this._loop(performance.now());
@@ -310,15 +323,34 @@ export class MascotRigController {
       cancelAnimationFrame(this._raf);
       this._raf = 0;
     }
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+  }
+
+  _attachResizeObserver() {
+    if (this._resizeObserver || typeof ResizeObserver === "undefined") return;
+    const target = this.canvas.parentElement || this.canvas;
+    this._resizeObserver = new ResizeObserver(() => {
+      if (this._running && _rigAssets) {
+        this._render();
+      }
+    });
+    this._resizeObserver.observe(target);
   }
 
   _syncCanvasResolution() {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const rect = this.canvas.getBoundingClientRect();
-    const cssW = Math.max(64, Math.round(rect.width || this.canvas.clientWidth || 240));
-    const cssH = Math.max(64, Math.round(rect.height || this.canvas.clientHeight || 220));
-    const targetW = Math.round(cssW * dpr);
-    const targetH = Math.round(cssH * dpr);
+    const host = this.canvas.parentElement || this.canvas;
+    const rect = host.getBoundingClientRect();
+    if (!rect || rect.width < 2 || rect.height < 2) {
+      return null;
+    }
+    const cssW = Math.round(rect.width);
+    const cssH = Math.round(rect.height);
+    const targetW = Math.max(2, Math.round(cssW * dpr));
+    const targetH = Math.max(2, Math.round(cssH * dpr));
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
@@ -397,34 +429,34 @@ export class MascotRigController {
     this._lookX += (targetLookX - this._lookX) * lookLerp;
     this._lookY += (targetLookY - this._lookY) * lookLerp;
 
-    // Head rotation & musical nod
-    const GrooveSpeed = mood === "party" ? 3.8 : mood === "hype" ? 3.2 : mood === "dj" ? 2.7 : 1.1;
+    // Head rotation & musical nod (gentle, natural amplitudes)
+    const GrooveSpeed = mood === "party" ? 3.2 : mood === "hype" ? 2.8 : mood === "dj" ? 2.4 : 1.05;
     const grooveAmp = state.isPlaying || this.demoBeat
-      ? (mood === "party" ? 0.055 : mood === "sleep" ? 0.018 : 0.042)
-      : 0.016;
-    const confusedTilt = mood === "confused" ? 0.075 : 0;
-    const reactionTilt = this._reactionTimer > 0 ? Math.sin(this._time * 14) * 0.045 : 0;
+      ? (mood === "party" ? 0.032 : mood === "sleep" ? 0.012 : 0.024)
+      : 0.011;
+    const confusedTilt = mood === "confused" ? 0.038 : 0;
+    const reactionTilt = this._reactionTimer > 0 ? Math.sin(this._time * 7.5) * 0.026 : 0;
     const targetHeadRot =
-      (Math.sin(this._time * GrooveSpeed) * grooveAmp + this._lookX * 0.045 + confusedTilt + reactionTilt) *
+      (Math.sin(this._time * GrooveSpeed) * grooveAmp + this._lookX * 0.032 + confusedTilt + reactionTilt) *
       motionScale;
-    this._headRot += (targetHeadRot - this._headRot) * (1 - Math.exp(-9 * dt));
+    this._headRot += (targetHeadRot - this._headRot) * (1 - Math.exp(-8 * dt));
 
-    const breath = Math.sin(this._time * 2.1);
-    const targetBodyBounce = (breath * 3.5 + this._bassSmooth * 11.5) * motionScale;
-    this._bodyBounce += (targetBodyBounce - this._bodyBounce) * (1 - Math.exp(-12 * dt));
+    const breath = Math.sin(this._time * 2.0);
+    const targetBodyBounce = (breath * 2.6 + this._bassSmooth * 6.5) * motionScale;
+    this._bodyBounce += (targetBodyBounce - this._bodyBounce) * (1 - Math.exp(-10 * dt));
 
     const targetHeadBob =
-      (Math.sin(this._time * 2.1 - 0.35) * 2.2 + this._bassSmooth * 14.0 + (this._reactionTimer > 0 ? -6 : 0)) *
+      (Math.sin(this._time * 2.0 - 0.35) * 1.6 + this._bassSmooth * 7.2 + (this._reactionTimer > 0 ? -3.5 : 0)) *
       motionScale;
-    this._headBob += (targetHeadBob - this._headBob) * (1 - Math.exp(-14 * dt));
+    this._headBob += (targetHeadBob - this._headBob) * (1 - Math.exp(-12 * dt));
 
     // Twin-tail spring physics (follow head tilt + bass bounce + gentle breeze)
-    const breeze = Math.sin(this._time * 1.6) * 0.018;
-    const flare = this._bassSmooth * 0.11 * motionScale;
-    const tailTargetL = (-this._headRot * 1.35 - flare + breeze) * motionScale;
-    const tailTargetR = (-this._headRot * 1.35 + flare - breeze) * motionScale;
-    this._stepSpring(this._tailL, tailTargetL, 48, 5.2, dt);
-    this._stepSpring(this._tailR, tailTargetR, 48, 5.2, dt);
+    const breeze = Math.sin(this._time * 1.5) * 0.014;
+    const flare = this._bassSmooth * 0.062 * motionScale;
+    const tailTargetL = (-this._headRot * 1.2 - flare + breeze) * motionScale;
+    const tailTargetR = (-this._headRot * 1.2 + flare - breeze) * motionScale;
+    this._stepSpring(this._tailL, tailTargetL, 46, 5.6, dt);
+    this._stepSpring(this._tailR, tailTargetR, 46, 5.6, dt);
 
     // Natural blink timer
     if (this._blinkPhase > 0) {
@@ -440,25 +472,40 @@ export class MascotRigController {
       }
     }
 
-    // Lip-sync mouth selection with smooth hold to prevent flicker
+    // Happy eyes hysteresis (prevents rapid flicker on beat edges)
+    this._happyEyesHold = Math.max(0, this._happyEyesHold - dt);
+    this._happyEyesCooldown = Math.max(0, this._happyEyesCooldown - dt);
+    if (this._happyEyesHold <= 0 && this._happyEyesCooldown <= 0) {
+      const peakHappy =
+        (mood === "party" && this._bassSmooth > 0.64) ||
+        (mood === "hype" && this._bassSmooth > 0.78);
+      if (peakHappy) {
+        this._happyEyesHold = 0.55;
+        this._happyEyesCooldown = 1.6;
+      }
+    }
+
+    // Lip-sync mouth selection: calm closed smile by default, subtle natural opening on vocal peaks
     this._mouthHold = Math.max(0, this._mouthHold - dt);
+    const activeAudio = Boolean(state.isPlaying || this.demoBeat);
     if (this._reactionTimer > 0) {
       this._mouthState = "mouth_smile";
-    } else if (mood === "sleep") {
+    } else if (mood === "sleep" || mood === "loading" || mood === "confused" || !activeAudio) {
       this._mouthState = "mouth_closed";
     } else if (this._mouthHold <= 0) {
       const v = this._vocalSmooth;
-      if (v > 0.56) {
+      if (v > 0.78) {
         this._mouthState = "mouth_open_a";
-        this._mouthHold = 0.075;
+        this._mouthHold = 0.12;
+      } else if (v > 0.58) {
+        this._mouthState = Math.sin(this._time * 6.5) > 0.25 ? "mouth_open_o" : "mouth_smile";
+        this._mouthHold = 0.13;
       } else if (v > 0.36) {
-        this._mouthState = Math.sin(this._time * 11) > 0 ? "mouth_open_o" : "mouth_open_e";
-        this._mouthHold = 0.07;
-      } else if (v > 0.18) {
         this._mouthState = "mouth_open_e";
-        this._mouthHold = 0.065;
+        this._mouthHold = 0.12;
       } else {
-        this._mouthState = mood === "party" || mood === "hype" ? "mouth_smile" : "mouth_closed";
+        this._mouthState = "mouth_closed";
+        this._mouthHold = 0.1;
       }
     }
   }
@@ -471,7 +518,9 @@ export class MascotRigController {
   }
 
   _render() {
-    const { w, h } = this._syncCanvasResolution();
+    const dims = this._syncCanvasResolution();
+    if (!dims) return;
+    const { w, h } = dims;
     const ctx = this.ctx;
     ctx.clearRect(0, 0, w, h);
 
@@ -479,12 +528,12 @@ export class MascotRigController {
     const mood = state.mood || "dj";
     const S = 768; // canonical internal coordinate space
 
-    // Framing: "bust" focuses nicely on head + headphones + upper jacket; "full" shows entire waist-up model
+    // Framing: contain-fit "bust" keeps head + headphones + upper bust consistently framed at any stage ratio
     ctx.save();
     if (this.cropMode === "bust") {
-      const scale = Math.max(w / (S * 0.86), h / (S * 0.72));
+      const scale = Math.min(w / (S * 0.76), h / (S * 0.58));
       const offsetX = (w - S * scale) * 0.5;
-      const offsetY = -S * 0.065 * scale;
+      const offsetY = h * 0.5 - S * 0.355 * scale;
       ctx.translate(offsetX, offsetY);
       ctx.scale(scale, scale);
     } else {
@@ -504,10 +553,12 @@ export class MascotRigController {
     const tailLPy = pivots.pigtail_L[1] * S;
     const tailRPx = pivots.pigtail_R[0] * S;
     const tailRPy = pivots.pigtail_R[1] * S;
+    const mouthPx = (pivots.mouth?.[0] ?? 0.5) * S;
+    const mouthPy = (pivots.mouth?.[1] ?? 0.425) * S;
 
-    const breathScaleY = 1 + Math.sin(this._time * 2.1) * 0.007 + this._bassSmooth * 0.012;
-    const parallaxX = this._lookX * 6.5;
-    const parallaxY = this._lookY * 4.5;
+    const breathScaleY = 1 + Math.sin(this._time * 2.0) * 0.005 + this._bassSmooth * 0.008;
+    const parallaxX = this._lookX * 4.2;
+    const parallaxY = this._lookY * 2.8;
 
     // 1. BODY ROOT TRANSFORM
     ctx.save();
@@ -556,10 +607,7 @@ export class MascotRigController {
     ctx.translate(parallaxX * 0.55, parallaxY * 0.5);
 
     // Eyes selection
-    const isHappyEyes =
-      this._reactionTimer > 0 ||
-      (mood === "party" && this._bassSmooth > 0.42) ||
-      (mood === "hype" && this._bassSmooth > 0.62);
+    const isHappyEyes = this._reactionTimer > 0 || this._happyEyesHold > 0;
     const isSleepEyes = mood === "sleep";
 
     if (isSleepEyes) {
@@ -572,22 +620,32 @@ export class MascotRigController {
       this._drawLayer(ctx, "eyes_half", S, "eyes");
     } else if (!this.hiddenGroups.has("eyes")) {
       // Triple-layer trackable eyes: sclera (back) -> clipped iris (middle) -> lashes (front)
-      const irisRangeX = Number(_rigAssets?.config?.eyeTracking?.rangeX ?? 5.2);
-      const irisRangeY = Number(_rigAssets?.config?.eyeTracking?.rangeY ?? 3.0);
+      const irisRangeX = Number(_rigAssets?.config?.eyeTracking?.rangeX ?? 5.2) * 0.72;
+      const irisRangeY = Number(_rigAssets?.config?.eyeTracking?.rangeY ?? 3.0) * 0.68;
       const irisShiftX = this._lookX * irisRangeX;
       const irisShiftY = this._lookY * irisRangeY;
       drawTripleLayerEyes(ctx, S, _rigAssets?.config, _rigAssets?.images, irisShiftX, irisShiftY);
     }
 
-    // Eyebrows
-    const browLayer = isHappyEyes || mood === "party" || mood === "hype" ? "eyebrows_happy" : "eyebrows_neutral";
+    // Eyebrows (only switch to happy brows when smiling/reacting to avoid startled look)
+    const browLayer = isHappyEyes ? "eyebrows_happy" : "eyebrows_neutral";
     ctx.save();
-    ctx.translate(0, -this._bassSmooth * 2.2);
+    ctx.translate(0, -this._bassSmooth * 1.0);
     this._drawLayer(ctx, browLayer, S, "eyebrows");
     ctx.restore();
 
-    // Mouth (lip-sync)
-    this._drawLayer(ctx, this._mouthState, S, "mouth");
+    // Mouth (lip-sync, scaled around pivot for natural proportions)
+    const mouthScale = MOUTH_NATURAL_SCALE[this._mouthState] || MOUTH_NATURAL_SCALE.mouth_closed;
+    if (mouthScale.sx !== 1 || mouthScale.sy !== 1 || mouthScale.dy !== 0) {
+      ctx.save();
+      ctx.translate(mouthPx, mouthPy + mouthScale.dy);
+      ctx.scale(mouthScale.sx, mouthScale.sy);
+      ctx.translate(-mouthPx, -mouthPy);
+      this._drawLayer(ctx, this._mouthState, S, "mouth");
+      ctx.restore();
+    } else {
+      this._drawLayer(ctx, this._mouthState, S, "mouth");
+    }
 
     ctx.restore(); // end facial features parallax
 

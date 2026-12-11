@@ -19,7 +19,7 @@ const el = {
   progressFill: document.getElementById("progress-fill"),
 };
 
-const ACTIVITY_VERSION = "v1.4.18";
+const ACTIVITY_VERSION = "v1.4.19";
 const DIRECT_POLL_INTERVAL_MS = 800;
 const FALLBACK_POLL_INTERVAL_MS = 1200;
 const SYNC_LOOP_INTERVAL_MS = 200;
@@ -61,7 +61,7 @@ let directRoomFailedAt = 0;
 let workingVideoPrefix = null;
 let videoCandidatePrefixes = [];
 let videoCandidateIndex = 0;
-let lastPollDiag = "conectandoâ€¦";
+let lastPollDiag = "conectandoÃ¢â‚¬Â¦";
 let roomState = null;
 let anchorPosSecs = 0;
 let anchorPerfMs = 0;
@@ -102,12 +102,12 @@ function updateSyncOffsetUI() {
 }
 
 function shortId(id) {
-  return id ? `â€¦${id.slice(-4)}` : "â€”";
+  return id ? `Ã¢â‚¬Â¦${id.slice(-4)}` : "Ã¢â‚¬â€";
 }
 
 function updateDiagUI() {
   if (!el.emptyDiag) return;
-  el.emptyDiag.textContent = `${ACTIVITY_VERSION} Â· ${platform} Â· ch:${shortId(channelId)} Â· g:${shortId(guildId)} Â· ${lastPollDiag}`;
+  el.emptyDiag.textContent = `${ACTIVITY_VERSION} Ã‚Â· ${platform} Ã‚Â· ch:${shortId(channelId)} Ã‚Â· g:${shortId(guildId)} Ã‚Â· ${lastPollDiag}`;
 }
 
 async function fetchApi(path) {
@@ -264,7 +264,7 @@ function updateQualityNoticeUI(videoId, notice) {
   const key = `${videoId}:${text}`;
   if (key === lastShownQualityNoticeKey) return;
   lastShownQualityNoticeKey = key;
-  el.qualityNotice.textContent = `âš ï¸ ${text}`;
+  el.qualityNotice.textContent = `Ã¢Å¡Â Ã¯Â¸Â ${text}`;
   el.qualityNotice.classList.remove("hidden");
   if (qualityNoticeTimer) clearTimeout(qualityNoticeTimer);
   qualityNoticeTimer = setTimeout(() => {
@@ -377,9 +377,9 @@ function syncStage() {
       el.emptySub.innerHTML = "Lanza <code>/activity</code> en Discord para conectar el reproductor.";
     } else if (active) {
       el.emptyTitle.textContent = "Sala lista";
-      el.emptySub.innerHTML = "Usa <code>/play</code> en Discord para reproducir mÃºsica o videos.";
+      el.emptySub.innerHTML = "Usa <code>/play</code> en Discord para reproducir mÃƒÂºsica o videos.";
     } else {
-      el.emptyTitle.textContent = "Sin sesiÃ³n activa";
+      el.emptyTitle.textContent = "Sin sesiÃƒÂ³n activa";
       el.emptySub.innerHTML = "Usa <code>/play</code> en Discord para reproducir en este canal de voz.";
     }
     if (currentVideoId) {
@@ -402,7 +402,7 @@ function syncStage() {
   el.stageTitle.textContent = cur.title || "";
   el.stageSub.textContent = [cur.channel, cur.requestedByName ? `Pedido por ${cur.requestedByName}` : ""]
     .filter(Boolean)
-    .join(" â€¢ ");
+    .join(" Ã¢â‚¬Â¢ ");
 
   const artUrl = thumbUrl(cur.videoId);
   if (artUrl) {
@@ -480,8 +480,8 @@ async function pollActivityState() {
       roomState = direct.room;
       updateClockAnchor(direct.room, direct.t0, direct.t1, 0);
       lastPollDiag = direct.room.active
-        ? (direct.room.current ? "activo Â· sync directo" : "sala lista Â· directo")
-        : "sin sala Â· directo";
+        ? (direct.room.current ? "activo Ã‚Â· sync directo" : "sala lista Ã‚Â· directo")
+        : "sin sala Ã‚Â· directo";
       syncStage();
       return;
     }
@@ -503,7 +503,7 @@ async function pollActivityState() {
         : "bot offline / sin sala";
       syncStage();
     } else {
-      lastPollDiag = data?.error ? `err: ${String(data.error).slice(0, 40)}` : "respuesta invÃ¡lida";
+      lastPollDiag = data?.error ? `err: ${String(data.error).slice(0, 40)}` : "respuesta invÃƒÂ¡lida";
       updateDiagUI();
     }
   } catch (err) {
@@ -633,7 +633,7 @@ el.btnMute.addEventListener("click", () => {
     el.videoPlayer.muted = videoMuted;
   }
   el.btnMute.classList.toggle("is-active", !videoMuted);
-  el.btnMute.textContent = videoMuted ? "ðŸ”‡ Audio en VC" : "ðŸ”Š Audio local";
+  el.btnMute.textContent = videoMuted ? "Ã°Å¸â€â€¡ Audio en VC" : "Ã°Å¸â€Å  Audio local";
 });
 
 document.addEventListener("visibilitychange", () => {

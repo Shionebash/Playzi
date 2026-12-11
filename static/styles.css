@@ -2460,6 +2460,7 @@ body.mascot-off .mini-mascot-wrap {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-height: 0;
 }
 .watch-mascot-card.is-minimized .watch-mascot-collapsible {
   display: none;
@@ -2467,7 +2468,11 @@ body.mascot-off .mini-mascot-wrap {
 .watch-mascot-stage {
   position: relative;
   width: 100%;
-  height: 176px;
+  aspect-ratio: 16 / 10;
+  height: auto;
+  min-height: 128px;
+  max-height: clamp(144px, 23vh, 224px);
+  flex-shrink: 0;
   border-radius: 14px;
   border: 1px solid var(--br);
   background: radial-gradient(circle at 50% 42%, var(--accent-dim) 0%, rgba(12, 12, 20, 0.78) 72%);
@@ -2476,6 +2481,8 @@ body.mascot-off .mini-mascot-wrap {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
 }
 .watch-mascot-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   display: block;
@@ -2531,6 +2538,20 @@ body.mascot-off .mini-mascot-wrap {
   line-height: 1.35;
   color: var(--tx);
   overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1040px) {
+  .watch-mascot-stage {
+    max-height: 168px;
+  }
+}
+
+@media (max-width: 768px) {
+  .watch-mascot-stage {
+    min-height: 112px;
+    max-height: 144px;
+  }
 }
 
 .mini-mascot-wrap {
