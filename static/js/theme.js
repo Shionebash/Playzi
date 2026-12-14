@@ -22,6 +22,7 @@ import {
   renderLibrary,
   renderMusic,
 } from "./views/library.js";
+import { renderStats } from "./views/stats.js";
 
 export function applyShortsVisibility() {
   const enabled = _shortsEnabled();
@@ -110,9 +111,107 @@ function _ambientSetActive(active) {
   document.body.classList.toggle("ambient-active", Boolean(active));
 }
 
+// ── Dynamic Album Accent Theme (OKLCH + WCAG AA contrast guard) ──
+let _lastDynamicAccent = null;
+
+function _isDynamicAlbumThemeEnabled() {
+  return state.config?.dynamicAlbumTheme !== false;
+}
+
+function _rgbToHsl(r, g, b) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h = 0;
+  if (max === rn) h = ((gn - bn) / d) % 6;
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  h = Math.round(h * 60);
+  if (h < 0) h += 360;
+  return { h, s, l };
+}
+
+function _extractDominantAccentFromCanvas(canvas) {
+  try {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const bins = new Float32Array(24);
+    const satSum = new Float32Array(24);
+    const hueSin = new Float32Array(24);
+    const hueCos = new Float32Array(24);
+
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3];
+      if (a < 180) continue;
+      const { h, s, l } = _rgbToHsl(data[i], data[i + 1], data[i + 2]);
+      if (s < 0.22 || l < 0.14 || l > 0.88) continue;
+      const weight = s * (1 - Math.abs(l - 0.52));
+      const idx = Math.floor(h / 15) % 24;
+      bins[idx] += weight;
+      satSum[idx] += s * weight;
+      const rad = (h * Math.PI) / 180;
+      hueSin[idx] += Math.sin(rad) * weight;
+      hueCos[idx] += Math.cos(rad) * weight;
+    }
+
+    let bestIdx = -1;
+    let bestWeight = 0;
+    for (let i = 0; i < 24; i++) {
+      if (bins[i] > bestWeight) {
+        bestWeight = bins[i];
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0 || bestWeight < 0.8) return null;
+    let hue = (Math.atan2(hueSin[bestIdx], hueCos[bestIdx]) * 180) / Math.PI;
+    if (hue < 0) hue += 360;
+    const avgSat = satSum[bestIdx] / bestWeight;
+    const chroma = Math.max(0.15, Math.min(0.22, 0.13 + avgSat * 0.1));
+    return { hue: Math.round(hue), chroma: Number(chroma.toFixed(3)) };
+  } catch (_) {
+    return null;
+  }
+}
+
+export function _clearDynamicAlbumAccent() {
+  _lastDynamicAccent = null;
+  const root = document.documentElement;
+  root.style.removeProperty("--ah");
+  root.style.removeProperty("--ac");
+  root.style.removeProperty("--al");
+  root.style.removeProperty("--accent-fg");
+  root.classList.remove("dynamic-album-accent");
+}
+
+function _applyDynamicAccentValues(accent) {
+  if (!accent || !_isDynamicAlbumThemeEnabled()) {
+    _clearDynamicAlbumAccent();
+    return;
+  }
+  _lastDynamicAccent = accent;
+  const isLight = state.theme === "light";
+  const lightness = isLight ? 0.54 : 0.64;
+  // Bright yellow/lime hues in dark mode need dark foreground for WCAG AA contrast.
+  const needsDarkFg = !isLight && accent.hue >= 58 && accent.hue <= 118;
+  const root = document.documentElement;
+  root.style.setProperty("--ah", String(accent.hue));
+  root.style.setProperty("--ac", String(accent.chroma));
+  root.style.setProperty("--al", String(lightness));
+  root.style.setProperty("--accent-fg", needsDarkFg ? "#1c0e00" : "#fff");
+  root.classList.add("dynamic-album-accent");
+}
+
 export function _ambientClear() {
   const canvas = _ambientCanvasEl();
   _ambientSetActive(false);
+  _clearDynamicAlbumAccent();
   if (canvas) {
     const ctx = canvas.getContext("2d");
     if (ctx) {
@@ -145,6 +244,12 @@ export function _ambientDrawImage(img) {
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     _ambient.hasDrawnFrame = true;
     _ambientSetActive(true);
+    if (_isDynamicAlbumThemeEnabled()) {
+      const extracted = _extractDominantAccentFromCanvas(canvas);
+      if (extracted) _applyDynamicAccentValues(extracted);
+    } else {
+      _clearDynamicAlbumAccent();
+    }
   } catch (_) {
     _ambientSetActive(false);
   }
@@ -218,6 +323,7 @@ export function _syncAmbientState() {
   if (!_ambientIsEnabled() || _ambientHiddenByVideoPip()) {
     _ambientStop();
     _ambientSetActive(false);
+    if (!_isDynamicAlbumThemeEnabled()) _clearDynamicAlbumAccent();
     return;
   }
   if (document.hidden || document.fullscreenElement || state.player.native?.active) {
@@ -300,6 +406,9 @@ export function setTheme(t) {
   document.documentElement.dataset.theme = t;
   localStorage.setItem("playzi-theme", t);
   updateThemeBtn();
+  if (_lastDynamicAccent && _isDynamicAlbumThemeEnabled()) {
+    _applyDynamicAccentValues(_lastDynamicAccent);
+  }
   if (state.view === "config") renderConfig();
 }
 
@@ -318,6 +427,7 @@ export function render() {
   if (state.view === "collections") renderCollections();
   if (state.view === "downloads") renderDownloads();
   if (state.view === "history") renderHistory();
+  if (state.view === "stats") renderStats();
   if (state.view === "party") renderParty();
   if (state.view === "config") renderConfig();
   if (state.view === "watch") renderWatch();

@@ -1,5 +1,16 @@
 import { api, startBackgroundTask } from "./api.js";
 import {
+  initLocalServerBridge,
+  onLocalServerClients,
+  onLocalServerStatus,
+  refreshLocalServerStatus,
+  regenerateLocalServerPin,
+  setLocalServerStatusRefreshHook,
+} from "./local_server.js";
+import { openUniversalImportModal } from "./views/import_modal.js";
+import { syncUpdateModal } from "./views/update_modal.js";
+import { flushScrobbleQueueNow } from "./views/stats.js";
+import {
   openConnectedAccountModal,
   refreshLists,
   refreshSection,
@@ -45,7 +56,11 @@ import {
 } from "./player/engine.js";
 import { openEqualizerModal } from "./player/equalizer.js";
 import {
+  handlePartyReaction,
+  initCompanionBridge,
+  sendPartyReaction,
   setMascotEnabled,
+  toggleCompanionWindow,
   toggleMascotMinimized,
   triggerMascotReaction,
   updateMascotWidgets,
@@ -91,6 +106,7 @@ import { openCommandPalette } from "./views/command_palette.js";
 import {
   _renderPlaylistDetail,
   libraryCard,
+  refreshLocalServerConfigPanel,
   refreshStorageStats,
   renderCollections,
   renderConfig,
@@ -299,6 +315,16 @@ export function bindEvents() {
         globalShortcutsEnabled: form.get("globalShortcutsEnabled") === "on",
         hardwareAcceleration: form.get("hardwareAcceleration") === "on",
         dynamicAmbientLight: form.get("dynamicAmbientLight") === "on",
+        dynamicAlbumTheme: form.get("dynamicAlbumTheme") === "on",
+        localServerEnabled: form.get("localServerEnabled") === "on",
+        localServerPort: Math.max(1024, Math.min(65535, Math.trunc(Number(form.get("localServerPort") || 38421)))),
+        localServerLanEnabled: form.get("localServerLanEnabled") === "on",
+        scrobblingEnabled: form.get("scrobblingEnabled") === "on",
+        listenbrainzToken: String(form.get("listenbrainzToken") || "").trim(),
+        lastfmApiKey: String(form.get("lastfmApiKey") || "").trim(),
+        lastfmApiSecret: String(form.get("lastfmApiSecret") || "").trim(),
+        lastfmSessionKey: String(form.get("lastfmSessionKey") || "").trim(),
+        offlineCacheMaxMb: Math.max(256, Math.min(102400, Math.trunc(Number(form.get("offlineCacheMaxMb") || 2048)))),
       };
       try {
         const savedConfig = await api.post("/api/config", submittedConfig);
@@ -317,6 +343,7 @@ export function bindEvents() {
           await refreshNativePlayerStatus();
           _refreshDiscordStatus().catch(() => {});
           _syncDiscordMediaPresence(true);
+          await refreshLocalServerStatus();
         }
         const nextHwAccel = state.config?.hardwareAcceleration !== false;
         toast(prevHwAccel !== nextHwAccel
@@ -338,6 +365,34 @@ export function bindEvents() {
     }
   });
   document.body.addEventListener("click", async (ev) => {
+    const companionToggleBtn = ev.target.closest("[data-companion-toggle]");
+    if (companionToggleBtn) {
+      toggleCompanionWindow();
+      return;
+    }
+    const copyTextBtn = ev.target.closest("[data-copy-text]");
+    if (copyTextBtn) {
+      const txt = copyTextBtn.getAttribute("data-copy-text") || "";
+      if (txt) {
+        navigator.clipboard?.writeText(txt).then(
+          () => toast("URL copiada al portapapeles"),
+          () => toast("No se pudo copiar al portapapeles", "err"),
+        );
+      }
+      return;
+    }
+    if (ev.target.closest("[data-local-server-regen-pin]")) {
+      await regenerateLocalServerPin();
+      return;
+    }
+    const partyReactBtn = ev.target.closest("[data-party-reaction]");
+    if (partyReactBtn) {
+      sendPartyReaction(
+        partyReactBtn.dataset.partyReaction || "🔥",
+        partyReactBtn.dataset.partyMood || "party",
+      );
+      return;
+    }
     const mascotMinBtn = ev.target.closest("[data-mascot-minimize]");
     if (mascotMinBtn) {
       toggleMascotMinimized();
@@ -406,6 +461,42 @@ export function bindEvents() {
     }
     if (ev.target.closest("[data-open-import-playlist]")) {
       openImportPlaylistModal();
+      return;
+    }
+    if (ev.target.closest("[data-open-universal-import]")) {
+      openUniversalImportModal((plId) => {
+        renderCollections();
+        if (plId) _renderPlaylistDetail(plId);
+      });
+      return;
+    }
+    if (ev.target.closest("[data-scrobble-flush]")) {
+      await flushScrobbleQueueNow();
+      return;
+    }
+    const toggleOffline = ev.target.closest("[data-toggle-playlist-offline]");
+    if (toggleOffline) {
+      const plId = toggleOffline.dataset.togglePlaylistOffline;
+      const nextEnabled = toggleOffline.dataset.offlineEnabled !== "1";
+      try {
+        const res = await api.post(`/api/playlists/${encodeURIComponent(plId)}/offline-sync`, {
+          enabled: nextEnabled,
+        });
+        const idx = state.playlists.findIndex((p) => p.id === plId);
+        if (idx >= 0 && res.playlist) state.playlists[idx] = res.playlist;
+        _renderPlaylistDetail(plId);
+        if (nextEnabled) {
+          if (res.sync?.budgetExceeded) {
+            toast(`Límite de Auto-Cache Offline alcanzado (${res.sync.usedMb}/${res.sync.maxMb} MB)`);
+          } else {
+            toast(`Auto-Cache Offline activado (${res.sync?.queued || 0} descargas en cola)`);
+          }
+        } else {
+          toast("Auto-Cache Offline desactivado");
+        }
+      } catch (err) {
+        toast(err.message || "Error al actualizar Auto-Cache Offline");
+      }
       return;
     }
     const importResult = ev.target.closest("[data-import-result-playlist]");
@@ -1144,14 +1235,11 @@ export async function bindTauriEvents() {
     const ev = event.payload || {};
     state.updateStatus = ev;
     if (state.view === "config") renderConfig();
-    if (ev.status === "available" && prevStatus !== "available") {
-      toast(`Nueva versión v${ev.latestVersion} encontrada. Descargando...`);
-    } else if (ev.status === "installing" && prevStatus !== "installing") {
-      toast(`Instalando Playzi v${ev.latestVersion}... La app se reiniciará.`);
-    } else if (ev.status === "up-to-date" && ev.manual && prevStatus === "checking") {
+    syncUpdateModal(ev, prevStatus);
+    if (ev.status === "up-to-date" && ev.manual && prevStatus === "checking") {
       toast(`Playzi ya está actualizado (v${ev.currentVersion}).`);
-    } else if (ev.status === "error" && ev.manual && prevStatus !== "error") {
-      toast(`Error al actualizar: ${ev.error || "desconocido"}`);
+    } else if (ev.status === "error" && ev.manual && prevStatus === "checking") {
+      toast(`Error al buscar actualizaciones: ${ev.error || "desconocido"}`);
     }
   });
   await listen("player-state", (event) => {
@@ -1167,6 +1255,32 @@ export async function bindTauriEvents() {
   await listen("party-notice", (event) => {
     const msg = event.payload?.message;
     if (msg) toast(msg);
+  });
+  await listen("party-reaction", (event) => {
+    const ev = event.payload || {};
+    handlePartyReaction(ev);
+    if (ev.emoji && ev.fromName) {
+      toast(`${ev.emoji} ${ev.fromName} reaccionó en la Party`);
+    }
+  });
+  initCompanionBridge(async (action) => {
+    if (action === "toggle") {
+      if (state.player.native?.active) {
+        await sendNativePlayerControl({ action: "togglePause" });
+      } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
+        const a = document.querySelector("#view-watch audio");
+        if (a) a.paused ? a.play().catch(() => {}) : a.pause();
+      } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+        state.player.vjs.paused() ? state.player.vjs.play() : state.player.vjs.pause();
+      }
+    } else if (action === "next") {
+      if (_partyIsGuest()) return;
+      if (state.player.index < state.player.queue.length - 1) await loadWebPlayerItem(state.player.index + 1);
+      else await _onTrackEnded();
+    } else if (action === "prev") {
+      if (_partyIsGuest()) return;
+      if (state.player.index > 0) await loadWebPlayerItem(state.player.index - 1);
+    }
   });
   await listen("social-state", (event) => {
     if (event.payload) _onSocialStateUpdate(event.payload);
@@ -1193,6 +1307,94 @@ export async function bindTauriEvents() {
     if (event.payload) {
       window.__TAURI__?.core?.invoke("take_pending_deeplink").catch(() => {});
       openDeepLinkMedia(event.payload).catch(() => {});
+    }
+  });
+  setLocalServerStatusRefreshHook(() => {
+    if (state.view === "config") refreshLocalServerConfigPanel();
+  });
+  initLocalServerBridge();
+  await listen("local-server-status", (event) => {
+    if (event.payload) onLocalServerStatus(event.payload);
+  });
+  await listen("local-server-clients", (event) => {
+    if (event.payload && typeof event.payload.connectedClients === "number") {
+      onLocalServerClients(event.payload.connectedClients);
+    }
+  });
+  await listen("local-server-command", async (event) => {
+    const cmd = event.payload || {};
+    const action = String(cmd.action || "");
+    if (!action) return;
+    if (action === "toggle" || action === "play" || action === "pause") {
+      if (state.player.native?.active) {
+        await sendNativePlayerControl({ action: action === "toggle" ? "togglePause" : action });
+      } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
+        const a = _getAudioEl();
+        if (a) {
+          if (action === "play") a.play().catch(() => {});
+          else if (action === "pause") a.pause();
+          else a.paused ? a.play().catch(() => {}) : a.pause();
+        }
+      } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+        if (action === "play") state.player.vjs.play();
+        else if (action === "pause") state.player.vjs.pause();
+        else state.player.vjs.paused() ? state.player.vjs.play() : state.player.vjs.pause();
+      }
+    } else if (action === "next") {
+      if (_partyIsGuest()) return;
+      if (state.player.index < state.player.queue.length - 1) await loadWebPlayerItem(state.player.index + 1);
+      else await _onTrackEnded();
+    } else if (action === "prev") {
+      if (_partyIsGuest()) return;
+      if (state.player.index > 0) await loadWebPlayerItem(state.player.index - 1);
+    } else if (action === "seek" && Number.isFinite(Number(cmd.value))) {
+      if (_partyIsGuest()) return;
+      const secs = Math.max(0, Number(cmd.value));
+      if (state.player.native?.active) {
+        await sendNativePlayerControl({ action: "seek", value: secs });
+      } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
+        const a = _getAudioEl();
+        if (a) a.currentTime = secs;
+      } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+        state.player.vjs.currentTime(secs);
+      }
+    } else if (action === "volume" && Number.isFinite(Number(cmd.value))) {
+      const vol = Math.max(0, Math.min(1, Number(cmd.value)));
+      localStorage.setItem("playzi-volume", String(vol));
+      if (state.player.native?.active) {
+        await sendNativePlayerControl({ action: "volume", value: Math.round(vol * 100) });
+      } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
+        const a = _getAudioEl();
+        if (a) { a.volume = vol; a.muted = false; }
+      } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+        state.player.vjs.volume(vol);
+        state.player.vjs.muted(false);
+      }
+    } else if (action === "mute") {
+      if (state.player.native?.active) {
+        await sendNativePlayerControl({ action: "toggleMute" });
+      } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
+        const a = _getAudioEl();
+        if (a) a.muted = !a.muted;
+      } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+        state.player.vjs.muted(!state.player.vjs.muted());
+      }
+    } else if (action === "playIndex" && Number.isInteger(cmd.index)) {
+      if (_partyIsGuest()) return;
+      if (cmd.index >= 0 && cmd.index < state.player.queue.length) {
+        await loadWebPlayerItem(cmd.index);
+      }
+    } else if (action === "queueAdd" && cmd.item && typeof cmd.item === "object") {
+      const entry = _itemToQueueEntry(cmd.item);
+      if (entry) {
+        addToQueue(entry);
+        toast(`Añadido desde Remoto: ${entry.title || "pista"}`);
+      }
+    } else if (action === "react") {
+      const emoji = String(cmd.emoji || "🔥");
+      const moodMap = { "🔥": "hype", "🎉": "party", "🎧": "dj", "😴": "sleep" };
+      handlePartyReaction({ fromName: "Remoto", emoji, mood: moodMap[emoji] || "party" });
+      triggerMascotReaction(1.8);
     }
   });
 }

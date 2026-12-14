@@ -21,7 +21,8 @@ use playzi_core::party::{
 use playzi_core::player::{PlayRequest, PlayerControlCommand};
 use playzi_core::playlists::{
     add_item, create_playlist, delete_playlist, get_playlist, import_or_update_playlist_items,
-    list_playlists, remove_item, rename_playlist, reorder_items, sync_playlist_items,
+    list_playlists, remove_item, rename_playlist, reorder_items, set_playlist_offline_sync,
+    sync_playlist_items,
 };
 use playzi_core::youtube::{delete_channel, extract_video_id, list_channels, list_feed};
 use serde_json::{Value, json};
@@ -33,6 +34,7 @@ use crate::runtime::AppRuntime;
 use crate::updater::DesktopUpdater;
 
 pub const AUTH_WINDOW_LABEL: &str = "auth-google";
+pub const COMPANION_WINDOW_LABEL: &str = "companion";
 const AUTH_LOGIN_URL: &str =
     "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 #[cfg(windows)]
@@ -61,10 +63,14 @@ pub async fn api_request(
             .as_ref()
             .and_then(|v| v.get("autoInstall"))
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let status = updater
             .check_and_install(app.clone(), auto_install, true)
             .await;
+        return serde_json::to_value(status).map_err(|e| e.to_string());
+    }
+    if method_upper == "POST" && path == "/api/update/install" {
+        let status = updater.install_update(app.clone()).await;
         return serde_json::to_value(status).map_err(|e| e.to_string());
     }
 
@@ -106,7 +112,7 @@ pub fn get_state_summary(runtime: State<'_, AppRuntime>) -> Result<Value, String
 }
 
 #[tauri::command]
-pub fn open_auth_window(app: AppHandle) -> Result<Value, String> {
+pub async fn open_auth_window(app: AppHandle) -> Result<Value, String> {
     open_auth_window_inner(&app)?;
     Ok(json!({ "ok": true, "window": AUTH_WINDOW_LABEL }))
 }
@@ -195,9 +201,85 @@ pub async fn check_for_updates(
     app: AppHandle,
 ) -> Result<Value, String> {
     let status = updater
-        .check_and_install(app, auto_install.unwrap_or(true), true)
+        .check_and_install(app, auto_install.unwrap_or(false), true)
         .await;
     serde_json::to_value(status).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn install_update(
+    updater: State<'_, DesktopUpdater>,
+    app: AppHandle,
+) -> Result<Value, String> {
+    let status = updater.install_update(app).await;
+    serde_json::to_value(status).map_err(|e| e.to_string())
+}
+
+pub fn toggle_companion_window_inner(
+    app: &AppHandle,
+    show: Option<bool>,
+) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
+        let should_open = match show {
+            Some(v) => v,
+            None => !win.is_visible().unwrap_or(true),
+        };
+        if !should_open {
+            let _ = win.close();
+            return Ok(false);
+        }
+        let _ = win.show();
+        let _ = win.unminimize();
+        return Ok(true);
+    }
+    if show == Some(false) {
+        return Ok(false);
+    }
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        COMPANION_WINDOW_LABEL,
+        WebviewUrl::App("companion.html".into()),
+    )
+    .title(if crate::is_dev_isolated() {
+        "Playzi Compañera (Dev)"
+    } else {
+        "Playzi Compañera"
+    })
+    .inner_size(276.0, 344.0)
+    .min_inner_size(200.0, 240.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(true)
+    .shadow(false);
+
+    let root_dir = app.state::<AppRuntime>().root_dir.clone();
+    if let Some(dir) = crate::dev_webview_data_dir(&root_dir) {
+        let _ = std::fs::create_dir_all(&dir);
+        builder = builder.data_directory(dir);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("No se pudo abrir la ventana Compañera: {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn toggle_companion_window(app: AppHandle, show: Option<bool>) -> Result<Value, String> {
+    let active = toggle_companion_window_inner(&app, show)?;
+    Ok(json!({ "active": active }))
+}
+
+#[tauri::command]
+pub fn set_companion_click_through(app: AppHandle, enabled: bool) -> Result<Value, String> {
+    if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
+        win.set_ignore_cursor_events(enabled)
+            .map_err(|e| format!("No se pudo cambiar modo click-through: {e}"))?;
+        return Ok(json!({ "enabled": enabled }));
+    }
+    Ok(json!({ "enabled": false }))
 }
 
 /// Saves Netscape-formatted browser cookies into `data/private/playzi_browser_cookies.txt`,
@@ -221,6 +303,7 @@ mod auth;
 mod router;
 mod routes_catalog;
 mod routes_music;
+mod routes_phase4;
 mod routes_realtime;
 #[cfg(test)]
 mod tests;

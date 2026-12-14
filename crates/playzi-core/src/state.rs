@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::db::PlayziDb;
 use crate::error::Result;
 
 pub const MAX_HISTORY: usize = 300;
@@ -115,6 +116,8 @@ impl AppState {
 
 struct InnerState {
     path: PathBuf,
+    db_path: PathBuf,
+    db: Option<PlayziDb>,
     cache: Option<AppState>,
     dirty: bool,
 }
@@ -126,9 +129,21 @@ pub struct StateStore {
 
 impl StateStore {
     pub fn new(state_file: impl AsRef<Path>) -> Self {
+        let path = state_file.as_ref().to_path_buf();
+        let db_path = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("db") || e.eq_ignore_ascii_case("sqlite"))
+        {
+            path.clone()
+        } else {
+            path.with_file_name("playzi.db")
+        };
         Self {
             inner: Arc::new(RwLock::new(InnerState {
-                path: state_file.as_ref().to_path_buf(),
+                path,
+                db_path,
+                db: None,
                 cache: None,
                 dirty: false,
             })),
@@ -137,6 +152,26 @@ impl StateStore {
 
     pub fn path(&self) -> PathBuf {
         self.inner.read().expect("state lock poisoned").path.clone()
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.inner.read().expect("state lock poisoned").db_path.clone()
+    }
+
+    /// Returns a handle to the underlying SQLite database, ensuring any one-time
+    /// migration from legacy `state.json` has already completed.
+    pub fn db(&self) -> Result<PlayziDb> {
+        {
+            let guard = self.inner.read().expect("state lock poisoned");
+            if guard.cache.is_some() {
+                if let Some(ref db) = guard.db {
+                    return Ok(db.clone());
+                }
+            }
+        }
+        let mut guard = self.inner.write().expect("state lock poisoned");
+        Self::ensure_loaded(&mut guard)?;
+        Ok(guard.db.as_ref().expect("sqlite db initialized").clone())
     }
 
     /// Borrow the cached state under a shared read lock without cloning the entire `AppState`.
@@ -162,7 +197,7 @@ impl StateStore {
     pub fn write(&self, mut data: AppState) -> Result<()> {
         let mut guard = self.inner.write().expect("state lock poisoned");
         data.trim();
-        write_atomic(&guard.path, &data)?;
+        Self::persist_state(&mut guard, &data, false)?;
         guard.cache = Some(data);
         guard.dirty = false;
         Ok(())
@@ -177,7 +212,7 @@ impl StateStore {
         let mut working = guard.cache.as_ref().cloned().unwrap_or_default();
         let outcome = mutator(&mut working)?;
         working.trim();
-        write_atomic(&guard.path, &working)?;
+        Self::persist_state(&mut guard, &working, false)?;
         guard.cache = Some(working);
         guard.dirty = false;
         Ok(outcome)
@@ -204,41 +239,86 @@ impl StateStore {
         if !guard.dirty {
             return Ok(());
         }
-        if let Some(ref state) = guard.cache {
-            write_atomic(&guard.path, state)?;
+        if let Some(state) = guard.cache.clone() {
+            Self::persist_state(&mut guard, &state, false)?;
         }
         guard.dirty = false;
         Ok(())
+    }
+
+    fn ensure_db(guard: &mut InnerState) -> Result<&PlayziDb> {
+        if guard.db.is_none() {
+            let db = PlayziDb::open(&guard.db_path)?;
+            guard.db = Some(db);
+        }
+        Ok(guard.db.as_ref().expect("db opened"))
+    }
+
+    fn persist_state(
+        guard: &mut InnerState,
+        state: &AppState,
+        seed_play_events: bool,
+    ) -> Result<()> {
+        let db = Self::ensure_db(guard)?;
+        db.save_app_state(state, seed_play_events)
     }
 
     fn ensure_loaded(guard: &mut InnerState) -> Result<()> {
         if guard.cache.is_some() {
             return Ok(());
         }
-        if !guard.path.exists() {
-            let default_state = AppState::default();
-            write_atomic(&guard.path, &default_state)?;
-            guard.cache = Some(default_state);
+
+        let db_existed = guard.db_path.exists();
+        if let Ok(db) = Self::ensure_db(guard) {
+            if let Ok(Some(mut loaded)) = db.load_app_state() {
+                loaded.trim();
+                guard.cache = Some(loaded);
+                guard.dirty = false;
+                return Ok(());
+            }
+        }
+
+        // One-time safe migration from legacy `state.json` if present.
+        if guard.path.exists() {
+            let raw = fs::read_to_string(&guard.path)?;
+            let mut state = match serde_json::from_str::<AppState>(&raw) {
+                Ok(parsed) => {
+                    let bak = guard.path.with_file_name("state.json.pre-sqlite.bak");
+                    if !bak.exists() {
+                        let _ = fs::copy(&guard.path, &bak);
+                    }
+                    parsed
+                }
+                Err(_) => {
+                    let backup = guard.path.with_extension("json.bak");
+                    let _ = fs::rename(&guard.path, backup);
+                    AppState::default()
+                }
+            };
+            state.trim();
+            if let Err(err) = Self::persist_state(guard, &state, true) {
+                // Roll back partial DB file if newly created so legacy JSON stays intact.
+                if !db_existed {
+                    guard.db = None;
+                    let _ = fs::remove_file(&guard.db_path);
+                }
+                eprintln!("[playzi-db] SQLite migration failed, falling back to JSON: {err}");
+                let _ = write_atomic_json(&guard.path, &state);
+            }
+            guard.cache = Some(state);
             guard.dirty = false;
             return Ok(());
         }
-        let raw = fs::read_to_string(&guard.path)?;
-        let mut state = match serde_json::from_str::<AppState>(&raw) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                let backup = guard.path.with_extension("json.bak");
-                let _ = fs::rename(&guard.path, backup);
-                AppState::default()
-            }
-        };
-        state.trim();
-        guard.cache = Some(state);
+
+        let default_state = AppState::default();
+        Self::persist_state(guard, &default_state, false)?;
+        guard.cache = Some(default_state);
         guard.dirty = false;
         Ok(())
     }
 }
 
-fn write_atomic(path: &Path, state: &AppState) -> Result<()> {
+fn write_atomic_json(path: &Path, state: &AppState) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -256,7 +336,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn read_with_reads_without_cloning_and_persists_compact_json() {
+    fn read_with_reads_without_cloning_and_persists_to_sqlite() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("state.json");
         let store = StateStore::new(&path);
@@ -264,7 +344,7 @@ mod tests {
         store
             .update(|s| {
                 s.music_account_name = "Tester".into();
-                s.history.push(json!({"id": "h1"}));
+                s.history.push(json!({"id": "h1", "title": "Song A"}));
                 Ok(())
             })
             .unwrap();
@@ -275,8 +355,41 @@ mod tests {
         assert_eq!(name, "Tester");
         assert_eq!(count, 1);
 
-        let raw = fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains('\n'), "state.json should be compact JSON");
+        assert!(store.db_path().exists(), "playzi.db should be created");
+        let reloaded = StateStore::new(&path).read().unwrap();
+        assert_eq!(reloaded.music_account_name, "Tester");
+        assert_eq!(reloaded.history.len(), 1);
+    }
+
+    #[test]
+    fn migrates_legacy_state_json_with_backup_and_seeds_play_events() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        let legacy = json!({
+            "musicAccountName": "LegacyUser",
+            "history": [
+                {
+                    "id": "h1",
+                    "action": "play",
+                    "title": "Daft Punk - Voyager",
+                    "channel": "Daft Punk",
+                    "url": "https://www.youtube.com/watch?v=tEJpLDEOivA",
+                    "date": "2026-12-10 18:30:00"
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let store = StateStore::new(&path);
+        let state = store.read().unwrap();
+        assert_eq!(state.music_account_name, "LegacyUser");
+        assert!(dir.path().join("state.json.pre-sqlite.bak").exists());
+        assert!(dir.path().join("playzi.db").exists());
+
+        let db = store.db().unwrap();
+        let wrapped = db.query_wrapped("all").unwrap();
+        assert_eq!(wrapped.total_plays, 1);
+        assert_eq!(wrapped.top_tracks[0].title, "Daft Punk - Voyager");
     }
 
     #[test]

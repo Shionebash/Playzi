@@ -69,7 +69,11 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
 } elseif ($Minor) {
     $newVersion = "$curMajor.$($curMinor + 1).0"
 } else {
-    $newVersion = "$curMajor.$curMinor.$($curPatch + 1)"
+    if ($curPatch -ge 9) {
+        $newVersion = "$curMajor.$($curMinor + 1).0"
+    } else {
+        $newVersion = "$curMajor.$curMinor.$($curPatch + 1)"
+    }
 }
 
 # 1. Update Cargo.toml ([workspace.package])

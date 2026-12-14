@@ -288,6 +288,24 @@ pub(super) async fn dispatch_realtime_routes(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
+        ("POST", "/api/party/reaction") => {
+            let emoji = body
+                .get("emoji")
+                .and_then(Value::as_str)
+                .unwrap_or("🔥")
+                .to_string();
+            let mood = body
+                .get("mood")
+                .and_then(Value::as_str)
+                .unwrap_or("party")
+                .to_string();
+            runtime
+                .party
+                .send_reaction(emoji, mood)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
         ("GET", "/api/social/status") => {
             let snap = runtime.social.status().await;
             serde_json::to_value(snap).map_err(|e| e.to_string())
@@ -451,6 +469,23 @@ pub(super) async fn dispatch_realtime_routes(
             runtime.discord.reconnect().await;
             let snap = runtime.discord.status().await;
             serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("GET", "/api/local-server/status") => {
+            let snap = runtime.local_server.status().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/local-server/regenerate-pin") => {
+            let snap = runtime.local_server.regenerate_pin().await;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/local-server/now-playing") => {
+            let snap: playzi_core::local_server::NowPlayingSnapshot = serde_json::from_value(body)
+                .map_err(|e| format!("Invalid now-playing payload: {e}"))?;
+            runtime.local_server.update_now_playing(snap);
+            Ok(json!({
+                "ok": true,
+                "connectedClients": runtime.local_server.connected_clients(),
+            }))
         }
 
         _ => return Ok(RouteDispatch::Unmatched(body)),

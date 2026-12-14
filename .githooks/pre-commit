@@ -54,7 +54,7 @@ elif [ -n "$HEAD_VER" ] && [ "$STAGED_TAURI_VER" != "$HEAD_VER" ]; then
   # User explicitly changed tauri.conf.json version: sync all version files to it
   sh "$REPO_ROOT/scripts/bump-version.sh" "$STAGED_TAURI_VER"
 else
-  # No explicit version specified: auto-bump patch x.x.(x+1)
+  # No explicit version specified: auto-bump patch (x.y.0..x.y.9 -> x.(y+1).0)
   sh "$REPO_ROOT/scripts/bump-version.sh"
 fi
 

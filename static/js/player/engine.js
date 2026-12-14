@@ -22,6 +22,7 @@ import {
   _applySavedVolumeToMusic,
   _applySavedVolumeToVideo,
   _armMusicStallWatchdog,
+  _checkMusicCrossfadeOrGapless,
   _clampVolume,
   _closeMediaAudioGraph,
   _getLoudnessGainFactor,
@@ -37,6 +38,7 @@ import {
   _setMusicBuffering,
   _setupMusicListeners,
   _sliderToLinearVolume,
+  cancelDualDeckTransition,
 } from "../player/audio.js";
 import {
   _applyVideoDetailsToPlayer,
@@ -97,6 +99,8 @@ import {
 } from "../utils.js";
 
 export function _destroyPlayer() {
+  cancelDualDeckTransition();
+  _activeAudioDeckEl = null;
   _stopLoadingStatus();
   _revokeSubtitleBlob();
   _ambientStop();
@@ -676,6 +680,15 @@ function _startYtWatchReporting(item) {
 export async function loadWebPlayerItem(index, opts = {}) {
   const item = state.player.queue[index];
   if (!item) return;
+  cancelDualDeckTransition();
+  if (_activeAudioDeckEl && _activeAudioDeckEl.id === "playziDeckB") {
+    try {
+      _activeAudioDeckEl.pause();
+      _activeAudioDeckEl.removeAttribute("src");
+      _activeAudioDeckEl.load();
+    } catch (_) {}
+    _activeAudioDeckEl = null;
+  }
   const loadId = ++state.player._loadingId;
   state.player.index = index;
   state.player.current = item;
@@ -752,8 +765,36 @@ function _resolveDesktopPlayer() {
   };
 }
 
+let _activeAudioDeckEl = null;
+
+export function _setActiveAudioDeck(el) {
+  _activeAudioDeckEl = el || null;
+}
+
 export function _getAudioEl() {
+  if (_activeAudioDeckEl && _activeAudioDeckEl.isConnected) {
+    return _activeAudioDeckEl;
+  }
   return document.getElementById("webPlayerAudio_html5_api") || $("#webPlayerAudio");
+}
+
+export function _commitDualDeckTransition(nextIndex, nextItem, info) {
+  _finishYtWatchReporting();
+  state.player.index = nextIndex;
+  state.player.current = { ...nextItem, ...(info?.item || {}) };
+  _setCurrentLoudnessDb(info?.loudnessDb);
+  _applySavedVolumeToMusic();
+  _scheduleAddedQueuePrefetch();
+  _startYtWatchReporting(state.player.current);
+  loadSponsorBlockForItem(state.player.current);
+  loadLyricsForItem(state.player.current, state.player.current.durationSecs || null);
+  _updateWatchMeta();
+  _updateWatchQueue();
+  _updateWatchRelated();
+  _updateMediaSession();
+  if (state.view !== "watch") {
+    _showMiniPlayer();
+  }
 }
 
 async function _loadMusicItem(item, loadId, opts = {}) {
@@ -861,6 +902,7 @@ async function _loadMusicItem(item, loadId, opts = {}) {
         _maybePrefetchNextItem(ct);
         syncLyricsTime(ct);
         checkSponsorBlockTime(ct, (t) => state.player.audioVjs?.currentTime(t));
+        _checkMusicCrossfadeOrGapless(_getAudioEl());
       });
     }
     _setMusicBuffering(true);

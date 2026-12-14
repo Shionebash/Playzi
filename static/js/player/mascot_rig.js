@@ -282,8 +282,13 @@ export class MascotRigController {
     this._mouthHold = 0;
     this._mouthState = "mouth_closed";
     this._resizeObserver = null;
+    this.getAudioLevels = null;
 
     _bindPointerOnce();
+  }
+
+  setAudioLevelsProvider(fn) {
+    this.getAudioLevels = typeof fn === "function" ? fn : null;
   }
 
   triggerReaction(duration = 1.45) {
@@ -395,8 +400,8 @@ export class MascotRigController {
       this._reactionTimer = Math.max(0, this._reactionTimer - dt);
     }
 
-    // Audio reactivity (real Web Audio AnalyserNode, or rhythmic fallback when playing/demo)
-    let audio = getMascotAudioLevels();
+    // Audio reactivity (real Web Audio AnalyserNode, or external provider for Companion window)
+    let audio = this.getAudioLevels ? this.getAudioLevels() : getMascotAudioLevels();
     if (this.demoBeat) {
       const beat = Math.pow(0.5 + 0.5 * Math.sin(this._time * 6.8), 3);
       const voice = Math.max(0, Math.sin(this._time * 9.5) * 0.5 + 0.45) * (0.4 + 0.6 * Math.sin(this._time * 2.3) ** 2);
@@ -485,7 +490,7 @@ export class MascotRigController {
       }
     }
 
-    // Lip-sync mouth selection: calm closed smile by default, subtle natural opening on vocal peaks
+    // Lip-sync mouth selection: synced lyrics phoneme cadence + vocal energy fallback
     this._mouthHold = Math.max(0, this._mouthHold - dt);
     const activeAudio = Boolean(state.isPlaying || this.demoBeat);
     if (this._reactionTimer > 0) {
@@ -494,7 +499,26 @@ export class MascotRigController {
       this._mouthState = "mouth_closed";
     } else if (this._mouthHold <= 0) {
       const v = this._vocalSmooth;
-      if (v > 0.78) {
+      const lyricText = typeof state.lyricText === "string" ? state.lyricText.trim() : "";
+      const singingSynced = Boolean(state.hasSyncedLyric && lyricText && lyricText !== "♪");
+      if (singingSynced && v > 0.24) {
+        const vowels = lyricText.toLowerCase().match(/[aeiouáéíóúü]/g);
+        if (vowels && vowels.length) {
+          const idx = Math.floor(this._time * 6.2) % vowels.length;
+          const ch = vowels[idx];
+          if ("aá".includes(ch)) {
+            this._mouthState = v > 0.42 ? "mouth_open_a" : "mouth_open_e";
+          } else if ("oóuúü".includes(ch)) {
+            this._mouthState = "mouth_open_o";
+          } else {
+            this._mouthState = "mouth_open_e";
+          }
+          this._mouthHold = 0.11;
+        } else {
+          this._mouthState = v > 0.5 ? "mouth_open_e" : "mouth_closed";
+          this._mouthHold = 0.11;
+        }
+      } else if (v > 0.78) {
         this._mouthState = "mouth_open_a";
         this._mouthHold = 0.12;
       } else if (v > 0.58) {

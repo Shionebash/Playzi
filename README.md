@@ -18,7 +18,10 @@ Descarga el instalador para Windows x64 desde la seccion de Releases:
 - **YouTube y YouTube Music**: busqueda, exploracion de canales, recomendaciones personalizadas y navegacion por musica.
 - **Descargas concurrentes**: descarga de video y audio (`opus`, `mp3`, `m4a`) gestionada en Rust mediante `yt-dlp` y `ffmpeg`.
 - **Reproductor integrado y reproductores externos**: reproduccion directa dentro de la app con proxy de streaming, o envio directo a **MPV** / **VLC**.
-- **Modo Party (Watch Party)**: salas sincronizadas en tiempo real sobre WebSocket con cola compartida, roles y politicas de control.
+- **Modo Party (Watch Party) y Social**: salas sincronizadas en tiempo real sobre WebSocket con cola compartida, roles, reacciones en vivo, sistema de amigos, Discord Rich Presence, Bot y Discord Activity.
+- **Compañera 2D interactiva y flotante**: rig animado reactivo al audio con lip-sync sobre letras sincronizadas, reacciones en Watch Party y ventana flotante transparente en escritorio con letras en vivo.
+- **Audio avanzado**: ecualizador de 10 bandas con presets, normalización de volumen (`-14 LUFS`), crossfade, SponsorBlock integrado y letras sincronizadas (LRCLIB con caché offline).
+- **Temas dinámicos**: tema claro/oscuro, modo ambiente y color de acento OKLCH dinámico adaptado automáticamente a la carátula actual.
 - **Controles multimedia nativos del SO**: integracion con teclas multimedia y controles del sistema operativo mediante `souvlaki`.
 - **Autenticacion con Google/YouTube desde tu navegador predeterminado**: abre YouTube Music en tu navegador del sistema (Zen, Firefox, Chrome, Edge, Brave, Opera, Vivaldi) y sincroniza la sesion automaticamente.
 - **Biblioteca local**: listas de reproduccion, colecciones, historial de reproduccion y cache de miniaturas.

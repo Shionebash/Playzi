@@ -35,6 +35,16 @@ const ENV_KEY_ORDER: &[&str] = &[
     "GLOBAL_SHORTCUTS_ENABLED",
     "HARDWARE_ACCELERATION",
     "DYNAMIC_AMBIENT_LIGHT",
+    "DYNAMIC_ALBUM_THEME",
+    "LOCAL_SERVER_ENABLED",
+    "LOCAL_SERVER_PORT",
+    "LOCAL_SERVER_LAN_ENABLED",
+    "SCROBBLING_ENABLED",
+    "LISTENBRAINZ_TOKEN",
+    "LASTFM_API_KEY",
+    "LASTFM_API_SECRET",
+    "LASTFM_SESSION_KEY",
+    "OFFLINE_CACHE_MAX_MB",
 ];
 
 /// Built-in default Social Hub URL injected at compile time from `SOCIAL_HUB_URL`
@@ -87,6 +97,16 @@ pub struct PublicConfig {
     pub global_shortcuts_enabled: bool,
     pub hardware_acceleration: bool,
     pub dynamic_ambient_light: bool,
+    pub dynamic_album_theme: bool,
+    pub local_server_enabled: bool,
+    pub local_server_port: u16,
+    pub local_server_lan_enabled: bool,
+    pub scrobbling_enabled: bool,
+    pub listenbrainz_token: String,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_session_key: String,
+    pub offline_cache_max_mb: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,6 +137,16 @@ pub struct ConfigUpdate {
     pub global_shortcuts_enabled: Option<bool>,
     pub hardware_acceleration: Option<bool>,
     pub dynamic_ambient_light: Option<bool>,
+    pub dynamic_album_theme: Option<bool>,
+    pub local_server_enabled: Option<bool>,
+    pub local_server_port: Option<u16>,
+    pub local_server_lan_enabled: Option<bool>,
+    pub scrobbling_enabled: Option<bool>,
+    pub listenbrainz_token: Option<String>,
+    pub lastfm_api_key: Option<String>,
+    pub lastfm_api_secret: Option<String>,
+    pub lastfm_session_key: Option<String>,
+    pub offline_cache_max_mb: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +183,16 @@ pub struct AppConfig {
     pub global_shortcuts_enabled: bool,
     pub hardware_acceleration: bool,
     pub dynamic_ambient_light: bool,
+    pub dynamic_album_theme: bool,
+    pub local_server_enabled: bool,
+    pub local_server_port: u16,
+    pub local_server_lan_enabled: bool,
+    pub scrobbling_enabled: bool,
+    pub listenbrainz_token: String,
+    pub lastfm_api_key: String,
+    pub lastfm_api_secret: String,
+    pub lastfm_session_key: String,
+    pub offline_cache_max_mb: usize,
 }
 
 impl AppConfig {
@@ -294,6 +334,62 @@ impl AppConfig {
                 .as_str(),
             "1" | "true" | "yes" | "on"
         );
+        let dynamic_album_theme = matches!(
+            get("DYNAMIC_ALBUM_THEME", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let local_server_enabled = matches!(
+            get("LOCAL_SERVER_ENABLED", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let local_server_port = get("LOCAL_SERVER_PORT", "38421")
+            .parse::<u16>()
+            .unwrap_or(38421)
+            .clamp(1024, 65535);
+        let local_server_lan_enabled = matches!(
+            get("LOCAL_SERVER_LAN_ENABLED", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let scrobbling_enabled = matches!(
+            get("SCROBBLING_ENABLED", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let listenbrainz_token = file_map
+            .get("LISTENBRAINZ_TOKEN")
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lastfm_api_key = file_map
+            .get("LASTFM_API_KEY")
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lastfm_api_secret = file_map
+            .get("LASTFM_API_SECRET")
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lastfm_session_key = file_map
+            .get("LASTFM_SESSION_KEY")
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let offline_cache_max_mb = get("OFFLINE_CACHE_MAX_MB", "2048")
+            .parse::<usize>()
+            .unwrap_or(2048)
+            .clamp(256, 102400);
 
         Self {
             root,
@@ -328,6 +424,16 @@ impl AppConfig {
             global_shortcuts_enabled,
             hardware_acceleration,
             dynamic_ambient_light,
+            dynamic_album_theme,
+            local_server_enabled,
+            local_server_port,
+            local_server_lan_enabled,
+            scrobbling_enabled,
+            listenbrainz_token,
+            lastfm_api_key,
+            lastfm_api_secret,
+            lastfm_session_key,
+            offline_cache_max_mb,
         }
     }
 
@@ -369,6 +475,16 @@ impl AppConfig {
             global_shortcuts_enabled: self.global_shortcuts_enabled,
             hardware_acceleration: self.hardware_acceleration,
             dynamic_ambient_light: self.dynamic_ambient_light,
+            dynamic_album_theme: self.dynamic_album_theme,
+            local_server_enabled: self.local_server_enabled,
+            local_server_port: self.local_server_port,
+            local_server_lan_enabled: self.local_server_lan_enabled,
+            scrobbling_enabled: self.scrobbling_enabled,
+            listenbrainz_token: self.listenbrainz_token.clone(),
+            lastfm_api_key: self.lastfm_api_key.clone(),
+            lastfm_api_secret: self.lastfm_api_secret.clone(),
+            lastfm_session_key: self.lastfm_session_key.clone(),
+            offline_cache_max_mb: self.offline_cache_max_mb,
         }
     }
 }
@@ -516,6 +632,54 @@ impl ConfigStore {
             env_map.insert(
                 "DYNAMIC_AMBIENT_LIGHT".to_string(),
                 if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.dynamic_album_theme {
+            env_map.insert(
+                "DYNAMIC_ALBUM_THEME".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.local_server_enabled {
+            env_map.insert(
+                "LOCAL_SERVER_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(port) = patch.local_server_port {
+            env_map.insert(
+                "LOCAL_SERVER_PORT".to_string(),
+                port.clamp(1024, 65535).to_string(),
+            );
+        }
+        if let Some(v) = patch.local_server_lan_enabled {
+            env_map.insert(
+                "LOCAL_SERVER_LAN_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.scrobbling_enabled {
+            env_map.insert(
+                "SCROBBLING_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.listenbrainz_token {
+            env_map.insert("LISTENBRAINZ_TOKEN".to_string(), sanitize_env_value(&v));
+        }
+        if let Some(v) = patch.lastfm_api_key {
+            env_map.insert("LASTFM_API_KEY".to_string(), sanitize_env_value(&v));
+        }
+        if let Some(v) = patch.lastfm_api_secret {
+            env_map.insert("LASTFM_API_SECRET".to_string(), sanitize_env_value(&v));
+        }
+        if let Some(v) = patch.lastfm_session_key {
+            env_map.insert("LASTFM_SESSION_KEY".to_string(), sanitize_env_value(&v));
+        }
+        if let Some(mb) = patch.offline_cache_max_mb {
+            env_map.insert(
+                "OFFLINE_CACHE_MAX_MB".to_string(),
+                mb.clamp(256, 102400).to_string(),
             );
         }
 

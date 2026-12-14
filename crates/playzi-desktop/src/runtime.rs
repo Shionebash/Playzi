@@ -8,10 +8,12 @@ use playzi_core::discord::DiscordManager;
 use playzi_core::downloads::{DEFAULT_MAX_CONCURRENT_DOWNLOADS, DownloadManager};
 use playzi_core::error::Result;
 use playzi_core::history::list_history;
+use playzi_core::local_server::LocalServerManager;
 use playzi_core::lyrics::LyricsClient;
 use playzi_core::party::{PartyManager, ensure_user_profile, list_friends};
 use playzi_core::player::PlayerManager;
 use playzi_core::playlists::list_playlists;
+use playzi_core::scrobbler::ScrobblerManager;
 use playzi_core::social::SocialManager;
 use playzi_core::sponsorblock::SponsorBlockClient;
 use playzi_core::state::StateStore;
@@ -35,6 +37,8 @@ pub struct AppRuntime {
     pub discord: DiscordManager,
     pub lyrics: LyricsClient,
     pub sponsorblock: SponsorBlockClient,
+    pub local_server: LocalServerManager,
+    pub scrobbler: ScrobblerManager,
 }
 
 impl AppRuntime {
@@ -59,6 +63,8 @@ impl AppRuntime {
         let discord = DiscordManager::new(config.clone());
         let lyrics = LyricsClient::new(snap.data_dir.join("lyrics_cache"));
         let sponsorblock = SponsorBlockClient::new();
+        let local_server = LocalServerManager::new(config.clone(), youtube.clone());
+        let scrobbler = ScrobblerManager::new(state.clone(), config.clone());
 
         Ok(Self {
             root_dir,
@@ -74,6 +80,8 @@ impl AppRuntime {
             discord,
             lyrics,
             sponsorblock,
+            local_server,
+            scrobbler,
         })
     }
 

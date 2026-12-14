@@ -19,6 +19,7 @@ import {
   renderHistory,
   renderLibrary,
 } from "./views/library.js";
+import { openUpdateModal } from "./views/update_modal.js";
 
 let _discordPresenceTimer = null;
 
@@ -1170,6 +1171,10 @@ document.addEventListener("click", async (ev) => {
     }
     if (act === "check-app-updates") {
       checkForAppUpdates();
+      return;
+    }
+    if (act === "open-update-modal") {
+      openUpdateModal();
       return;
     }
     if (act === "retry-web-player") {

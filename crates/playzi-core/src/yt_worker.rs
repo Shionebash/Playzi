@@ -315,13 +315,18 @@ pub(crate) fn parse_worker_response(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let category = raw_item
+        .and_then(|i| i.get("category"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let thumbnail = raw_item
         .and_then(|i| i.get("thumbnail"))
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
 
-    let item = json!({
+    let mut item = json!({
         "id": id,
         "title": title,
         "channel": channel,
@@ -330,6 +335,9 @@ pub(crate) fn parse_worker_response(
         "duration": duration as u64,
         "durationText": format_duration((duration > 0.0).then_some(duration as u64)),
     });
+    if !category.is_empty() {
+        item["category"] = json!(category);
+    }
 
     Ok(CachedRawVideo {
         item,

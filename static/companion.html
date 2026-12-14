@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Playzi Compañera</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+      color: #f4f3fa;
+      user-select: none;
+    }
+    .comp-root {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 6px 8px 10px;
+    }
+    .comp-stage {
+      position: relative;
+      width: 100%;
+      flex: 1;
+      min-height: 150px;
+      cursor: grab;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .comp-stage:active { cursor: grabbing; }
+    #compCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.45));
+    }
+    .comp-controls {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      display: flex;
+      gap: 4px;
+      opacity: 0;
+      transform: translateY(-4px);
+      transition: opacity 200ms ease, transform 200ms ease;
+      z-index: 4;
+    }
+    .comp-root:hover .comp-controls,
+    .comp-root:focus-within .comp-controls {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .comp-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(14, 14, 22, 0.82);
+      color: #f4f3fa;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      backdrop-filter: blur(10px);
+      transition: transform 150ms ease, background-color 150ms ease;
+    }
+    .comp-btn:hover { background: rgba(235, 76, 122, 0.9); transform: scale(1.06); }
+    .comp-btn:active { transform: scale(0.94); }
+    .comp-lyrics-box {
+      width: 100%;
+      max-width: 260px;
+      padding: 7px 11px;
+      border-radius: 12px;
+      background: rgba(12, 12, 19, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      backdrop-filter: blur(12px);
+      text-align: center;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      transition: opacity 220ms ease;
+    }
+    .comp-lyric-main {
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      color: #ffffff;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+      overflow-wrap: anywhere;
+    }
+    .comp-lyric-sub {
+      margin-top: 2px;
+      font-size: 10.5px;
+      color: rgba(236, 234, 248, 0.72);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <div class="comp-root" id="compRoot">
+    <div class="comp-controls">
+      <button class="comp-btn" id="compPrev" type="button" title="Anterior">⏮</button>
+      <button class="comp-btn" id="compPlay" type="button" title="Play / Pausa">⏯</button>
+      <button class="comp-btn" id="compNext" type="button" title="Siguiente">⏭</button>
+      <button class="comp-btn" id="compClose" type="button" title="Cerrar Compañera">✕</button>
+    </div>
+    <div class="comp-stage" id="compStage" data-tauri-drag-region title="Arrastra para mover · Doble clic para saludar">
+      <canvas id="compCanvas" data-tauri-drag-region aria-label="Compañera flotante Playzi"></canvas>
+    </div>
+    <div class="comp-lyrics-box" id="compLyricsBox" data-tauri-drag-region>
+      <div class="comp-lyric-main" id="compLyricMain">Playzi Compañera</div>
+      <div class="comp-lyric-sub" id="compLyricSub">Esperando música...</div>
+    </div>
+  </div>
+  <script type="module" src="./js/companion.js"></script>
+</body>
+</html>

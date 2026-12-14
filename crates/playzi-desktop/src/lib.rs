@@ -5,13 +5,89 @@ pub mod runtime;
 pub mod tray;
 pub mod updater;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
 use crate::runtime::{AppRuntime, resolve_playzi_root};
 use crate::updater::DesktopUpdater;
+
+/// Returns true when running an isolated dev instance (debug builds by default,
+/// or when `PLAYZI_DEV=1|true|yes`; can be forced off with `PLAYZI_DEV=0|false|no`).
+pub fn is_dev_isolated() -> bool {
+    if let Ok(raw) = std::env::var("PLAYZI_DEV") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "0" | "false" | "no") {
+            return false;
+        }
+        if matches!(v.as_str(), "1" | "true" | "yes") {
+            return true;
+        }
+    }
+    cfg!(debug_assertions)
+}
+
+/// Separate WebView2 user-data directory for dev runs so they never collide with
+/// an installed Playzi instance sharing `%LOCALAPPDATA%\com.playzi.desktop`.
+pub fn dev_webview_data_dir(root: &Path) -> Option<PathBuf> {
+    if is_dev_isolated() {
+        Some(root.join("data").join("webview-dev"))
+    } else {
+        None
+    }
+}
+
+/// In dev-isolated runs on Windows, reuse binaries (`yt-dlp`, `ffmpeg`, `ffprobe`)
+/// from an existing local Playzi installation and seed cookies once if missing.
+#[cfg(windows)]
+fn configure_dev_environment(root: &Path) {
+    if !is_dev_isolated() {
+        return;
+    }
+    let Ok(local_app_data) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let installed_root = PathBuf::from(local_app_data).join("Playzi");
+    let installed_bin = installed_root.join("bin");
+    if installed_bin.is_dir() {
+        let bin_str = installed_bin.to_string_lossy().to_string();
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        let already_in_path = current_path
+            .split(';')
+            .any(|p| p.eq_ignore_ascii_case(&bin_str));
+        if !already_in_path {
+            let new_path = if current_path.is_empty() {
+                bin_str
+            } else {
+                format!("{bin_str};{current_path}")
+            };
+            // SAFETY: Called once at the very start of `run()` before spawning threads.
+            unsafe {
+                std::env::set_var("PATH", new_path);
+            }
+        }
+    }
+
+    let dev_cookies = root
+        .join("data")
+        .join("private")
+        .join("playzi_browser_cookies.txt");
+    let installed_cookies = installed_root
+        .join("data")
+        .join("private")
+        .join("playzi_browser_cookies.txt");
+    if !dev_cookies.exists() && installed_cookies.is_file() {
+        if let Some(parent) = dev_cookies.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(&installed_cookies, &dev_cookies);
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_dev_environment(_root: &Path) {}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -28,6 +104,7 @@ pub fn run() {
     let root_for_deeplink = root.clone();
 
     let initial_cfg = playzi_core::config::AppConfig::load_from_root(&root);
+    configure_dev_environment(&root);
     configure_webview_gpu_args(initial_cfg.hardware_acceleration);
 
     let app_runtime = AppRuntime::initialize(root).expect("failed to initialize Playzi core runtime");
@@ -622,6 +699,24 @@ pub fn run() {
         })
         .setup(move |app| {
             let runtime = app.state::<AppRuntime>().inner().clone();
+            let dev_isolated = is_dev_isolated();
+
+            // Create the main window programmatically so dev builds use an isolated
+            // WebView2 user-data directory and never clash with an installed Playzi instance.
+            let mut main_builder = WebviewWindowBuilder::new(
+                app,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title(if dev_isolated { "Playzi (Dev)" } else { "Playzi" })
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(900.0, 600.0)
+            .resizable(true);
+            if let Some(dir) = dev_webview_data_dir(&runtime.root_dir) {
+                let _ = std::fs::create_dir_all(&dir);
+                main_builder = main_builder.data_directory(dir);
+            }
+            main_builder.build()?;
 
             // Start periodic background auto-sync scheduler inside Tauri's Tokio runtime
             let autosync = runtime.autosync.clone();
@@ -696,6 +791,42 @@ pub fn run() {
                 discord_bg.start_background();
             });
 
+            // Wire Local Server (OBS Overlay + LAN Remote) asset resolver, startup sync, and events
+            let asset_app = app.handle().clone();
+            runtime.local_server.set_asset_loader(std::sync::Arc::new(move |rel_path| {
+                let asset = asset_app.asset_resolver().get(rel_path.to_string())?;
+                Some((asset.bytes().to_vec(), asset.mime_type().to_string()))
+            }));
+            let ls_bg = runtime.local_server.clone();
+            let mut ls_rx = runtime.local_server.subscribe();
+            let app_ls = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                ls_bg.sync_with_config().await;
+            });
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let ev = match ls_rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    match ev {
+                        playzi_core::local_server::LocalServerEvent::StatusChanged(st) => {
+                            let _ = app_ls.emit("local-server-status", &st);
+                        }
+                        playzi_core::local_server::LocalServerEvent::ClientsChanged(count) => {
+                            let _ = app_ls.emit(
+                                "local-server-clients",
+                                serde_json::json!({ "connectedClients": count }),
+                            );
+                        }
+                        playzi_core::local_server::LocalServerEvent::Command(cmd) => {
+                            let _ = app_ls.emit("local-server-command", &cmd);
+                        }
+                    }
+                }
+            });
+
             // Bridge Watch Party events -> Tauri events "party-state" and "party-notice"
             // Also sync host room presence to Social Hub and Discord automatically.
             let mut party_rx = runtime.party.subscribe();
@@ -742,6 +873,22 @@ pub fn run() {
                             let _ = app_party.emit(
                                 "party-notice",
                                 serde_json::json!({ "level": level, "message": message }),
+                            );
+                        }
+                        playzi_core::party::PartyEvent::Reaction {
+                            from_user_id,
+                            from_name,
+                            emoji,
+                            mood,
+                        } => {
+                            let _ = app_party.emit(
+                                "party-reaction",
+                                serde_json::json!({
+                                    "fromUserId": from_user_id,
+                                    "fromName": from_name,
+                                    "emoji": emoji,
+                                    "mood": mood,
+                                }),
                             );
                         }
                     }
@@ -876,25 +1023,31 @@ pub fn run() {
             });
 
             // Register playzi:// URI scheme and start loopback deep-link listener
-            tauri::async_runtime::spawn_blocking(deeplink::register_playzi_uri_scheme);
+            // (skip URI scheme registration in dev-isolated mode so we don't hijack the installed app)
+            if !dev_isolated {
+                tauri::async_runtime::spawn_blocking(deeplink::register_playzi_uri_scheme);
+            }
             deeplink::start_deeplink_listener(root_for_deeplink.clone(), app.handle().clone());
 
-            // System Tray + Global Media Shortcuts
+            // System Tray + Global Media Shortcuts (skip global hotkeys in dev-isolated mode)
             if let Err(err) = tray::setup_tray(app) {
                 eprintln!("[playzi-tray] init skipped: {err}");
             }
-            tray::setup_global_shortcuts(app);
+            if !dev_isolated {
+                tray::setup_global_shortcuts(app);
+            }
 
-            // Automatic background release check & self-update on startup
-            let disable_auto_update = std::env::var("PLAYZI_DISABLE_AUTO_UPDATE")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false);
+            // Automatic background release check on startup (notifies UI before installing)
+            let disable_auto_update = dev_isolated
+                || std::env::var("PLAYZI_DISABLE_AUTO_UPDATE")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false);
             if !disable_auto_update {
                 let updater = app.state::<DesktopUpdater>().inner().clone();
                 let app_update = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
-                    let _ = updater.check_and_install(app_update, true, false).await;
+                    let _ = updater.check_and_install(app_update, false, false).await;
                 });
             }
 
@@ -926,8 +1079,11 @@ pub fn run() {
             commands::player_control,
             commands::get_main_window_hwnd,
             commands::set_pip_mode,
+            commands::toggle_companion_window,
+            commands::set_companion_click_through,
             commands::get_update_status,
             commands::check_for_updates,
+            commands::install_update,
             commands::take_pending_deeplink,
         ])
         .run(tauri::generate_context!())

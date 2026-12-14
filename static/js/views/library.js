@@ -2,6 +2,7 @@ import { _isMembersOnlyError, api } from "../api.js";
 import { _hasCookiesConfigured, _musicAuthBanner, refreshSection } from "../auth.js";
 import { _getWatchedPercent } from "../player/engine.js";
 import { isMascotEnabled } from "../player/mascot.js";
+import { renderQrSvg } from "../qr.js";
 import {
   $,
   COLOR_PRESETS,
@@ -205,7 +206,8 @@ export function renderCollections() {
       <span class="section-title">Playlists</span>
       <div style="display:flex;gap:8px;align-items:center">
         <span class="meta">${state.playlists.length} playlists</span>
-        <button class="btn btn-primary" type="button" data-open-import-playlist>Importar</button>
+        <button class="btn btn-ghost" type="button" data-open-universal-import title="Importar desde .m3u, .m3u8, JSON, texto o URL pública">Importar .m3u / Lista</button>
+        <button class="btn btn-primary" type="button" data-open-import-playlist>Importar YouTube</button>
       </div>
     </div>
     <form class="inline-form" id="playlistForm">
@@ -277,11 +279,13 @@ function _formatUpdateStatusHtml() {
   const u = state.updateStatus || {};
   const curVer = u.currentVersion ? `v${escapeHtml(u.currentVersion)}` : "Desconocida";
   const latestVer = u.latestVersion ? `v${escapeHtml(u.latestVersion)}` : "";
-  const busy = u.status === "checking" || u.status === "downloading" || u.status === "installing";
+  const checking = u.status === "checking";
+  const inProgress = u.status === "downloading" || u.status === "installing";
+  const available = u.status === "available";
   let msg = "Revisión automática al iniciar.";
-  if (u.status === "checking") msg = "Buscando nuevas versiones...";
+  if (checking) msg = "Buscando nuevas versiones...";
   else if (u.status === "up-to-date") msg = `Estás al día (${curVer}).`;
-  else if (u.status === "available") msg = `Versión ${latestVer} disponible. Preparando descarga...`;
+  else if (available) msg = `Versión ${latestVer} disponible.`;
   else if (u.status === "downloading") msg = `Descargando ${latestVer} (${Math.round(u.progress || 0)}%)...`;
   else if (u.status === "installing") msg = `Instalando ${latestVer}... Se reiniciará automáticamente.`;
   else if (u.status === "error") msg = `Error: ${escapeHtml(u.error || "desconocido")}`;
@@ -291,6 +295,14 @@ function _formatUpdateStatusHtml() {
       <div style="width:${Math.min(100, Math.max(0, Number(u.progress || 0)))}%"></div>
     </div>` : "";
 
+  const actionBtn = available
+    ? `<button type="button" class="btn btn-primary btn-sm" data-action="open-update-modal">Ver actualización</button>`
+    : inProgress
+      ? `<button type="button" class="btn btn-primary btn-sm" data-action="open-update-modal">Ver progreso</button>`
+      : `<button type="button" class="btn btn-primary btn-sm" data-action="check-app-updates" ${checking ? "disabled" : ""}>
+          ${checking ? "Buscando..." : "Buscar actualizaciones"}
+        </button>`;
+
   return `
     <div class="config-panel config-update-bar">
       <div class="config-update-row">
@@ -298,9 +310,7 @@ function _formatUpdateStatusHtml() {
           <span class="config-update-ver">Playzi ${curVer}</span>
           <span class="config-update-msg">${msg}</span>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" data-action="check-app-updates" ${busy ? "disabled" : ""}>
-          ${busy ? "Actualizando..." : "Buscar actualizaciones"}
-        </button>
+        ${actionBtn}
       </div>
       ${progressBar}
     </div>
@@ -310,7 +320,7 @@ function _formatUpdateStatusHtml() {
 export async function checkForAppUpdates() {
   if (!IS_TAURI) return;
   try {
-    const status = await api.post("/api/update/check", { autoInstall: true });
+    const status = await api.post("/api/update/check", { autoInstall: false });
     state.updateStatus = status;
     if (state.view === "config") renderConfig();
   } catch (err) {
@@ -533,6 +543,13 @@ export function renderConfig() {
                   <div class="config-toggle-sub">Resplandor en vivo (5 fps, usa algo de CPU).</div>
                 </div>
               </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="dynamicAlbumTheme" ${c.dynamicAlbumTheme !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Tema dinámico por carátula</div>
+                  <div class="config-toggle-sub">Adapta el color de acento automáticamente al álbum actual.</div>
+                </div>
+              </label>
             </div>
           </details>
 
@@ -646,6 +663,83 @@ export function renderConfig() {
               <div style="margin-top:10px;display:flex;justify-content:flex-end">
                 <button class="btn btn-ghost btn-sm" type="button" data-discord-reconnect="1">Reconectar Discord</button>
               </div>
+            </div>
+          </details>
+
+          <details class="config-panel config-collapsible" id="localServerConfigPanel">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">Control Remoto &amp; OBS</span>
+              <div class="config-collapsible-meta">
+                ${_localServerStatusPillHtml()}
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="config-collapsible-body">
+              <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">
+                <label class="config-toggle">
+                  <input type="checkbox" name="localServerEnabled" ${c.localServerEnabled ? "checked" : ""}>
+                  <div>
+                    <div class="config-toggle-title">Activar Servidor Local (OBS &amp; Remoto)</div>
+                    <div class="config-toggle-sub">Expone /obs/overlay, /obs/mascot y /api/now-playing en 127.0.0.1.</div>
+                  </div>
+                </label>
+                <label class="config-toggle">
+                  <input type="checkbox" name="localServerLanEnabled" ${c.localServerLanEnabled ? "checked" : ""}>
+                  <div>
+                    <div class="config-toggle-title">Permitir Control Remoto en red local (LAN)</div>
+                    <div class="config-toggle-sub">Abre 0.0.0.0 protegido por PIN de 6 dígitos para controlar desde el móvil.</div>
+                  </div>
+                </label>
+                <div class="edit-config" style="margin-top:2px">
+                  <label>Puerto del servidor local
+                    <input class="form-input" name="localServerPort" type="number" min="1024" max="65535" value="${escapeHtml(c.localServerPort || 38421)}">
+                  </label>
+                </div>
+              </div>
+              <div id="localServerInfoBody">${_localServerInfoBodyHtml()}</div>
+            </div>
+          </details>
+
+          <details class="config-panel config-collapsible">
+            <summary class="config-card-hdr config-collapsible-hdr">
+              <span class="section-title">Scrobbling &amp; Auto-Cache Offline</span>
+              <div class="config-collapsible-meta">
+                <span class="party-pill">${c.scrobblingEnabled ? "Activo" : "Inactivo"}</span>
+                <span class="config-collapsible-chevron" aria-hidden="true">▾</span>
+              </div>
+            </summary>
+            <div class="config-collapsible-body" style="display:flex;flex-direction:column;gap:10px">
+              <label class="toggle-row">
+                <input type="checkbox" name="scrobblingEnabled" ${c.scrobblingEnabled ? "checked" : ""}>
+                <span>Activar Scrobbling automático (ListenBrainz / Last.fm)</span>
+              </label>
+              <label class="form-field">
+                <span>ListenBrainz User Token</span>
+                <input class="form-input" type="password" name="listenbrainzToken" value="${escapeHtml(c.listenbrainzToken || "")}" placeholder="Token personal de listenbrainz.org/settings">
+              </label>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px">
+                <label class="form-field">
+                  <span>Last.fm API Key</span>
+                  <input class="form-input" type="text" name="lastfmApiKey" value="${escapeHtml(c.lastfmApiKey || "")}" placeholder="API Key">
+                </label>
+                <label class="form-field">
+                  <span>Last.fm API Secret</span>
+                  <input class="form-input" type="password" name="lastfmApiSecret" value="${escapeHtml(c.lastfmApiSecret || "")}" placeholder="API Secret">
+                </label>
+                <label class="form-field">
+                  <span>Last.fm Session Key</span>
+                  <input class="form-input" type="password" name="lastfmSessionKey" value="${escapeHtml(c.lastfmSessionKey || "")}" placeholder="Session Key (sk)">
+                </label>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <button type="button" class="btn btn-ghost btn-sm" data-scrobble-flush>↻ Enviar cola offline pendiente</button>
+                <span class="meta">Los scrobbles fallidos se guardan en SQLite y se reintentan automáticamente.</span>
+              </div>
+              <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
+              <label class="form-field">
+                <span>Presupuesto máximo de Auto-Cache Offline (MB)</span>
+                <input class="form-input" type="number" min="256" max="102400" step="256" name="offlineCacheMaxMb" value="${Number(c.offlineCacheMaxMb || 2048)}">
+              </label>
             </div>
           </details>
 
@@ -821,6 +915,9 @@ export function _renderPlaylistDetail(plId) {
         <button class="btn btn-ghost" type="button" data-rename-playlist="${escapeHtml(pl.id)}" title="Cambiar nombre">✎ Renombrar</button>
         <button class="btn btn-ghost" type="button" data-add-song-to-playlist="${escapeHtml(pl.id)}">＋ Agregar</button>
         ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}">↺ Sync</button>` : ""}
+        <button class="btn ${pl.offlineSync ? "btn-primary" : "btn-ghost"}" type="button" data-toggle-playlist-offline="${escapeHtml(pl.id)}" data-offline-enabled="${pl.offlineSync ? "1" : "0"}" title="Mantener esta playlist descargada automáticamente respetando el límite de disco">
+          ${pl.offlineSync ? "✓ Auto-Cache Offline" : "○ Auto-Cache Offline"}
+        </button>
         <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" title="Descargar todas las canciones">⬇ Descargar</button>
         <button class="btn btn-primary" type="button" data-play-playlist-id="${escapeHtml(pl.id)}">▶ Reproducir todo</button>
         <button class="btn btn-ghost" type="button" data-action="render-collections">← Volver</button>
@@ -891,4 +988,71 @@ function _bindPlaylistDnD(plId) {
       }
     });
   });
+}
+
+function _localServerStatusPillHtml() {
+  const ls = state.localServer;
+  if (ls?.running) {
+    const clients = Number(ls.connectedClients || 0);
+    const label = clients > 0 ? `Activo · ${clients} cliente${clients === 1 ? "" : "s"}` : "Activo";
+    return `<span class="party-pill party-pill--ok" id="localServerStatusPill">${escapeHtml(label)}</span>`;
+  }
+  return `<span class="party-pill" id="localServerStatusPill">Inactivo</span>`;
+}
+
+function _localServerInfoBodyHtml() {
+  const ls = state.localServer;
+  if (!ls) {
+    return `<div class="config-field-hint">Guarda la configuración para iniciar el servidor local.</div>`;
+  }
+  const errHtml = ls.lastError
+    ? `<div class="muted" style="font-size:.78rem;color:#fbbf24;margin-bottom:8px">${escapeHtml(ls.lastError)}</div>`
+    : "";
+  if (!ls.running) {
+    return `${errHtml}<div class="config-field-hint">Apagado por defecto. Actívalo y pulsa Guardar cambios para exponer OBS Overlay y Control Remoto.</div>`;
+  }
+  const qrSvg = ls.remoteUrl ? renderQrSvg(ls.remoteUrl, 152) : "";
+  const urlRow = (label, url) => `
+    <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
+      <div style="min-width:0;flex:1">
+        <div style="font-size:11px;color:var(--tx2);font-weight:600">${escapeHtml(label)}</div>
+        <div style="font-size:11.5px;font-family:monospace;color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escapeHtml(url)}">${escapeHtml(url)}</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" type="button" data-copy-text="${escapeHtml(url)}">Copiar</button>
+    </div>`;
+  return `
+    ${errHtml}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--bg2);border:1px solid var(--bd);margin-bottom:8px">
+      <div>
+        <div style="font-size:11px;color:var(--tx2)">PIN de seguridad (6 dígitos)</div>
+        <div style="font-size:16px;font-weight:700;letter-spacing:3px;font-variant-numeric:tabular-nums">${escapeHtml(ls.pin || "------")}</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" type="button" data-local-server-regen-pin="1">Regenerar PIN</button>
+    </div>
+    ${urlRow("OBS Browser Source — Now Playing", ls.obsOverlayUrl || "")}
+    ${urlRow("OBS Browser Source — Mascot Rig", ls.obsMascotUrl || "")}
+    ${urlRow("API JSON (Tuna / Bots)", ls.nowPlayingUrl || "")}
+    ${urlRow(ls.lanEnabled ? "Control Remoto LAN (con PIN)" : "Control Remoto Local (solo este PC)", ls.remoteUrl || "")}
+    ${qrSvg ? `
+      <div style="margin-top:12px;display:flex;align-items:center;gap:12px;padding:10px;border-radius:12px;background:var(--bg2);border:1px solid var(--bd)">
+        <div style="flex-shrink:0;border-radius:8px;overflow:hidden;line-height:0">${qrSvg}</div>
+        <div style="font-size:12px;color:var(--tx2);line-height:1.4">
+          <div style="font-weight:600;color:var(--tx);margin-bottom:4px">Escanea con tu móvil</div>
+          <div>${ls.lanEnabled
+            ? `Conéctate a la misma red Wi-Fi (${escapeHtml(ls.lanIp || "LAN")}) y escanea el QR para abrir el control remoto autenticado.`
+            : "Activa «Permitir Control Remoto en red local (LAN)» y guarda para escanear desde otro dispositivo."}</div>
+        </div>
+      </div>` : ""}
+  `;
+}
+
+export function refreshLocalServerConfigPanel() {
+  const pill = document.getElementById("localServerStatusPill");
+  if (pill) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = _localServerStatusPillHtml();
+    if (tmp.firstElementChild) pill.replaceWith(tmp.firstElementChild);
+  }
+  const body = document.getElementById("localServerInfoBody");
+  if (body) body.innerHTML = _localServerInfoBodyHtml();
 }

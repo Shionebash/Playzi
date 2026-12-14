@@ -165,6 +165,14 @@ pub struct PartyRoomSnapshot {
 pub enum PartyEvent {
     State { snapshot: PartyRoomSnapshot },
     Notice { level: String, message: String },
+    Reaction {
+        #[serde(rename = "fromUserId")]
+        from_user_id: String,
+        #[serde(rename = "fromName")]
+        from_name: String,
+        emoji: String,
+        mood: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -255,6 +263,10 @@ pub(super) enum ClientMessage {
     Ping {
         sent_at_ms: i64,
     },
+    Reaction {
+        emoji: String,
+        mood: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +291,12 @@ pub(super) enum ServerMessage {
     },
     RoomClosed {
         reason: String,
+    },
+    Reaction {
+        from_user_id: String,
+        from_name: String,
+        emoji: String,
+        mood: String,
     },
 }
 

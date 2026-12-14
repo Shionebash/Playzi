@@ -18,6 +18,7 @@ pub struct Playlist {
     pub external_url: String,
     pub external_id: String,
     pub import_mode: String,
+    pub offline_sync: bool,
     pub last_sync: String,
     pub item_count: usize,
     pub thumbnail: String,
@@ -91,6 +92,27 @@ pub fn get_playlist(store: &StateStore, playlist_id: &str) -> Result<Option<Play
         .iter()
         .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(playlist_id))
         .map(normalize_playlist))
+}
+
+pub fn set_playlist_offline_sync(
+    store: &StateStore,
+    playlist_id: &str,
+    enabled: bool,
+) -> Result<Option<Playlist>> {
+    let mut updated = None;
+    store.update(|data| {
+        for pl in &mut data.playlists {
+            if pl.get("id").and_then(Value::as_str) == Some(playlist_id) {
+                if let Some(obj) = pl.as_object_mut() {
+                    obj.insert("offlineSync".into(), Value::Bool(enabled));
+                }
+                updated = Some(normalize_playlist(pl));
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(updated)
 }
 
 /// Normalizes a playlist external ID by extracting `list=` from URLs and stripping a leading
@@ -323,6 +345,7 @@ pub fn import_or_update_playlist_items(
             norm_id
         },
         import_mode: clean_mode.to_string(),
+        offline_sync: false,
         last_sync: now.clone(),
         item_count: items.len(),
         thumbnail: thumb.clone(),
@@ -432,6 +455,7 @@ pub fn create_playlist(store: &StateStore, name: &str) -> Result<Playlist> {
         external_url: String::new(),
         external_id: String::new(),
         import_mode: "local".to_string(),
+        offline_sync: false,
         last_sync: String::new(),
         item_count: 0,
         thumbnail: String::new(),

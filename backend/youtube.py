@@ -55,6 +55,9 @@ def _entry_to_item(entry: dict[str, Any]) -> dict[str, Any]:
     }
     if is_short:
         item["resultType"] = "short"
+    categories = entry.get("categories")
+    if isinstance(categories, list) and categories:
+        item["category"] = str(categories[0])
     return item
 
 

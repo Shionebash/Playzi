@@ -1,8 +1,11 @@
+import { api } from "../api.js";
+import { getMascotAudioLevels } from "./audio.js";
 import { isEqEnabled } from "./equalizer.js";
+import { getActiveLyricState, hasFoundLyrics } from "./lyrics.js";
 import { MascotRigController } from "./mascot_rig.js";
 import { getSleepTimerBadgeText, isSleepTimerActive } from "./sleep_timer.js";
-import { state } from "../state.js";
-import { escapeHtml } from "../utils.js";
+import { IS_TAURI, state } from "../state.js";
+import { escapeHtml, toast } from "../utils.js";
 
 export const MASCOT_STORAGE_KEY = "playzi-mascot-enabled";
 export const MASCOT_MINIMIZED_STORAGE_KEY = "playzi-mascot-minimized";
@@ -22,7 +25,8 @@ export const MASCOT_MOODS = {
   hype: {
     id: "hype",
     label: "Vibing",
-    src: _mascotAsset("hype.jpg"),
+    src: _mascotAsset("music_playing.gif"),
+    gifSrc: _mascotAsset("music_playing.gif"),
     badge: "Vibing",
     caption: "¡Buen ritmo! Disfrutando la música.",
   },
@@ -58,6 +62,98 @@ export const MASCOT_MOODS = {
 
 let _syncTimer = null;
 let _watchRig = null;
+let _partyReaction = null;
+let _partyReactionTimeout = null;
+let _companionChannel = null;
+let _companionPushTimer = null;
+let _companionAliveUntil = 0;
+
+function _pushCompanionStateNow() {
+  if (!_companionChannel) return;
+  const m = resolveMascotState();
+  const cur = state.player.current;
+  const audio = getMascotAudioLevels();
+  try {
+    _companionChannel.postMessage({
+      type: "companion-sync",
+      mascot: {
+        mood: m.mood,
+        badge: m.badge,
+        caption: m.caption,
+        isPlaying: m.isPlaying,
+        hasSyncedLyric: m.hasSyncedLyric,
+        lyricText: m.lyricText,
+        nextLyricText: m.nextLyricText,
+        reactionEmoji: m.reactionEmoji || "",
+      },
+      track: cur ? { title: cur.title || "", channel: cur.channel || "" } : null,
+      audio,
+    });
+  } catch (_) {}
+}
+
+function _startCompanionPump() {
+  if (_companionPushTimer) return;
+  _companionPushTimer = setInterval(() => {
+    if (Date.now() > _companionAliveUntil) {
+      clearInterval(_companionPushTimer);
+      _companionPushTimer = null;
+      return;
+    }
+    _pushCompanionStateNow();
+  }, 66);
+}
+
+export function initCompanionBridge(onMediaAction) {
+  if (_companionChannel || typeof BroadcastChannel === "undefined") return;
+  try {
+    _companionChannel = new BroadcastChannel("playzi-companion");
+    _companionChannel.onmessage = (ev) => {
+      const msg = ev?.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "companion-hello" || msg.type === "companion-ping") {
+        _companionAliveUntil = Date.now() + 8000;
+        _pushCompanionStateNow();
+        _startCompanionPump();
+      } else if (msg.type === "companion-bye") {
+        _companionAliveUntil = 0;
+        if (_companionPushTimer) {
+          clearInterval(_companionPushTimer);
+          _companionPushTimer = null;
+        }
+      } else if (msg.type === "companion-action") {
+        if (msg.action === "react") {
+          triggerMascotReaction(1.7);
+        } else if (typeof onMediaAction === "function") {
+          onMediaAction(msg.action);
+        }
+      }
+    };
+    window.addEventListener("playzi-lyric-change", () => {
+      if (Date.now() <= _companionAliveUntil) _pushCompanionStateNow();
+    });
+  } catch (_) {}
+}
+
+export async function toggleCompanionWindow(show = null) {
+  if (!IS_TAURI || !window.__TAURI__?.core?.invoke) {
+    toast("La Compañera flotante solo está disponible en la app de escritorio");
+    return false;
+  }
+  try {
+    const res = await window.__TAURI__.core.invoke("toggle_companion_window", { show });
+    const active = Boolean(res?.active);
+    if (active) {
+      _companionAliveUntil = Date.now() + 8000;
+      _startCompanionPump();
+      _pushCompanionStateNow();
+    }
+    return active;
+  } catch (err) {
+    toast(err?.message || "No se pudo abrir la Compañera flotante", "err");
+    return false;
+  }
+}
 
 export function isMascotEnabled() {
   return state.mascotEnabled !== false;
@@ -95,6 +191,24 @@ export function setMascotEnabled(enabled) {
   }
 }
 
+const _MUSIC_CHANNEL_RE = /(?:\s-\s*topic$|\bvevo\b)/i;
+const _MUSIC_TITLE_RE =
+  /(?:\b(?:official\s+(?:music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|official\s+mv|music\s+video|lyric\s+video|video\s+oficial|videoclip(?:\s+oficial)?|video\s+musical|m\/v|ft\.|feat\.)\b|[(\[]\s*(?:mv|m\/v|official\s*(?:music\s*)?video|official\s*audio|audio|lyrics?|letra|visualizer|acoustic|remix|ost)\s*[)\]])/i;
+
+function _isCurrentTrackSong() {
+  if (state.player.sourceContext === "music" || state.player.audioOnly) return true;
+  const item = state.player.current;
+  if (!item) return false;
+  if (item.source === "music" || String(item.url || "").includes("music.youtube.com")) return true;
+  if (String(item.category || "").trim().toLowerCase() === "music") return true;
+  if (hasFoundLyrics()) return true;
+  const channel = String(item.channel || "").trim();
+  if (channel && _MUSIC_CHANNEL_RE.test(channel)) return true;
+  const title = String(item.title || "").trim();
+  if (title && _MUSIC_TITLE_RE.test(title)) return true;
+  return false;
+}
+
 function _isCurrentlyPaused() {
   if (state.player.sourceContext === "music" || state.player.audioOnly) {
     const audio = document.querySelector("#view-watch audio");
@@ -107,9 +221,31 @@ function _isCurrentlyPaused() {
 }
 
 export function resolveMascotState() {
+  const lyric = getActiveLyricState();
+  const baseLyric = {
+    hasSyncedLyric: Boolean(lyric.synced),
+    lyricText: lyric.text || "",
+    nextLyricText: lyric.nextText || "",
+  };
+
+  if (_partyReaction && Date.now() < _partyReaction.until) {
+    const moodKey = MASCOT_MOODS[_partyReaction.mood] ? _partyReaction.mood : "party";
+    const base = MASCOT_MOODS[moodKey];
+    return {
+      ...baseLyric,
+      mood: base.id,
+      src: base.src,
+      badge: `${_partyReaction.emoji} ${_partyReaction.fromName || "Party"}`,
+      caption: `${_partyReaction.fromName || "Alguien"} reaccionó ${_partyReaction.emoji}`,
+      isPlaying: !_isCurrentlyPaused(),
+      reactionEmoji: _partyReaction.emoji,
+    };
+  }
+
   if (state.player.loading || state.player.buffering) {
     const base = MASCOT_MOODS.loading;
     return {
+      ...baseLyric,
       mood: base.id,
       src: base.src,
       badge: state.player.buffering ? "Búfer" : base.badge,
@@ -122,6 +258,7 @@ export function resolveMascotState() {
     const base = MASCOT_MOODS.party;
     const count = Array.isArray(state.party.participants) ? state.party.participants.length : 0;
     return {
+      ...baseLyric,
       mood: base.id,
       src: base.src,
       badge: count > 0 ? `Party · ${count}` : base.badge,
@@ -136,6 +273,7 @@ export function resolveMascotState() {
     const base = MASCOT_MOODS.sleep;
     const remaining = getSleepTimerBadgeText();
     return {
+      ...baseLyric,
       mood: base.id,
       src: base.src,
       badge: remaining ? `Sleep · ${remaining}` : base.badge,
@@ -147,6 +285,7 @@ export function resolveMascotState() {
   if (state.offlineMode) {
     const base = MASCOT_MOODS.sleep;
     return {
+      ...baseLyric,
       mood: base.id,
       src: base.src,
       badge: "Offline",
@@ -159,6 +298,7 @@ export function resolveMascotState() {
   if (paused) {
     const base = MASCOT_MOODS.confused;
     return {
+      ...baseLyric,
       mood: base.id,
       src: base.src,
       badge: base.badge,
@@ -170,6 +310,7 @@ export function resolveMascotState() {
   if (isEqEnabled()) {
     const base = MASCOT_MOODS.dj;
     return {
+      ...baseLyric,
       mood: base.id,
       src: base.src,
       badge: base.badge,
@@ -178,25 +319,51 @@ export function resolveMascotState() {
     };
   }
 
-  const isMusic = state.player.sourceContext === "music" || state.player.audioOnly;
-  const base = isMusic ? MASCOT_MOODS.hype : MASCOT_MOODS.dj;
+  const isSong = _isCurrentTrackSong();
+  const base = isSong ? MASCOT_MOODS.hype : MASCOT_MOODS.dj;
   return {
+    ...baseLyric,
     mood: base.id,
     src: base.src,
-    badge: isMusic ? base.badge : "En reproducción",
-    caption: isMusic ? base.caption : "Disfrutando el video contigo.",
+    gifSrc: base.gifSrc || "",
+    badge: isSong ? base.badge : "En reproducción",
+    caption: isSong ? base.caption : "Disfrutando el video contigo.",
     isPlaying: true,
   };
 }
 
-export function triggerMascotReaction() {
-  _watchRig?.triggerReaction(1.7);
+export function triggerMascotReaction(duration = 1.7) {
+  _watchRig?.triggerReaction(duration);
 }
 
-function _mountWatchRig() {
+export function handlePartyReaction(payload) {
+  if (!payload) return;
+  const emoji = String(payload.emoji || "🔥").slice(0, 8);
+  const fromName = String(payload.fromName || "Amigo").slice(0, 28);
+  const mood = String(payload.mood || "party");
+  _partyReaction = { emoji, fromName, mood, until: Date.now() + 3400 };
+  if (_partyReactionTimeout) clearTimeout(_partyReactionTimeout);
+  _partyReactionTimeout = setTimeout(() => {
+    _partyReaction = null;
+    updateMascotWidgets();
+  }, 3500);
+  triggerMascotReaction(2.2);
+  updateMascotWidgets();
+}
+
+export async function sendPartyReaction(emoji, mood = "party") {
+  if (!state.party?.active) return;
+  try {
+    await api.post("/api/party/reaction", { emoji, mood });
+  } catch (err) {
+    toast(err?.message || "No se pudo enviar la reacción", "err");
+  }
+}
+
+function _mountWatchRig(useGif = false) {
   const canvas = document.getElementById("watchMascotCanvas");
   const isPip = document.body.classList.contains("pip-mode");
-  if (!canvas || !isMascotEnabled() || isMascotMinimized() || isPip) {
+  if (!canvas || useGif || !isMascotEnabled() || isMascotMinimized() || isPip) {
     if (_watchRig) {
       _watchRig.stop();
       _watchRig = null;
@@ -212,22 +379,40 @@ function _mountWatchRig() {
 export function watchMascotCardHtml() {
   const m = resolveMascotState();
   const minimized = isMascotMinimized();
+  const hasGif = Boolean(m.gifSrc);
+  const partyActive = Boolean(state.party?.active);
+  const companionBtn = IS_TAURI
+    ? `<button type="button" class="watch-mascot-min-btn" data-companion-toggle="1" title="Abrir/ocultar Compañera flotante en escritorio" aria-label="Compañera flotante">⧉</button>`
+    : "";
+  const reactionBar = partyActive
+    ? `<div class="watch-mascot-reactions" role="group" aria-label="Reacciones Party">
+        <button type="button" class="mascot-react-pill" data-party-reaction="🔥" data-party-mood="hype" title="¡Fuego!">🔥</button>
+        <button type="button" class="mascot-react-pill" data-party-reaction="🎉" data-party-mood="party" title="¡Fiesta!">🎉</button>
+        <button type="button" class="mascot-react-pill" data-party-reaction="🎧" data-party-mood="dj" title="DJ">🎧</button>
+        <button type="button" class="mascot-react-pill" data-party-reaction="😴" data-party-mood="sleep" title="Chill">😴</button>
+      </div>`
+    : "";
   return `
-    <div class="watch-mascot-card${m.isPlaying ? " is-playing" : ""}${minimized ? " is-minimized" : ""}" id="watchMascotCard" data-mood="${escapeHtml(m.mood)}">
+    <div class="watch-mascot-card${m.isPlaying ? " is-playing" : ""}${minimized ? " is-minimized" : ""}${hasGif ? " has-gif" : ""}" id="watchMascotCard" data-mood="${escapeHtml(m.mood)}">
       <div class="watch-mascot-hdr">
         <div class="watch-mascot-hdr-main">
           <span class="watch-mascot-name">Compañera</span>
           <span class="watch-mascot-badge" id="watchMascotBadge">${escapeHtml(m.badge)}</span>
         </div>
-        <button type="button" class="watch-mascot-min-btn" id="watchMascotMinBtn" data-mascot-minimize="1" aria-expanded="${minimized ? "false" : "true"}" title="${minimized ? "Mostrar compañera" : "Minimizar compañera"}">
-          <span class="watch-mascot-min-chevron" aria-hidden="true">▾</span>
-        </button>
+        <div style="display:flex;align-items:center;gap:4px">
+          ${companionBtn}
+          <button type="button" class="watch-mascot-min-btn" id="watchMascotMinBtn" data-mascot-minimize="1" aria-expanded="${minimized ? "false" : "true"}" title="${minimized ? "Mostrar compañera" : "Minimizar compañera"}">
+            <span class="watch-mascot-min-chevron" aria-hidden="true">▾</span>
+          </button>
+        </div>
       </div>
       <div class="watch-mascot-collapsible">
         <div class="watch-mascot-stage" data-mascot-react="1" title="Haz clic para interactuar con tu compañera">
           <canvas id="watchMascotCanvas" class="watch-mascot-canvas" aria-label="Compañera Playzi 2D"></canvas>
+          <img id="watchMascotGif" class="watch-mascot-gif" src="${hasGif ? escapeHtml(m.gifSrc) : ""}" alt="Compañera Playzi escuchando música">
           <span class="watch-mascot-eq" aria-hidden="true"><span></span><span></span><span></span></span>
         </div>
+        ${reactionBar}
         <div class="watch-mascot-caption" id="watchMascotCaption">${escapeHtml(m.caption)}</div>
       </div>
     </div>
@@ -250,15 +435,21 @@ export function updateMascotWidgets() {
 
   const card = document.getElementById("watchMascotCard");
   if (card) {
+    const hasGif = Boolean(m.gifSrc);
     card.dataset.mood = m.mood;
     card.classList.toggle("is-playing", m.isPlaying);
     card.classList.toggle("is-minimized", minimized);
+    card.classList.toggle("has-gif", hasGif);
     const minBtn = document.getElementById("watchMascotMinBtn");
     if (minBtn) {
       minBtn.setAttribute("aria-expanded", minimized ? "false" : "true");
       minBtn.title = minimized ? "Mostrar compañera" : "Minimizar compañera";
     }
-    _mountWatchRig();
+    const gifImg = document.getElementById("watchMascotGif");
+    if (gifImg && hasGif && gifImg.getAttribute("src") !== m.gifSrc) {
+      gifImg.setAttribute("src", m.gifSrc);
+    }
+    _mountWatchRig(hasGif);
     const badge = document.getElementById("watchMascotBadge");
     if (badge && badge.textContent !== m.badge) badge.textContent = m.badge;
     const caption = document.getElementById("watchMascotCaption");

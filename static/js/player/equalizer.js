@@ -1,6 +1,21 @@
 import { api } from "../api.js";
 import { $, state } from "../state.js";
 import { escapeHtml, toast } from "../utils.js";
+import { getActiveMediaElements } from "./audio.js";
+import {
+  SPEED_PRESETS,
+  getDspState,
+  isDspActive,
+  resetDsp,
+  setGaplessEnabled,
+  setKaraokeEnabled,
+  setKaraokeStrength,
+  setPlaybackRate,
+  setPreservesPitch,
+  setReverbWet,
+  setSkipSilenceEnabled,
+  setSpeedPreset,
+} from "./dsp.js";
 
 const _EQ_STORAGE_KEY = "playzi-eq-v1";
 
@@ -107,9 +122,20 @@ export function applyEqToAllGraphs() {
       }
     });
   }
+  const active = _eqState.enabled || isDspActive();
   document.querySelectorAll("[data-eq-open]").forEach((btn) => {
-    btn.classList.toggle("btn-player-ctrl-on", _eqState.enabled);
-    btn.setAttribute("aria-pressed", _eqState.enabled ? "true" : "false");
+    btn.classList.toggle("btn-player-ctrl-on", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("playzi-dsp-change", () => {
+    const active = _eqState.enabled || isDspActive();
+    document.querySelectorAll("[data-eq-open]").forEach((btn) => {
+      btn.classList.toggle("btn-player-ctrl-on", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
   });
 }
 
@@ -149,25 +175,31 @@ export function openEqualizerModal() {
     : (Number.isFinite(Number(curDb)) ? `Activa (${Number(curDb) > 0 ? "-" : "+"}${Math.abs(Number(curDb)).toFixed(1)} dB ref.)` : "Activa (-14 LUFS)");
 
   const renderInner = () => {
+    const dsp = getDspState();
+    const partyActive = Boolean(state.party?.active);
     const presetOptions = Object.entries(EQ_PRESETS)
       .map(([k, v]) => `<option value="${k}" ${_eqState.preset === k ? "selected" : ""}>${escapeHtml(v.label)}</option>`)
       .join("") + `<option value="custom" ${_eqState.preset === "custom" ? "selected" : ""}>Personalizado</option>`;
 
+    const speedPresetBtns = Object.entries(SPEED_PRESETS)
+      .map(([k, v]) => `<button type="button" class="btn btn-sm ${dsp.speedPreset === k ? "btn-primary" : "btn-ghost"}" data-dsp-preset="${k}">${escapeHtml(v.label)}</button>`)
+      .join("");
+
     return `
       <div class="modal-backdrop" id="eqModal">
-        <div class="modal" style="max-width:620px">
+        <div class="modal" style="max-width:650px;max-height:90vh;overflow-y:auto">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
-            <h3 style="margin:0">Audio avanzado y Ecualizador</h3>
+            <h3 style="margin:0">Audio Pro, DSP y Ecualizador</h3>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
               <input type="checkbox" id="eqEnabledToggle" ${_eqState.enabled ? "checked" : ""}>
               <span>Activar EQ</span>
             </label>
           </div>
 
-          <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap">
-            <label style="font-size:13px;color:var(--tx2)">Preset:</label>
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap">
+            <label style="font-size:13px;color:var(--tx2)">Preset EQ:</label>
             <select class="form-input" id="eqPresetSelect" style="width:auto;min-width:170px">${presetOptions}</select>
-            <button class="btn btn-ghost btn-sm" type="button" id="eqResetBtn">Restablecer</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="eqResetBtn">Restablecer EQ</button>
           </div>
 
           <div class="eq-bands-grid">
@@ -180,16 +212,79 @@ export function openEqualizerModal() {
             `).join("")}
           </div>
 
-          <div class="eq-extra-box">
+          <div class="eq-extra-box" style="margin-top:14px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+              <div style="font-weight:700;font-size:13.5px">Efectos DSP en tiempo real</div>
+              <button class="btn btn-ghost btn-sm" type="button" id="dspResetBtn">Reset DSP</button>
+            </div>
+
             <div class="eq-extra-row">
               <div>
-                <div style="font-weight:600;font-size:13px">Crossfade entre canciones (Música)</div>
-                <div class="meta">Transición suave al final de cada pista (0 = desactivado).</div>
+                <div style="font-weight:600;font-size:13px">Modo Karaoke (Cancelación Vocal Mid/Side)</div>
+                <div class="meta">Atenúa voces centrales preservando los bajos (&lt; 180 Hz).</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <input type="range" id="dspKaraokeStrength" min="0" max="100" step="5" value="${Math.round(dsp.karaokeStrength * 100)}" style="width:96px" aria-label="Intensidad Karaoke">
+                <span id="dspKaraokeVal" class="meta" style="min-width:36px;text-align:right">${Math.round(dsp.karaokeStrength * 100)}%</span>
+                <input type="checkbox" id="dspKaraokeToggle" ${dsp.karaokeEnabled ? "checked" : ""} aria-label="Activar Modo Karaoke">
+              </div>
+            </div>
+
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                <div style="font-weight:600;font-size:13px">Nightcore / Slowed + Reverb</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap" id="dspPresetRow">${speedPresetBtns}</div>
+              </div>
+              ${partyActive ? `<div class="meta" style="color:var(--warn,#f59e0b);margin-bottom:8px">Velocidad y Skip Silence se pausan automáticamente durante Watch Party.</div>` : ""}
+
+              <div class="eq-extra-row" style="margin-top:6px">
+                <div class="meta">Velocidad de reproducción</div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <input type="range" id="dspRateRange" min="0.6" max="1.5" step="0.05" value="${dsp.playbackRate}" style="width:120px" ${partyActive ? "disabled" : ""}>
+                  <span id="dspRateVal" class="meta" style="min-width:42px;text-align:right">${dsp.playbackRate.toFixed(2)}x</span>
+                </div>
+              </div>
+
+              <div class="eq-extra-row" style="margin-top:6px">
+                <div class="meta">Reverb estéreo (Convolver)</div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <input type="range" id="dspReverbRange" min="0" max="60" step="2" value="${Math.round(dsp.reverbWet * 100)}" style="width:120px">
+                  <span id="dspReverbVal" class="meta" style="min-width:42px;text-align:right">${Math.round(dsp.reverbWet * 100)}%</span>
+                </div>
+              </div>
+
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--tx2);margin-top:8px;cursor:pointer">
+                <input type="checkbox" id="dspPitchToggle" ${dsp.preservesPitch ? "checked" : ""} ${partyActive ? "disabled" : ""}>
+                <span>Mantener tono original (desactívalo para efecto vinilo / Nightcore / Slowed real)</span>
+              </label>
+            </div>
+
+            <div class="eq-extra-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+              <div>
+                <div style="font-weight:600;font-size:13px">Skip Silence inteligente</div>
+                <div class="meta">Acelera silencios largos (&lt; -45 dB por &gt; 1.2s) a 3.0x automáticamente.</div>
+              </div>
+              <input type="checkbox" id="dspSkipSilenceToggle" ${dsp.skipSilence ? "checked" : ""} ${partyActive ? "disabled" : ""} aria-label="Activar Skip Silence">
+            </div>
+          </div>
+
+          <div class="eq-extra-box" style="margin-top:12px">
+            <div class="eq-extra-row">
+              <div>
+                <div style="font-weight:600;font-size:13px">Crossfade Dual-Deck (Música)</div>
+                <div class="meta">Mezcla equal-power sin cortes entre pistas (0 = modo Gapless).</div>
               </div>
               <div style="display:flex;align-items:center;gap:8px">
                 <input type="range" id="eqCrossfadeRange" min="0" max="12" step="1" value="${crossfade}" style="width:110px">
                 <span id="eqCrossfadeVal" class="meta" style="min-width:34px;text-align:right">${crossfade}s</span>
               </div>
+            </div>
+            <div class="eq-extra-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+              <div>
+                <div style="font-weight:600;font-size:13px">Reproducción Gapless</div>
+                <div class="meta">Precarga la siguiente pista en el segundo deck para eliminar pausas cuando Crossfade es 0s.</div>
+              </div>
+              <input type="checkbox" id="dspGaplessToggle" ${dsp.gaplessEnabled ? "checked" : ""} aria-label="Activar Gapless">
             </div>
             <div class="eq-extra-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
               <div>
@@ -263,10 +358,77 @@ export function openEqualizerModal() {
       try {
         const updated = await api.post("/api/config", { crossfadeSecs: secs });
         state.config = updated;
-        toast(secs > 0 ? `Crossfade ajustado a ${secs}s.` : "Crossfade desactivado.");
+        toast(secs > 0 ? `Crossfade Dual-Deck ajustado a ${secs}s.` : "Crossfade desactivado (Gapless activo).");
       } catch (err) {
         toast(err.message);
       }
     });
   }
+
+  // --- Fase 1 DSP controls ---
+  const syncDspUi = () => {
+    const d = getDspState();
+    const kToggle = $("#dspKaraokeToggle");
+    const kRange = $("#dspKaraokeStrength");
+    const kVal = $("#dspKaraokeVal");
+    const rRange = $("#dspRateRange");
+    const rVal = $("#dspRateVal");
+    const revRange = $("#dspReverbRange");
+    const revVal = $("#dspReverbVal");
+    const pToggle = $("#dspPitchToggle");
+    const sToggle = $("#dspSkipSilenceToggle");
+    if (kToggle) kToggle.checked = d.karaokeEnabled;
+    if (kRange) kRange.value = String(Math.round(d.karaokeStrength * 100));
+    if (kVal) kVal.textContent = `${Math.round(d.karaokeStrength * 100)}%`;
+    if (rRange) rRange.value = String(d.playbackRate);
+    if (rVal) rVal.textContent = `${d.playbackRate.toFixed(2)}x`;
+    if (revRange) revRange.value = String(Math.round(d.reverbWet * 100));
+    if (revVal) revVal.textContent = `${Math.round(d.reverbWet * 100)}%`;
+    if (pToggle) pToggle.checked = d.preservesPitch;
+    if (sToggle) sToggle.checked = d.skipSilence;
+    root.querySelectorAll("[data-dsp-preset]").forEach((btn) => {
+      const on = btn.dataset.dspPreset === d.speedPreset;
+      btn.classList.toggle("btn-primary", on);
+      btn.classList.toggle("btn-ghost", !on);
+    });
+  };
+
+  $("#dspKaraokeToggle")?.addEventListener("change", (ev) => {
+    setKaraokeEnabled(ev.target.checked, getActiveMediaElements());
+    syncDspUi();
+  });
+  $("#dspKaraokeStrength")?.addEventListener("input", (ev) => {
+    setKaraokeStrength(Number(ev.target.value) / 100, getActiveMediaElements());
+    syncDspUi();
+  });
+  $("#dspRateRange")?.addEventListener("input", (ev) => {
+    setPlaybackRate(Number(ev.target.value), getActiveMediaElements());
+    syncDspUi();
+  });
+  $("#dspReverbRange")?.addEventListener("input", (ev) => {
+    setReverbWet(Number(ev.target.value) / 100, getActiveMediaElements());
+    syncDspUi();
+  });
+  $("#dspPitchToggle")?.addEventListener("change", (ev) => {
+    setPreservesPitch(ev.target.checked, getActiveMediaElements());
+    syncDspUi();
+  });
+  $("#dspSkipSilenceToggle")?.addEventListener("change", (ev) => {
+    setSkipSilenceEnabled(ev.target.checked, getActiveMediaElements());
+    syncDspUi();
+  });
+  $("#dspGaplessToggle")?.addEventListener("change", (ev) => {
+    setGaplessEnabled(ev.target.checked);
+  });
+  $("#dspResetBtn")?.addEventListener("click", () => {
+    resetDsp(getActiveMediaElements());
+    syncDspUi();
+    toast("Efectos DSP restablecidos.");
+  });
+  root.querySelectorAll("[data-dsp-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setSpeedPreset(btn.dataset.dspPreset, getActiveMediaElements());
+      syncDspUi();
+    });
+  });
 }

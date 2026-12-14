@@ -28,6 +28,7 @@ pub async fn dispatch_api_request(
                 serde_json::from_value(body).map_err(|e| format!("Invalid config payload: {e}"))?;
             let updated = runtime.config.update(patch).map_err(|e| e.to_string())?;
             runtime.discord.refresh_config().await;
+            runtime.local_server.sync_with_config().await;
             return serde_json::to_value(updated).map_err(|e| e.to_string());
         }
         ("GET", "/api/storage/stats") => {
@@ -49,7 +50,14 @@ pub async fn dispatch_api_request(
             let title = query.get("title").map(String::as_str).unwrap_or("");
             let artist = query.get("artist").map(String::as_str).unwrap_or("");
             let duration = query.get("duration").and_then(|s| s.parse::<f64>().ok());
-            let res = runtime.lyrics.fetch_lyrics(title, artist, duration).await;
+            let offline_only = matches!(
+                query.get("offline").map(String::as_str),
+                Some("1" | "true" | "yes")
+            );
+            let res = runtime
+                .lyrics
+                .fetch_lyrics_with_options(title, artist, duration, offline_only)
+                .await;
             return serde_json::to_value(res).map_err(|e| e.to_string());
         }
 
@@ -65,6 +73,10 @@ pub async fn dispatch_api_request(
         RouteDispatch::Unmatched(b) => b,
     };
     let body = match routes_realtime::dispatch_realtime_routes(runtime, &method, &path, &query, body).await? {
+        RouteDispatch::Matched(val) => return Ok(val),
+        RouteDispatch::Unmatched(b) => b,
+    };
+    let body = match routes_phase4::dispatch_phase4_routes(runtime, &method, &path, &query, body).await? {
         RouteDispatch::Matched(val) => return Ok(val),
         RouteDispatch::Unmatched(b) => b,
     };
@@ -242,6 +254,25 @@ async fn dispatch_dynamic_routes(
                         .unwrap_or_default();
                     reorder_items(&runtime.state, pl_id, &urls).map_err(|e| e.to_string())?;
                     return Ok(json!({ "ok": true }));
+                }
+                ("POST", "offline-sync") => {
+                    let enabled = body
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let updated = set_playlist_offline_sync(&runtime.state, pl_id, enabled)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "Playlist no encontrada".to_string())?;
+                    let sync_res = if enabled {
+                        routes_phase4::sync_offline_playlist(runtime, pl_id).ok()
+                    } else {
+                        None
+                    };
+                    return Ok(json!({
+                        "ok": true,
+                        "playlist": updated,
+                        "sync": sync_res,
+                    }));
                 }
                 _ => {}
             }

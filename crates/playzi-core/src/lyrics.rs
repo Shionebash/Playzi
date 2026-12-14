@@ -71,6 +71,17 @@ impl LyricsClient {
         raw_artist: &str,
         duration_secs: Option<f64>,
     ) -> LyricsResult {
+        self.fetch_lyrics_with_options(raw_title, raw_artist, duration_secs, false)
+            .await
+    }
+
+    pub async fn fetch_lyrics_with_options(
+        &self,
+        raw_title: &str,
+        raw_artist: &str,
+        duration_secs: Option<f64>,
+        offline_only: bool,
+    ) -> LyricsResult {
         let (clean_artist, clean_title) = clean_track_query(raw_title, raw_artist);
         if clean_title.is_empty() {
             return LyricsResult::not_found();
@@ -79,6 +90,9 @@ impl LyricsClient {
         let cache_key = cache_key_for(&clean_artist, &clean_title);
         if let Some(hit) = self.read_cache(&cache_key) {
             return hit;
+        }
+        if offline_only {
+            return LyricsResult::not_found();
         }
 
         // 1) Try exact /api/get when artist & title are available
@@ -376,5 +390,39 @@ mod tests {
         assert!((lines[1].time_secs - 12.5).abs() < 0.001);
         assert_eq!(lines[1].text, "Line one");
         assert!((lines[2].time_secs - 65.25).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn offline_only_reads_disk_cache_without_network() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = LyricsClient::new(dir.path());
+        let (artist, title) = clean_track_query("Instant Crush", "Daft Punk");
+        let key = cache_key_for(&artist, &title);
+        let cached = LyricsResult {
+            found: true,
+            synced: true,
+            lines: vec![LyricLine {
+                time_secs: 1.5,
+                text: "I didn't want to be the one to forget".to_string(),
+            }],
+            plain_lyrics: None,
+            track_name: title.clone(),
+            artist_name: artist.clone(),
+            source: "lrclib".to_string(),
+        };
+        client.write_cache(&key, &cached);
+
+        // Fresh client with empty memory cache must read from disk offline.
+        let fresh = LyricsClient::new(dir.path());
+        let hit = fresh
+            .fetch_lyrics_with_options("Instant Crush", "Daft Punk", None, true)
+            .await;
+        assert!(hit.found);
+        assert_eq!(hit.lines.len(), 1);
+
+        let miss = fresh
+            .fetch_lyrics_with_options("Uncached Track", "Unknown Artist", None, true)
+            .await;
+        assert!(!miss.found);
     }
 }

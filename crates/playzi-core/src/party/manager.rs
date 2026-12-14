@@ -1099,6 +1099,41 @@ impl PartyManager {
                 });
                 true
             }
+            ClientMessage::Reaction { emoji, mood } => {
+                let clean_emoji: String = emoji.trim().chars().take(8).collect();
+                if clean_emoji.is_empty() {
+                    return true;
+                }
+                let clean_mood = match mood.trim() {
+                    "hype" | "party" | "sleep" | "dj" => mood.trim().to_string(),
+                    _ => "party".to_string(),
+                };
+                let mode = self.inner.mode.read().await;
+                if let SessionMode::Host(host) = &*mode
+                    && let Some(uid) = registered_user_id.as_deref()
+                    && let Some(sender) = host.clients.get(uid)
+                {
+                    let from_user_id = sender.user.user_id.clone();
+                    let from_name = sender.user.display_name.clone();
+                    let msg = ServerMessage::Reaction {
+                        from_user_id: from_user_id.clone(),
+                        from_name: from_name.clone(),
+                        emoji: clean_emoji.clone(),
+                        mood: clean_mood.clone(),
+                    };
+                    for client in host.clients.values() {
+                        let _ = client.tx.send(msg.clone());
+                    }
+                    drop(mode);
+                    let _ = self.inner.events_tx.send(PartyEvent::Reaction {
+                        from_user_id,
+                        from_name,
+                        emoji: clean_emoji,
+                        mood: clean_mood,
+                    });
+                }
+                true
+            }
         }
     }
 
@@ -1378,6 +1413,21 @@ impl PartyManager {
                                                 return;
                                             }
                                             ServerMessage::Pong { .. } => {}
+                                            ServerMessage::Reaction {
+                                                from_user_id,
+                                                from_name,
+                                                emoji,
+                                                mood,
+                                            } => {
+                                                let _ = manager.inner.events_tx.send(
+                                                    PartyEvent::Reaction {
+                                                        from_user_id,
+                                                        from_name,
+                                                        emoji,
+                                                        mood,
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1538,6 +1588,21 @@ impl PartyManager {
                                             break;
                                         }
                                         ServerMessage::Pong { .. } => {}
+                                        ServerMessage::Reaction {
+                                            from_user_id,
+                                            from_name,
+                                            emoji,
+                                            mood,
+                                        } => {
+                                            let _ = manager.inner.events_tx.send(
+                                                PartyEvent::Reaction {
+                                                    from_user_id,
+                                                    from_name,
+                                                    emoji,
+                                                    mood,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1835,5 +1900,53 @@ impl PartyManager {
         drop(mode);
         self.emit_snapshot(snap.clone());
         Ok(snap)
+    }
+
+    pub async fn send_reaction(&self, emoji: String, mood: String) -> Result<()> {
+        let clean_emoji: String = emoji.trim().chars().take(8).collect();
+        if clean_emoji.is_empty() {
+            return Err(CoreError::Validation("Reacción vacía".to_string()));
+        }
+        let clean_mood = match mood.trim() {
+            "hype" | "party" | "sleep" | "dj" => mood.trim().to_string(),
+            _ => "party".to_string(),
+        };
+        let mode = self.inner.mode.read().await;
+        match &*mode {
+            SessionMode::Host(host) => {
+                let from_user_id = host.host_user.user_id.clone();
+                let from_name = host.host_user.display_name.clone();
+                let msg = ServerMessage::Reaction {
+                    from_user_id: from_user_id.clone(),
+                    from_name: from_name.clone(),
+                    emoji: clean_emoji.clone(),
+                    mood: clean_mood.clone(),
+                };
+                for client in host.clients.values() {
+                    let _ = client.tx.send(msg.clone());
+                }
+                drop(mode);
+                let _ = self.inner.events_tx.send(PartyEvent::Reaction {
+                    from_user_id,
+                    from_name,
+                    emoji: clean_emoji,
+                    mood: clean_mood,
+                });
+                Ok(())
+            }
+            SessionMode::Guest(guest) => {
+                guest
+                    .outbound_tx
+                    .send(ClientMessage::Reaction {
+                        emoji: clean_emoji,
+                        mood: clean_mood,
+                    })
+                    .map_err(|_| CoreError::Validation("Sin conexión con la sala Party".to_string()))?;
+                Ok(())
+            }
+            SessionMode::Idle => Err(CoreError::Validation(
+                "No estás en una sesión Party activa".to_string(),
+            )),
+        }
     }
 }

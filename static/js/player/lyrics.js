@@ -16,6 +16,40 @@ export function clearLyrics() {
   _lyrics.data = null;
   _lyrics.activeIdx = -1;
   renderLyricsPanel();
+  _notifyLyricChange();
+}
+
+export function hasFoundLyrics() {
+  return Boolean(_lyrics.data?.found);
+}
+
+export function getActiveLyricState() {
+  const d = _lyrics.data;
+  if (!d || !d.found || !d.synced || !Array.isArray(d.lines) || !d.lines.length) {
+    return {
+      found: Boolean(d?.found),
+      synced: false,
+      activeIdx: -1,
+      text: "",
+      nextText: "",
+    };
+  }
+  const idx = _lyrics.activeIdx;
+  const current = idx >= 0 && idx < d.lines.length ? String(d.lines[idx]?.text || "") : "";
+  const next = idx + 1 >= 0 && idx + 1 < d.lines.length ? String(d.lines[idx + 1]?.text || "") : "";
+  return {
+    found: true,
+    synced: true,
+    activeIdx: idx,
+    text: current,
+    nextText: next,
+  };
+}
+
+function _notifyLyricChange() {
+  try {
+    window.dispatchEvent(new CustomEvent("playzi-lyric-change", { detail: getActiveLyricState() }));
+  } catch (_) {}
 }
 
 export async function loadLyricsForItem(item, durationSecs = null) {
@@ -36,18 +70,13 @@ export async function loadLyricsForItem(item, durationSecs = null) {
   _lyrics.activeIdx = -1;
   renderLyricsPanel();
 
-  if (state.offlineMode) {
-    _lyrics.loading = false;
-    renderLyricsPanel();
-    return;
-  }
-
   try {
     const durParam = Number.isFinite(Number(durationSecs)) && Number(durationSecs) > 0
       ? `&duration=${encodeURIComponent(Math.round(Number(durationSecs)))}`
       : "";
+    const offlineParam = state.offlineMode ? "&offline=1" : "";
     const data = await api.get(
-      `/api/lyrics?title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}${durParam}`
+      `/api/lyrics?title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}${durParam}${offlineParam}`
     );
     if (_lyrics.key !== key) return;
     _lyrics.data = data;
@@ -58,6 +87,7 @@ export async function loadLyricsForItem(item, durationSecs = null) {
     if (_lyrics.key === key) {
       _lyrics.loading = false;
       renderLyricsPanel();
+      _notifyLyricChange();
     }
   }
 }
@@ -110,6 +140,7 @@ export function syncLyricsTime(currentTime) {
   }
   if (idx === _lyrics.activeIdx) return;
   _lyrics.activeIdx = idx;
+  _notifyLyricChange();
 
   const list = $("#lyricsScrollList");
   if (!list) return;

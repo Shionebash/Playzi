@@ -348,6 +348,7 @@ async function resolveVideo(videoId, originalUrl, cookieFile) {
       id: basic.id || videoId,
       title: basic.title || originalUrl,
       channel: basic.author || basic.channel?.name || '',
+      category: basic.category || '',
       thumbnail,
       url: originalUrl,
       duration: Math.max(0, Math.floor(duration)),

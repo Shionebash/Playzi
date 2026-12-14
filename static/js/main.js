@@ -2,16 +2,20 @@ import { api } from "./api.js";
 import { loadAll } from "./auth.js";
 import { bindEvents, bindTauriEvents, scheduleNextPoll } from "./events.js";
 import { _refreshDiscordStatus, _refreshPartyStatus, _refreshSocialStatus } from "./party.js";
-import { openDeepLinkMedia, refreshNativePlayerStatus } from "./player/engine.js";
+import { openDeepLinkMedia, playTarget, refreshNativePlayerStatus } from "./player/engine.js";
 import { applyMascotPreference, startMascotSync } from "./player/mascot.js";
 import { IS_TAURI, state } from "./state.js";
 import { applySidebarState } from "./theme.js";
 import { renderConfig } from "./views/library.js";
+import { syncUpdateModal } from "./views/update_modal.js";
+import { setStatsPlayCallback, startPlayEventTracker } from "./views/stats.js";
 
 async function main() {
   applySidebarState();
   applyMascotPreference();
   startMascotSync();
+  setStatsPlayCallback((item) => playTarget(item.url, state.config?.defaultPlayer, item.title, item.thumbnail, item.channel));
+  startPlayEventTracker();
   bindEvents();
   await bindTauriEvents();
   if (IS_TAURI) {
@@ -22,6 +26,7 @@ async function main() {
     api.get("/api/update/status").then((st) => {
       state.updateStatus = st;
       if (state.view === "config") renderConfig();
+      syncUpdateModal(st);
     }).catch(() => {});
   }
   await loadAll();

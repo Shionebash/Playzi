@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use playzi_core::updater::{
-    CURRENT_VERSION, check_latest_release, configured_repo, download_release_asset,
+    CURRENT_VERSION, ReleaseInfo, check_latest_release, configured_repo, download_release_asset,
     launch_installer_and_relaunch, verify_asset_sha256,
 };
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,7 @@ impl Default for UpdateStatus {
 #[derive(Clone)]
 pub struct DesktopUpdater {
     state: Arc<RwLock<UpdateStatus>>,
+    pending_release: Arc<RwLock<Option<ReleaseInfo>>>,
     busy: Arc<AtomicBool>,
 }
 
@@ -64,6 +65,7 @@ impl DesktopUpdater {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(UpdateStatus::default())),
+            pending_release: Arc::new(RwLock::new(None)),
             busy: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -104,6 +106,29 @@ impl DesktopUpdater {
         result
     }
 
+    pub async fn install_update(&self, app: AppHandle) -> UpdateStatus {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return self.snapshot();
+        }
+
+        let cached = self
+            .pending_release
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+
+        let result = match cached {
+            Some(release) => self.download_and_install_release(&app, &release).await,
+            None => self.run_flow(&app, true, true).await,
+        };
+        self.busy.store(false, Ordering::SeqCst);
+        result
+    }
+
     async fn run_flow(
         &self,
         app: &AppHandle,
@@ -133,6 +158,9 @@ impl DesktopUpdater {
         };
 
         let Some(release) = check.release else {
+            if let Ok(mut guard) = self.pending_release.write() {
+                *guard = None;
+            }
             return self.set_and_emit(app, |s| {
                 s.status = "up-to-date".to_string();
                 s.latest_version = Some(CURRENT_VERSION.to_string());
@@ -141,6 +169,10 @@ impl DesktopUpdater {
                 s.manual = manual;
             });
         };
+
+        if let Ok(mut guard) = self.pending_release.write() {
+            *guard = Some(release.clone());
+        }
 
         let status = self.set_and_emit(app, |s| {
             s.status = "available".to_string();
@@ -159,11 +191,26 @@ impl DesktopUpdater {
             return status;
         }
 
+        self.download_and_install_release(app, &release).await
+    }
+
+    async fn download_and_install_release(
+        &self,
+        app: &AppHandle,
+        release: &ReleaseInfo,
+    ) -> UpdateStatus {
         self.set_and_emit(app, |s| {
             s.status = "downloading".to_string();
+            s.latest_version = Some(release.version.clone());
+            s.release_name = Some(release.name.clone());
+            s.release_notes = Some(release.body.clone());
+            s.release_url = Some(release.html_url.clone());
+            s.asset_name = Some(release.asset_name.clone());
             s.progress = 0.0;
             s.downloaded_bytes = 0;
             s.total_bytes = release.asset_size;
+            s.error = None;
+            s.manual = true;
         });
 
         let mut last_emit = Instant::now();
@@ -220,7 +267,7 @@ impl DesktopUpdater {
         // Give the frontend a brief moment to show the installing notice before exiting
         let app_exit = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
             app_exit.exit(0);
         });
 

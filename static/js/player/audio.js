@@ -1,6 +1,19 @@
-import { _logWebPlayer } from "../api.js";
+import { _logWebPlayer, api, streamProxyUrl } from "../api.js";
 import { _onLocalMediaEvent, _partyCanPlayPause, _partyCanSeek } from "../party.js";
-import { _getAudioEl, loadWebPlayerItem } from "../player/engine.js";
+import {
+  _commitDualDeckTransition,
+  _getAudioEl,
+  _onTrackEnded,
+  _setActiveAudioDeck,
+  loadWebPlayerItem,
+} from "../player/engine.js";
+import {
+  applyPlaybackRateToMedia,
+  createDspChain,
+  getDspState,
+  startSkipSilenceMonitor,
+  stopSkipSilenceMonitor,
+} from "../player/dsp.js";
 import { createEqFilterChain } from "../player/equalizer.js";
 import { syncLyricsTime } from "../player/lyrics.js";
 import { _maybePrefetchNextItem } from "../player/prefetch.js";
@@ -93,14 +106,21 @@ export function _getVideoMediaEl(player, fallbackEl = null) {
   return rawEl && rawEl.tagName === "VIDEO" ? rawEl : null;
 }
 
-function _ensureMediaAudioGraph(mediaEl) {
-  if (!mediaEl || (mediaEl.tagName !== "VIDEO" && mediaEl.tagName !== "AUDIO")) return null;
-  if (_mediaAudioGraphs.has(mediaEl)) return _mediaAudioGraphs.get(mediaEl);
+let _musicMaster = null;
+let _standbyMeta = null;
+let _fadingOutTimer = null;
+let _fadingOutEl = null;
+
+function _ensureMusicMasterBus() {
+  if (_musicMaster && _musicMaster.ctx && _musicMaster.ctx.state !== "closed") {
+    return _musicMaster;
+  }
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtx) return null;
   try {
     const ctx = new AudioCtx();
-    const source = ctx.createMediaElementSource(mediaEl);
+    const mixBus = ctx.createGain();
+    const dsp = createDspChain(ctx);
     const eq = createEqFilterChain(ctx);
     const gain = ctx.createGain();
     let tail = gain;
@@ -122,10 +142,109 @@ function _ensureMediaAudioGraph(mediaEl) {
       analyser.smoothingTimeConstant = 0.72;
       tail.connect(analyser);
     }
-    source.connect(eq.input);
-    eq.output.connect(gain);
+    mixBus.connect(dsp.karaokeIn);
+    dsp.karaokeOut.connect(eq.input);
+    eq.output.connect(dsp.reverbIn);
+    dsp.reverbOut.connect(gain);
     tail.connect(ctx.destination);
-    const graph = { ctx, source, eq, gain, limiter, analyser, freqBins: analyser ? new Uint8Array(analyser.frequencyBinCount) : null };
+    _musicMaster = {
+      ctx,
+      mixBus,
+      dsp,
+      eq,
+      gain,
+      limiter,
+      analyser,
+      freqBins: analyser ? new Uint8Array(analyser.frequencyBinCount) : null,
+      timeBins: analyser ? new Uint8Array(analyser.fftSize) : null,
+    };
+    startSkipSilenceMonitor(() => {
+      const mediaEl = _getAudioEl();
+      return { mediaEl, graph: mediaEl ? _mediaAudioGraphs.get(mediaEl) : null };
+    });
+    return _musicMaster;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function getActiveMediaElements() {
+  const list = [];
+  const audio = _getAudioEl();
+  if (audio) list.push(audio);
+  const video = _getVideoMediaEl(state.player?.vjs);
+  if (video) list.push(video);
+  return list;
+}
+
+function _ensureMediaAudioGraph(mediaEl) {
+  if (!mediaEl || (mediaEl.tagName !== "VIDEO" && mediaEl.tagName !== "AUDIO")) return null;
+  if (_mediaAudioGraphs.has(mediaEl)) return _mediaAudioGraphs.get(mediaEl);
+  if (mediaEl.tagName === "AUDIO") {
+    const master = _ensureMusicMasterBus();
+    if (!master) return null;
+    try {
+      const source = master.ctx.createMediaElementSource(mediaEl);
+      const deckGain = master.ctx.createGain();
+      deckGain.gain.value = 1;
+      source.connect(deckGain);
+      deckGain.connect(master.mixBus);
+      const graph = {
+        ...master,
+        source,
+        deckGain,
+        isMusicDeck: true,
+      };
+      _mediaAudioGraphs.set(mediaEl, graph);
+      return graph;
+    } catch (_) {
+      return null;
+    }
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaElementSource(mediaEl);
+    const dsp = createDspChain(ctx);
+    const eq = createEqFilterChain(ctx);
+    const gain = ctx.createGain();
+    let tail = gain;
+    let limiter = null;
+    if (typeof ctx.createDynamicsCompressor === "function") {
+      limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.5;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.12;
+      gain.connect(limiter);
+      tail = limiter;
+    }
+    let analyser = null;
+    if (typeof ctx.createAnalyser === "function") {
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+      tail.connect(analyser);
+    }
+    source.connect(dsp.karaokeIn);
+    dsp.karaokeOut.connect(eq.input);
+    eq.output.connect(dsp.reverbIn);
+    dsp.reverbOut.connect(gain);
+    tail.connect(ctx.destination);
+    const graph = {
+      ctx,
+      source,
+      dsp,
+      eq,
+      gain,
+      limiter,
+      analyser,
+      freqBins: analyser ? new Uint8Array(analyser.frequencyBinCount) : null,
+      timeBins: analyser ? new Uint8Array(analyser.fftSize) : null,
+      isMusicDeck: false,
+    };
     _mediaAudioGraphs.set(mediaEl, graph);
     return graph;
   } catch (_) {
@@ -192,16 +311,32 @@ export function _resumeMusicAudioGraph() {
   _resumeMediaAudioGraph(_getAudioEl());
 }
 
-export function _closeMediaAudioGraph(mediaEl) {
-  if (!mediaEl) return;
-  const graph = _mediaAudioGraphs.get(mediaEl);
-  if (!graph) return;
-  _mediaAudioGraphs.delete(mediaEl);
-  try { graph.source?.disconnect(); } catch (_) {}
-  try { graph.gain?.disconnect(); } catch (_) {}
-  try { graph.limiter?.disconnect(); } catch (_) {}
-  if (graph.ctx && graph.ctx.state !== "closed") {
-    graph.ctx.close().catch(() => {});
+export function _closeMediaAudioGraph(mediaEl, closeMaster = true) {
+  if (mediaEl) {
+    const graph = _mediaAudioGraphs.get(mediaEl);
+    if (graph) {
+      _mediaAudioGraphs.delete(mediaEl);
+      try { graph.source?.disconnect(); } catch (_) {}
+      try { graph.deckGain?.disconnect(); } catch (_) {}
+      if (!graph.isMusicDeck) {
+        try { graph.gain?.disconnect(); } catch (_) {}
+        try { graph.limiter?.disconnect(); } catch (_) {}
+        if (graph.ctx && graph.ctx.state !== "closed") {
+          graph.ctx.close().catch(() => {});
+        }
+      }
+    }
+  }
+  if (closeMaster && _musicMaster) {
+    stopSkipSilenceMonitor();
+    const m = _musicMaster;
+    _musicMaster = null;
+    try { m.mixBus?.disconnect(); } catch (_) {}
+    try { m.gain?.disconnect(); } catch (_) {}
+    try { m.limiter?.disconnect(); } catch (_) {}
+    if (m.ctx && m.ctx.state !== "closed") {
+      m.ctx.close().catch(() => {});
+    }
   }
 }
 
@@ -266,6 +401,9 @@ export function _applySavedVolumeToMusic() {
       audio.volume = effectiveVol;
     }
   }
+  if (audio) {
+    applyPlaybackRateToMedia(audio);
+  }
   _syncMusicVolumeUi(volume, muted);
 }
 
@@ -299,6 +437,9 @@ export function _applySavedVolumeToVideo(player, videoEl = null) {
       player.muted(muted);
       player.volume(effectiveVol);
     }
+  }
+  if (mediaEl) {
+    applyPlaybackRateToMedia(mediaEl);
   }
 }
 
@@ -387,8 +528,274 @@ export function _armMusicStallWatchdog(getCurrentTime, isPaused, delayMs = null)
   }, timeoutMs);
 }
 
-export function _setupMusicListeners(sig) {
-  const audio = $("#webPlayerAudio");
+function _buildEqualPowerCurve(fadeIn, steps = 32) {
+  const arr = new Float32Array(steps);
+  for (let i = 0; i < steps; i++) {
+    const t = i / (steps - 1);
+    const v = fadeIn ? Math.sin(t * Math.PI * 0.5) : Math.cos(t * Math.PI * 0.5);
+    arr[i] = Math.max(0.0001, v);
+  }
+  return arr;
+}
+
+function _getOrCreateStandbyDeckEl(activeEl) {
+  const card = document.querySelector(".music-player-card");
+  if (!card) return null;
+  let deckB = document.getElementById("playziDeckB");
+  if (!deckB) {
+    deckB = document.createElement("audio");
+    deckB.id = "playziDeckB";
+    deckB.crossOrigin = "anonymous";
+    deckB.preload = "auto";
+    deckB.style.display = "none";
+    card.appendChild(deckB);
+  }
+  const primary = document.getElementById("webPlayerAudio_html5_api") || document.getElementById("webPlayerAudio");
+  if (activeEl === deckB && primary && primary !== deckB) {
+    return primary;
+  }
+  return deckB;
+}
+
+export function cancelDualDeckTransition() {
+  if (_fadingOutTimer) {
+    clearTimeout(_fadingOutTimer);
+    _fadingOutTimer = null;
+  }
+  if (_fadingOutEl) {
+    try {
+      _fadingOutEl.pause();
+      _fadingOutEl.removeAttribute("src");
+      _fadingOutEl.load();
+    } catch (_) {}
+    const g = _mediaAudioGraphs.get(_fadingOutEl);
+    if (g?.deckGain && g.ctx && g.ctx.state !== "closed") {
+      try {
+        g.deckGain.gain.cancelScheduledValues(g.ctx.currentTime);
+        g.deckGain.gain.setValueAtTime(1, g.ctx.currentTime);
+      } catch (_) {}
+    }
+    _fadingOutEl = null;
+  }
+  if (_standbyMeta?.el) {
+    const sEl = _standbyMeta.el;
+    if (sEl !== _getAudioEl()) {
+      try {
+        sEl.pause();
+        sEl.removeAttribute("src");
+        sEl.load();
+      } catch (_) {}
+    }
+  }
+  _standbyMeta = null;
+  _crossfadeTriggeredUrl = "";
+  _crossfadeFadeInPending = false;
+  const active = _getAudioEl();
+  const ag = active ? _mediaAudioGraphs.get(active) : null;
+  if (ag?.deckGain && ag.ctx && ag.ctx.state !== "closed") {
+    try {
+      ag.deckGain.gain.cancelScheduledValues(ag.ctx.currentTime);
+      ag.deckGain.gain.setValueAtTime(1, ag.ctx.currentTime);
+    } catch (_) {}
+  }
+}
+
+async function _prepareStandbyDeck(activeEl, curUrl) {
+  const nextIndex = state.player.index + 1;
+  const nextItem = state.player.queue[nextIndex];
+  if (!nextItem?.url) return;
+  if (_standbyMeta && _standbyMeta.forUrl === curUrl && _standbyMeta.nextUrl === nextItem.url) {
+    return;
+  }
+  const standbyEl = _getOrCreateStandbyDeckEl(activeEl);
+  if (!standbyEl || standbyEl === activeEl) return;
+
+  const meta = {
+    forUrl: curUrl,
+    nextUrl: nextItem.url,
+    nextIndex,
+    nextItem,
+    el: standbyEl,
+    info: null,
+    ready: false,
+    failed: false,
+  };
+  _standbyMeta = meta;
+
+  try {
+    const info = await api.get(`/api/player/audio?url=${encodeURIComponent(nextItem.url)}`);
+    if (_standbyMeta !== meta || state.player.current?.url !== curUrl) return;
+    const rawSrc = info.streamUrl || info.proxyUrl || "";
+    const isHls = rawSrc.includes(".m3u8") || rawSrc.includes("hls_playlist") || rawSrc.includes("/manifest/hls");
+    if (!rawSrc || isHls) {
+      meta.failed = true;
+      return;
+    }
+    const proxiedSrc = streamProxyUrl(rawSrc);
+    meta.info = info;
+    const g = _ensureMediaAudioGraph(standbyEl);
+    if (g?.deckGain && g.ctx && g.ctx.state !== "closed") {
+      try {
+        g.deckGain.gain.cancelScheduledValues(g.ctx.currentTime);
+        g.deckGain.gain.setValueAtTime(0.0001, g.ctx.currentTime);
+      } catch (_) {}
+    }
+    const onReady = () => {
+      if (_standbyMeta === meta) meta.ready = true;
+    };
+    standbyEl.addEventListener("canplay", onReady, { once: true });
+    standbyEl.addEventListener("loadeddata", onReady, { once: true });
+    standbyEl.crossOrigin = "anonymous";
+    standbyEl.preload = "auto";
+    standbyEl.src = proxiedSrc;
+    standbyEl.load();
+  } catch (_) {
+    meta.failed = true;
+  }
+}
+
+function _executeDualDeckTransition(activeEl, curUrl, cfSecs, remaining) {
+  const meta = _standbyMeta;
+  if (!meta || meta.forUrl !== curUrl || !meta.ready || !meta.info || !meta.el) {
+    return false;
+  }
+  const standbyEl = meta.el;
+  const oldEl = activeEl;
+  const activeGraph = _ensureMediaAudioGraph(oldEl);
+  const standbyGraph = _ensureMediaAudioGraph(standbyEl);
+  if (!activeGraph?.deckGain || !standbyGraph?.deckGain || activeGraph.ctx.state === "closed") {
+    return false;
+  }
+
+  _standbyMeta = null;
+  const isGapless = cfSecs <= 0;
+  const fadeDur = isGapless
+    ? 0.045
+    : Math.max(0.6, Math.min(cfSecs, Math.max(0.6, remaining)));
+
+  const { volume, muted } = _getSavedVolumeState();
+  const sliderVal = _linearToSliderVolume(volume);
+  standbyEl.muted = muted;
+  standbyEl.volume = sliderVal;
+  applyPlaybackRateToMedia(standbyEl);
+
+  const ctx = activeGraph.ctx;
+  if (ctx.state === "suspended") ctx.resume().catch(() => {});
+  const now = ctx.currentTime;
+
+  try {
+    activeGraph.deckGain.gain.cancelScheduledValues(now);
+    standbyGraph.deckGain.gain.cancelScheduledValues(now);
+    if (isGapless) {
+      activeGraph.deckGain.gain.setValueAtTime(activeGraph.deckGain.gain.value || 1, now);
+      activeGraph.deckGain.gain.linearRampToValueAtTime(0.0001, now + fadeDur);
+      standbyGraph.deckGain.gain.setValueAtTime(0.0001, now);
+      standbyGraph.deckGain.gain.linearRampToValueAtTime(1, now + fadeDur);
+    } else {
+      activeGraph.deckGain.gain.setValueCurveAtTime(_buildEqualPowerCurve(false, 32), now, fadeDur);
+      standbyGraph.deckGain.gain.setValueCurveAtTime(_buildEqualPowerCurve(true, 32), now, fadeDur);
+    }
+  } catch (_) {
+    standbyGraph.deckGain.gain.value = 1;
+    activeGraph.deckGain.gain.value = 0;
+  }
+
+  standbyEl.play().catch(() => {});
+
+  // Swap active deck and re-bind music UI listeners to the incoming deck
+  _setActiveAudioDeck(standbyEl);
+  if (state.player._listenerAbort) {
+    state.player._listenerAbort.abort();
+  }
+  const ac = new AbortController();
+  state.player._listenerAbort = ac;
+  const sig = { signal: ac.signal };
+  standbyEl.addEventListener("ended", () => { _onTrackEnded(); }, sig);
+  _setupMusicListeners(sig, standbyEl);
+
+  // Advance queue state, loudness, lyrics, SponsorBlock, artwork & OKLCH theme
+  _commitDualDeckTransition(meta.nextIndex, meta.nextItem, meta.info);
+
+  // Let outgoing deck finish its equal-power fade-out cleanly before pausing
+  _fadingOutEl = oldEl;
+  if (_fadingOutTimer) clearTimeout(_fadingOutTimer);
+  _fadingOutTimer = setTimeout(() => {
+    _fadingOutTimer = null;
+    if (_fadingOutEl === oldEl && _getAudioEl() !== oldEl) {
+      try {
+        if (state.player.audioVjs && !state.player.audioVjs.isDisposed()
+            && (oldEl.id === "webPlayerAudio_html5_api" || oldEl.id === "webPlayerAudio")) {
+          state.player.audioVjs.pause();
+        } else {
+          oldEl.pause();
+        }
+      } catch (_) {}
+      const og = _mediaAudioGraphs.get(oldEl);
+      if (og?.deckGain && og.ctx && og.ctx.state !== "closed") {
+        try {
+          og.deckGain.gain.cancelScheduledValues(og.ctx.currentTime);
+          og.deckGain.gain.setValueAtTime(1, og.ctx.currentTime);
+        } catch (_) {}
+      }
+      _fadingOutEl = null;
+    }
+  }, Math.round(fadeDur * 1000) + 120);
+
+  return true;
+}
+
+export function _checkMusicCrossfadeOrGapless(audioEl) {
+  if (!audioEl || audioEl.paused || state.player.loading) return;
+  if (state.party?.active || state.player.repeat === "one") return;
+  if (state.player.index >= state.player.queue.length - 1) return;
+  const curUrl = state.player.current?.url || "";
+  if (!curUrl || !Number.isFinite(audioEl.duration) || audioEl.duration <= 4) return;
+
+  const cfSecs = Number(state.config?.crossfadeSecs || 0);
+  const gapless = getDspState().gaplessEnabled !== false;
+  if (cfSecs <= 0 && !gapless) return;
+
+  const remaining = audioEl.duration - audioEl.currentTime;
+  const prepWindow = Math.max(cfSecs + 8, 12);
+  if (remaining <= prepWindow && remaining > 0.25) {
+    _prepareStandbyDeck(audioEl, curUrl);
+  }
+
+  if (_crossfadeTriggeredUrl === curUrl) return;
+  const triggerAt = cfSecs > 0 ? cfSecs : 0.14;
+  if (cfSecs > 0 && audioEl.duration <= cfSecs + 3) return;
+  if (remaining > triggerAt) return;
+
+  _crossfadeTriggeredUrl = curUrl;
+
+  // Prefer true Dual-Deck equal-power crossfade / gapless handoff when standby is ready
+  if (_executeDualDeckTransition(audioEl, curUrl, cfSecs, remaining)) {
+    return;
+  }
+
+  // Fallback to single-deck fade when standby couldn't pre-stage (e.g. HLS or slow network)
+  if (cfSecs > 0) {
+    _crossfadeFadeInPending = true;
+    const graph = _mediaAudioGraphs.get(audioEl);
+    const fadeDur = Math.max(0.6, Math.min(cfSecs, remaining));
+    if (graph && graph.ctx.state === "running") {
+      try {
+        const now = graph.ctx.currentTime;
+        graph.gain.gain.cancelScheduledValues(now);
+        graph.gain.gain.setValueAtTime(graph.gain.gain.value, now);
+        graph.gain.gain.linearRampToValueAtTime(0.001, now + fadeDur);
+      } catch (_) {}
+    }
+    setTimeout(() => {
+      if (state.player.current?.url === curUrl && !audioEl.paused) {
+        loadWebPlayerItem(state.player.index + 1);
+      }
+    }, Math.round(fadeDur * 850));
+  }
+}
+
+export function _setupMusicListeners(sig, targetAudioEl = null) {
+  const audio = targetAudioEl || _getAudioEl() || $("#webPlayerAudio");
   if (!audio) return;
 
   _applySavedVolumeToMusic();
@@ -428,40 +835,7 @@ export function _setupMusicListeners(sig) {
     _maybePrefetchNextItem(audio.currentTime);
     syncLyricsTime(audio.currentTime);
     checkSponsorBlockTime(audio.currentTime, (t) => { audio.currentTime = t; });
-
-    const cfSecs = Number(state.config?.crossfadeSecs || 0);
-    const curUrl = state.player.current?.url || "";
-    if (
-      cfSecs > 0
-      && curUrl
-      && _crossfadeTriggeredUrl !== curUrl
-      && !audio.paused
-      && !state.player.loading
-      && !state.party?.active
-      && state.player.repeat !== "one"
-      && Number.isFinite(audio.duration)
-      && audio.duration > cfSecs + 4
-      && (audio.duration - audio.currentTime) <= cfSecs
-      && state.player.index < state.player.queue.length - 1
-    ) {
-      _crossfadeTriggeredUrl = curUrl;
-      _crossfadeFadeInPending = true;
-      const graph = _mediaAudioGraphs.get(audio);
-      const fadeDur = Math.max(0.6, Math.min(cfSecs, audio.duration - audio.currentTime));
-      if (graph && graph.ctx.state === "running") {
-        try {
-          const now = graph.ctx.currentTime;
-          graph.gain.gain.cancelScheduledValues(now);
-          graph.gain.gain.setValueAtTime(graph.gain.gain.value, now);
-          graph.gain.gain.linearRampToValueAtTime(0.001, now + fadeDur);
-        } catch (_) {}
-      }
-      setTimeout(() => {
-        if (state.player.current?.url === curUrl && !audio.paused) {
-          loadWebPlayerItem(state.player.index + 1);
-        }
-      }, Math.round(fadeDur * 850));
-    }
+    _checkMusicCrossfadeOrGapless(audio);
   }, sig);
 
   audio.addEventListener("loadstart", () => {

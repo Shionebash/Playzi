@@ -46,9 +46,43 @@ jobs:
         working-directory: yt-worker
         run: npm ci --omit=dev
 
-      - name: Verify aligned workspace versions
+      - name: Verify aligned workspace versions & release tag
         shell: pwsh
-        run: pwsh -File scripts/bump-version.ps1 -Check
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          pwsh -File scripts/bump-version.ps1 -Check
+          $cargoContent = Get-Content -LiteralPath "Cargo.toml" -Raw
+          $m = [regex]::Match($cargoContent, '(?ms)\[workspace\.package\][^\[]*?version\s*=\s*"(\d+)\.(\d+)\.(\d+)"')
+          if (-not $m.Success) {
+            Write-Error "Could not extract [workspace.package] version from Cargo.toml"
+            exit 1
+          }
+          $major = [int]$m.Groups[1].Value
+          $minor = [int]$m.Groups[2].Value
+          $patch = [int]$m.Groups[3].Value
+          $wsVer = "$major.$minor.$patch"
+          if ($patch -lt 0 -or $patch -gt 9) {
+            Write-Error "Invalid patch version '$wsVer'. Playzi uses 0-9 patch rollover (x.y.0..x.y.9 -> x.(y+1).0)."
+            exit 1
+          }
+          $targetTag = if ($env:RELEASE_TAG_INPUT) {
+            $env:RELEASE_TAG_INPUT.Trim()
+          } elseif ($env:GITHUB_REF -like "refs/tags/*") {
+            $env:GITHUB_REF_NAME.Trim()
+          } else {
+            ""
+          }
+          if ($targetTag) {
+            $expectedTag = "v$wsVer"
+            if ($targetTag -ne $expectedTag) {
+              Write-Error "Release tag '$targetTag' does not match workspace version '$expectedTag'."
+              exit 1
+            }
+            Write-Host "Verified release tag matches workspace version: $targetTag"
+          } else {
+            Write-Host "Verified workspace version format: v$wsVer"
+          }
 
       - name: Run Rust workspace tests
         run: cargo test --workspace

@@ -73,7 +73,11 @@ IFS=$OLD_IFS
 
 case "$ARG" in
   ""|"--patch")
-    NEW_VERSION="$CUR_MAJOR.$CUR_MINOR.$((CUR_PATCH + 1))"
+    if [ "$CUR_PATCH" -ge 9 ]; then
+      NEW_VERSION="$CUR_MAJOR.$((CUR_MINOR + 1)).0"
+    else
+      NEW_VERSION="$CUR_MAJOR.$CUR_MINOR.$((CUR_PATCH + 1))"
+    fi
     ;;
   "--minor")
     NEW_VERSION="$CUR_MAJOR.$((CUR_MINOR + 1)).0"

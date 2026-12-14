@@ -65,6 +65,7 @@ pub fn emit_media_action(app: &AppHandle, action: &str) {
 
 pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     let show_item = MenuItem::with_id(app, "tray_show", "Mostrar / Ocultar Playzi", true, None::<&str>)?;
+    let companion_item = MenuItem::with_id(app, "tray_companion", "Compañera flotante", true, None::<&str>)?;
     let play_item = MenuItem::with_id(app, "tray_play_pause", "Play / Pausa", true, None::<&str>)?;
     let next_item = MenuItem::with_id(app, "tray_next", "Siguiente pista", true, None::<&str>)?;
     let prev_item = MenuItem::with_id(app, "tray_prev", "Pista anterior", true, None::<&str>)?;
@@ -73,15 +74,28 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &play_item, &next_item, &prev_item, &sep, &quit_item],
+        &[&show_item, &companion_item, &play_item, &next_item, &prev_item, &sep, &quit_item],
     )?;
 
-    let mut builder = TrayIconBuilder::with_id("playzi-tray")
+    let dev = crate::is_dev_isolated();
+    let mut builder = TrayIconBuilder::with_id(if dev {
+        "playzi-tray-dev"
+    } else {
+        "playzi-tray"
+    })
         .menu(&menu)
-        .tooltip("Playzi")
+        .tooltip(if dev { "Playzi (Dev)" } else { "Playzi" })
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray_show" => toggle_main_window(app),
+            "tray_companion" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = crate::commands::toggle_companion_window_inner(&app_clone, None) {
+                        eprintln!("[playzi-companion] toggle failed: {err}");
+                    }
+                });
+            }
             "tray_play_pause" => emit_media_action(app, "toggle"),
             "tray_next" => emit_media_action(app, "next"),
             "tray_prev" => emit_media_action(app, "prev"),

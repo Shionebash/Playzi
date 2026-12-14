@@ -1,9 +1,9 @@
 # Playzi Workspace Rules
 
 ## Versioning Policy (Mandatory)
-- Every code, UI, or configuration change to Playzi MUST increment the app version by `x.x.(x+1)` (patch bump), unless the user explicitly specifies a target version (e.g. `1.2.0` or `2.0.0`).
-- Always use the version bump script so all manifests stay in sync (`Cargo.toml`, `crates/playzi-desktop/tauri.conf.json`, and `Cargo.lock`):
-  - Default patch bump (`x.x.(x+1)`):
+- Every code, UI, or configuration change to Playzi MUST increment the app version using the 0–9 patch rollover scheme: `x.y.0` through `x.y.9`, and after `x.y.9` the next bump rolls over to `x.(y+1).0` (e.g. `1.5.0` → ... → `1.5.9` → `1.6.0` → ...), unless the user explicitly specifies a target version (e.g. `1.5.0` or `2.0.0`).
+- Always use the version bump script so all manifests stay in sync (`Cargo.toml`, `crates/playzi-desktop/tauri.conf.json`, `Cargo.lock`, and `vercel-hub/public/activity/app.js`):
+  - Default bump (`x.y.(z+1)`, or `x.(y+1).0` when `z >= 9`):
     - Windows: `powershell -ExecutionPolicy Bypass -File scripts/bump-version.ps1`
     - Linux/macOS: `sh scripts/bump-version.sh`
   - Specific version requested by user:
