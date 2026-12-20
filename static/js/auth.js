@@ -1,7 +1,9 @@
 import { _pollTask, api } from "./api.js";
 import { $, runtime, state } from "./state.js";
-import { applyShortsVisibility, render, updateThemeBtn } from "./theme.js";
+import { applyShortsVisibility, render, setTheme, setUiColor, updateThemeBtn } from "./theme.js";
 import { _isRecommendedMix, escapeHtml, toast } from "./utils.js";
+import { applyRustQueueSession } from "./player/engine.js";
+import { applyCompanionState, setMascotEnabled } from "./player/mascot.js";
 import { renderDownloads, renderMusic } from "./views/library.js";
 
 export async function loadAll() {
@@ -36,9 +38,26 @@ async function _silentAuthRefresh() {
 }
 
 function applyBootstrap(data) {
+  state.content = data.content;
   runtime._libraryLimit = 100;
   runtime._historyLimit = 100;
   state.config = data.config || state.config;
+  if (state.config?.uiTheme && state.config.uiTheme !== state.theme) {
+    setTheme(state.config.uiTheme, { persist: false });
+  }
+  if (state.config?.uiColor && state.config.uiColor !== document.documentElement.dataset.color) {
+    setUiColor(state.config.uiColor, { persist: false });
+  }
+  if (typeof state.config?.ambientLightEnabled === "boolean") {
+    state.player.ambientLight = state.config.ambientLightEnabled;
+    localStorage.setItem("playzi-ambient-light", state.player.ambientLight ? "1" : "0");
+  }
+  if (typeof state.config?.mascotEnabled === "boolean" && state.config.mascotEnabled !== state.mascotEnabled) {
+    setMascotEnabled(state.config.mascotEnabled, { persist: false });
+  }
+  if (data.companion) {
+    applyCompanionState(data.companion);
+  }
   state.downloads = data.downloads?.items || [];
   state.library = data.library?.items || [];
   state.history = data.history?.items || [];
@@ -60,6 +79,11 @@ function applyBootstrap(data) {
   state.userProfile = data.userProfile || state.userProfile;
   state.friends = data.friends || state.friends;
   runtime._lastSeenSyncSuccess = state.syncStatus.lastSuccess || runtime._lastSeenSyncSuccess;
+  state.persistedSession = data.persistedSession || null;
+  if (data.queueSession?.current && !state.player.current) {
+    state.persistedSession = null;
+    applyRustQueueSession(data.queueSession, { showMini: true });
+  }
   applyShortsVisibility();
   _enrichMusicRecomDurationsIfNeeded();
 }

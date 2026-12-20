@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::db::PlayziDb;
 use crate::error::Result;
 
-pub const MAX_HISTORY: usize = 300;
+pub const MAX_HISTORY: usize = 500;
 pub const MAX_FEED: usize = 200;
 pub const MAX_LIBRARY: usize = 2000;
 pub const MAX_DOWNLOADS: usize = 500;

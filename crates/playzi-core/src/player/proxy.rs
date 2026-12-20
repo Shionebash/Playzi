@@ -1,4 +1,240 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use tokio::sync::{Notify, Semaphore, watch};
+
 use super::*;
+
+pub const MAX_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_AGGREGATE_PROXY_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_CONCURRENT_PROXY_REQUESTS: usize = 8;
+const PROXY_BUDGET_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyMetricsSnapshot {
+    pub active_requests: usize,
+    pub reserved_bytes: usize,
+    pub peak_reserved_bytes: usize,
+    pub total_cancelled: u64,
+    pub total_budget_rejections: u64,
+    pub max_aggregate_bytes: usize,
+    pub max_per_response_bytes: usize,
+    pub max_concurrent_requests: usize,
+}
+
+struct ProxyBudget {
+    max_aggregate_bytes: usize,
+    max_per_response_bytes: usize,
+    max_concurrent: usize,
+    concurrency: Arc<Semaphore>,
+    active_requests: AtomicUsize,
+    reserved_bytes: AtomicUsize,
+    peak_reserved_bytes: AtomicUsize,
+    total_cancelled: AtomicU64,
+    total_budget_rejections: AtomicU64,
+    notify: Notify,
+    cancel_tx: watch::Sender<u64>,
+}
+
+impl ProxyBudget {
+    fn new(max_aggregate_bytes: usize, max_per_response_bytes: usize, max_concurrent: usize) -> Self {
+        let (cancel_tx, _) = watch::channel(0u64);
+        Self {
+            max_aggregate_bytes,
+            max_per_response_bytes,
+            max_concurrent,
+            concurrency: Arc::new(Semaphore::new(max_concurrent)),
+            active_requests: AtomicUsize::new(0),
+            reserved_bytes: AtomicUsize::new(0),
+            peak_reserved_bytes: AtomicUsize::new(0),
+            total_cancelled: AtomicU64::new(0),
+            total_budget_rejections: AtomicU64::new(0),
+            notify: Notify::new(),
+            cancel_tx,
+        }
+    }
+
+    fn subscribe_cancel(&self) -> (u64, watch::Receiver<u64>) {
+        let rx = self.cancel_tx.subscribe();
+        let epoch = *rx.borrow();
+        (epoch, rx)
+    }
+
+    fn cancel_inflight(&self) -> u64 {
+        let next = *self.cancel_tx.borrow() + 1;
+        let _ = self.cancel_tx.send(next);
+        next
+    }
+
+    fn record_cancelled(&self) {
+        self.total_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn try_reserve_bytes(&self, amount: usize) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        let mut cur = self.reserved_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(amount);
+            if next > self.max_aggregate_bytes {
+                return false;
+            }
+            match self.reserved_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.peak_reserved_bytes.fetch_max(next, Ordering::Relaxed);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_bytes(&self, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        self.reserved_bytes.fetch_sub(amount, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    async fn reserve_bytes_or_wait(
+        &self,
+        amount: usize,
+        cancel_epoch: u64,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<()> {
+        if amount > self.max_per_response_bytes {
+            self.total_budget_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(CoreError::External(format!(
+                "Stream proxy response too large ({amount} bytes)"
+            )));
+        }
+        if self.try_reserve_bytes(amount) {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + PROXY_BUDGET_WAIT_TIMEOUT;
+        loop {
+            if *cancel_rx.borrow() != cancel_epoch {
+                self.record_cancelled();
+                return Err(CoreError::External("Stream proxy request cancelled".into()));
+            }
+            let notified = self.notify.notified();
+            if self.try_reserve_bytes(amount) {
+                return Ok(());
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.total_budget_rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(CoreError::External(
+                    "Stream proxy aggregate memory budget exceeded".into(),
+                ));
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.total_budget_rejections.fetch_add(1, Ordering::Relaxed);
+                    return Err(CoreError::External(
+                        "Stream proxy aggregate memory budget exceeded".into(),
+                    ));
+                }
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() != cancel_epoch {
+                        self.record_cancelled();
+                        return Err(CoreError::External("Stream proxy request cancelled".into()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn metrics(&self) -> ProxyMetricsSnapshot {
+        ProxyMetricsSnapshot {
+            active_requests: self.active_requests.load(Ordering::Relaxed),
+            reserved_bytes: self.reserved_bytes.load(Ordering::Relaxed),
+            peak_reserved_bytes: self.peak_reserved_bytes.load(Ordering::Relaxed),
+            total_cancelled: self.total_cancelled.load(Ordering::Relaxed),
+            total_budget_rejections: self.total_budget_rejections.load(Ordering::Relaxed),
+            max_aggregate_bytes: self.max_aggregate_bytes,
+            max_per_response_bytes: self.max_per_response_bytes,
+            max_concurrent_requests: self.max_concurrent,
+        }
+    }
+}
+
+struct ActiveRequestGuard<'a> {
+    budget: &'a ProxyBudget,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<'a> Drop for ActiveRequestGuard<'a> {
+    fn drop(&mut self) {
+        self.budget.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct MemoryReservation<'a> {
+    budget: &'a ProxyBudget,
+    reserved: usize,
+}
+
+impl<'a> MemoryReservation<'a> {
+    fn new(budget: &'a ProxyBudget) -> Self {
+        Self {
+            budget,
+            reserved: 0,
+        }
+    }
+
+    async fn reserve(
+        &mut self,
+        amount: usize,
+        cancel_epoch: u64,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<()> {
+        self.budget
+            .reserve_bytes_or_wait(amount, cancel_epoch, cancel_rx)
+            .await?;
+        self.reserved += amount;
+        Ok(())
+    }
+
+    fn release_all(&mut self) {
+        if self.reserved > 0 {
+            self.budget.release_bytes(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
+impl Drop for MemoryReservation<'_> {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+static PROXY_BUDGET: LazyLock<ProxyBudget> = LazyLock::new(|| {
+    ProxyBudget::new(
+        MAX_AGGREGATE_PROXY_BYTES,
+        MAX_PROXY_BODY_BYTES,
+        MAX_CONCURRENT_PROXY_REQUESTS,
+    )
+});
+
+/// Cancels all in-flight proxied stream reads (e.g. on track switch or player teardown).
+pub fn cancel_inflight_proxy_requests() -> u64 {
+    PROXY_BUDGET.cancel_inflight()
+}
+
+/// Returns current stream proxy concurrency, memory budget, and cancellation counters.
+pub fn proxy_metrics_snapshot() -> ProxyMetricsSnapshot {
+    PROXY_BUDGET.metrics()
+}
 
 #[derive(Debug, Clone)]
 pub struct ProxiedStreamResponse {
@@ -553,11 +789,40 @@ pub async fn fetch_proxied_stream_with_ua(
         ));
     }
 
+    let budget = &*PROXY_BUDGET;
+    let (cancel_epoch, mut cancel_rx) = budget.subscribe_cancel();
+    let permit = tokio::select! {
+        res = budget.concurrency.clone().acquire_owned() => {
+            res.map_err(|_| CoreError::External("Stream proxy concurrency limiter closed".into()))?
+        }
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() != cancel_epoch {
+                budget.record_cancelled();
+                return Err(CoreError::External("Stream proxy request cancelled".into()));
+            }
+            budget
+                .concurrency
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| CoreError::External("Stream proxy concurrency limiter closed".into()))?
+        }
+    };
+    budget.active_requests.fetch_add(1, Ordering::Relaxed);
+    let _active_guard = ActiveRequestGuard {
+        budget,
+        _permit: permit,
+    };
+
     const MAX_ATTEMPTS: usize = 3;
     const BACKOFF_MS: [u64; 2] = [200, 500];
     let mut attempt = 0usize;
 
     let (status, final_url, content_type, content_range, accept_ranges, bytes) = loop {
+        if *cancel_rx.borrow() != cancel_epoch {
+            budget.record_cancelled();
+            return Err(CoreError::External("Stream proxy request cancelled".into()));
+        }
         attempt += 1;
         let is_ios_videoplayback = parsed.path().contains("/videoplayback")
             && parsed.query().is_some_and(|q| q.contains("c=IOS"));
@@ -577,16 +842,25 @@ pub async fn fetch_proxied_stream_with_ua(
             req = req.header("Range", "bytes=0-65535");
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                if attempt < MAX_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1])).await;
-                    continue;
+        let resp = tokio::select! {
+            res = req.send() => match res {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt < MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1])).await;
+                        continue;
+                    }
+                    return Err(CoreError::External(format!(
+                        "Stream proxy request failed: {err}"
+                    )));
                 }
-                return Err(CoreError::External(format!(
-                    "Stream proxy request failed: {err}"
-                )));
+            },
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() != cancel_epoch {
+                    budget.record_cancelled();
+                    return Err(CoreError::External("Stream proxy request cancelled".into()));
+                }
+                continue;
             }
         };
 
@@ -621,33 +895,49 @@ pub async fn fetch_proxied_stream_with_ua(
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
 
-        const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
         if let Some(cl) = resp.content_length()
             && cl as usize > MAX_PROXY_BODY_BYTES
         {
+            budget.total_budget_rejections.fetch_add(1, Ordering::Relaxed);
             return Err(CoreError::External(format!(
                 "Stream proxy response too large ({cl} bytes)"
             )));
         }
 
         let mut resp = resp;
+        let mut mem_guard = MemoryReservation::new(budget);
         let mut buf = Vec::with_capacity(
             resp.content_length()
                 .map(|n| (n as usize).min(MAX_PROXY_BODY_BYTES))
                 .unwrap_or(0),
         );
         let mut read_err = None;
-        while let Some(chunk_res) = resp.chunk().await.transpose() {
-            match chunk_res {
-                Ok(chunk) => {
+        loop {
+            let next_chunk = tokio::select! {
+                chunk = resp.chunk() => chunk,
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() != cancel_epoch {
+                        budget.record_cancelled();
+                        return Err(CoreError::External("Stream proxy request cancelled".into()));
+                    }
+                    continue;
+                }
+            };
+            match next_chunk.transpose() {
+                None => break,
+                Some(Ok(chunk)) => {
                     if buf.len().saturating_add(chunk.len()) > MAX_PROXY_BODY_BYTES {
+                        budget.total_budget_rejections.fetch_add(1, Ordering::Relaxed);
                         return Err(CoreError::External(
                             "Stream proxy response exceeded maximum allowed size".into(),
                         ));
                     }
+                    mem_guard
+                        .reserve(chunk.len(), cancel_epoch, &mut cancel_rx)
+                        .await?;
                     buf.extend_from_slice(&chunk);
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     read_err = Some(err);
                     break;
                 }
@@ -665,6 +955,7 @@ pub async fn fetch_proxied_stream_with_ua(
                 );
             }
             Some(err) => {
+                mem_guard.release_all();
                 if attempt < MAX_ATTEMPTS {
                     tokio::time::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1])).await;
                     continue;
@@ -709,4 +1000,61 @@ pub async fn fetch_proxied_stream_with_ua(
         accept_ranges,
         bytes,
     })
+}
+
+#[cfg(test)]
+mod proxy_budget_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn aggregate_budget_enforces_cap_and_releases_on_drop() {
+        let budget = ProxyBudget::new(1024, 512, 4);
+        let (epoch, mut rx) = budget.subscribe_cancel();
+        {
+            let mut g1 = MemoryReservation::new(&budget);
+            let mut g2 = MemoryReservation::new(&budget);
+            g1.reserve(512, epoch, &mut rx).await.expect("first 512 fits");
+            g2.reserve(512, epoch, &mut rx).await.expect("second 512 fits");
+            assert_eq!(budget.metrics().reserved_bytes, 1024);
+            assert_eq!(budget.metrics().peak_reserved_bytes, 1024);
+            assert!(!budget.try_reserve_bytes(1), "aggregate cap should block 1025th byte");
+        }
+        assert_eq!(budget.metrics().reserved_bytes, 0, "RAII drop must release reserved bytes");
+        assert!(budget.try_reserve_bytes(512));
+        budget.release_bytes(512);
+    }
+
+    #[tokio::test]
+    async fn cancel_inflight_wakes_blocked_reservation_immediately() {
+        let budget = Arc::new(ProxyBudget::new(512, 512, 4));
+        let (epoch, mut rx) = budget.subscribe_cancel();
+        let mut holder = MemoryReservation::new(&budget);
+        holder.reserve(512, epoch, &mut rx).await.unwrap();
+
+        let b_clone = budget.clone();
+        let waiter = tokio::spawn(async move {
+            let (ep, mut r) = b_clone.subscribe_cancel();
+            let mut g = MemoryReservation::new(&b_clone);
+            g.reserve(128, ep, &mut r).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        budget.cancel_inflight();
+        let res = waiter.await.unwrap();
+        assert!(res.is_err(), "cancelled waiter must return error");
+        assert_eq!(budget.metrics().total_cancelled, 1);
+        drop(holder);
+        assert_eq!(budget.metrics().reserved_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn per_response_cap_rejects_oversized_chunk() {
+        let budget = ProxyBudget::new(2048, 512, 4);
+        let (epoch, mut rx) = budget.subscribe_cancel();
+        let mut g = MemoryReservation::new(&budget);
+        let err = g.reserve(513, epoch, &mut rx).await.unwrap_err();
+        assert!(err.to_string().contains("too large"));
+        assert_eq!(budget.metrics().total_budget_rejections, 1);
+        assert_eq!(budget.metrics().reserved_bytes, 0);
+    }
 }

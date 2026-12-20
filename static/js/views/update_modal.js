@@ -40,12 +40,66 @@ export function closeUpdateModal({ dismiss = false } = {}) {
   if (root) root.innerHTML = "";
 }
 
+export function syncToolbarUpdateButton(status = state.updateStatus) {
+  const btn = document.getElementById("toolbarUpdateBtn");
+  if (!btn) return;
+  if (!IS_TAURI) {
+    btn.classList.add("hidden");
+    return;
+  }
+  const st = status?.status || "idle";
+  if (st === "idle" || st === "checking" || st === "up-to-date") {
+    btn.classList.add("hidden");
+    btn.dataset.updatePhase = st;
+    return;
+  }
+  btn.classList.remove("hidden");
+  const pct = Math.min(100, Math.max(0, Math.round(Number(status?.progress || 0))));
+  btn.classList.remove("btn-primary", "btn-ghost", "is-checking", "is-available", "is-downloading", "is-installing", "is-error");
+  btn.dataset.updatePhase = st;
+  const labelEl = btn.querySelector(".toolbar-update-label");
+  if (st === "checking") {
+    btn.classList.add("btn-ghost", "is-checking");
+    btn.disabled = true;
+    btn.title = "Buscando nuevas versiones...";
+    if (labelEl) labelEl.textContent = "Buscando…";
+  } else if (st === "available") {
+    btn.classList.add("btn-primary", "is-available");
+    btn.disabled = false;
+    btn.title = `Playzi v${status?.latestVersion || ""} disponible · Ver actualización`;
+    if (labelEl) labelEl.textContent = status?.latestVersion ? `v${status.latestVersion}` : "Actualizar";
+  } else if (st === "downloading") {
+    btn.classList.add("btn-ghost", "is-downloading");
+    btn.disabled = false;
+    btn.title = `Descargando actualización (${pct}%) · Ver progreso`;
+    if (labelEl) labelEl.textContent = `Descargando ${pct}%`;
+  } else if (st === "installing") {
+    btn.classList.add("btn-ghost", "is-installing");
+    btn.disabled = false;
+    btn.title = "Instalando actualización...";
+    if (labelEl) labelEl.textContent = "Instalando…";
+  } else if (st === "error") {
+    btn.classList.add("btn-ghost", "is-error");
+    btn.disabled = false;
+    btn.title = `Error de actualización: ${status?.error || "desconocido"}`;
+    if (labelEl) labelEl.textContent = "Reintentar";
+  } else {
+    btn.classList.add("btn-ghost");
+    btn.disabled = false;
+    btn.title = st === "up-to-date" && status?.currentVersion
+      ? `Playzi v${status.currentVersion} está al día · Buscar actualizaciones`
+      : "Buscar actualizaciones";
+    if (labelEl) labelEl.textContent = "Actualizar";
+  }
+}
+
 export async function installAvailableUpdate() {
   if (!IS_TAURI) return;
   _minimizedDownload = false;
   try {
     const status = await api.post("/api/update/install", {});
     state.updateStatus = status;
+    syncToolbarUpdateButton(status);
     _renderModal(status);
   } catch (err) {
     toast(err?.message || String(err));
@@ -215,6 +269,7 @@ export function openUpdateModal(status = state.updateStatus) {
 }
 
 export function syncUpdateModal(status, prevStatus = "") {
+  syncToolbarUpdateButton(status);
   if (!IS_TAURI || !status) return;
   const st = status.status || "";
   const root = _getRoot();

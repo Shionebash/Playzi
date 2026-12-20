@@ -16,6 +16,10 @@ pub async fn dispatch_api_request(
     let method = method.trim().to_ascii_uppercase();
     let (path, query) = parse_path_and_query(raw_path)?;
     let body = body.unwrap_or_else(|| json!({}));
+    if method == "POST" && ((path.starts_with("/api/queue/") && path != "/api/queue/select")
+        || matches!(path.as_str(), "/api/party/host" | "/api/party/join" | "/api/config")) {
+        runtime.native_host.invalidate_preload();
+    }
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/bootstrap") => return runtime.bootstrap_payload().map_err(|e| e.to_string()),
@@ -60,6 +64,112 @@ pub async fn dispatch_api_request(
                 .await;
             return serde_json::to_value(res).map_err(|e| e.to_string());
         }
+        ("GET", "/api/queue/state") => {
+            return serde_json::to_value(runtime.session.snapshot()).map_err(|e| e.to_string());
+        }
+        ("GET", "/api/session/persisted") => {
+            return Ok(json!({ "session": runtime.load_persisted_session() }));
+        }
+        ("POST", "/api/session/progress") => {
+            let position_secs = body.get("positionSecs").and_then(Value::as_f64).unwrap_or(0.0);
+            let duration_secs = body.get("durationSecs").and_then(Value::as_f64).unwrap_or(0.0);
+            let playback_rate = body.get("playbackRate").and_then(Value::as_f64).unwrap_or(1.0);
+            let persist = body.get("persist").and_then(Value::as_bool).unwrap_or(true);
+            runtime
+                .session
+                .update_progress(position_secs, duration_secs, playback_rate);
+            if persist {
+                runtime.persist_session_snapshot();
+            }
+            return Ok(json!({ "ok": true }));
+        }
+        ("POST", "/api/session/discard") => {
+            runtime.clear_persisted_session();
+            return Ok(json!({ "ok": true }));
+        }
+        ("POST", "/api/queue/set") => {
+            let items: Vec<playzi_core::playback_session::QueueEntry> = body
+                .get("items")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("Invalid queue items: {e}"))?
+                .unwrap_or_default();
+            let index = body.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let source_context = body
+                .get("sourceContext")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let audio_only = body
+                .get("audioOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snap = runtime
+                .session
+                .set_queue(items, index, source_context, audio_only);
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/select") => {
+            let index = body.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let snap = runtime
+                .session
+                .select_index(index)
+                .unwrap_or_else(|| runtime.session.snapshot());
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/add") => {
+            let items: Vec<playzi_core::playback_session::QueueEntry> = body
+                .get("items")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("Invalid queue items: {e}"))?
+                .unwrap_or_default();
+            let play_next = body
+                .get("playNext")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snap = runtime.session.add_items(items, play_next);
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/remove") => {
+            let index = body.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let snap = runtime.session.remove_index(index);
+            if snap.queue.is_empty() {
+                runtime.clear_persisted_session();
+            } else {
+                runtime.persist_session_snapshot();
+            }
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/clear") => {
+            let snap = runtime.session.clear();
+            runtime.clear_persisted_session();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/shuffle") => {
+            let snap = runtime.session.toggle_shuffle();
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/repeat") => {
+            let snap = runtime.session.cycle_repeat();
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
+        ("POST", "/api/queue/autoplay") => {
+            let enabled = body
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let snap = runtime.session.set_autoplay(enabled);
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
 
         _ => {}
     }
@@ -80,14 +190,19 @@ pub async fn dispatch_api_request(
         RouteDispatch::Matched(val) => return Ok(val),
         RouteDispatch::Unmatched(b) => b,
     };
+    let body = match routes_companion::dispatch_companion_routes(runtime, &method, &path, body)? {
+        RouteDispatch::Matched(val) => return Ok(val),
+        RouteDispatch::Unmatched(b) => b,
+    };
 
-    dispatch_dynamic_routes(runtime, &method, &path, body).await
+    dispatch_dynamic_routes(runtime, &method, &path, &query, body).await
 }
 
 async fn dispatch_dynamic_routes(
     runtime: &AppRuntime,
     method: &str,
     path: &str,
+    query: &HashMap<String, String>,
     body: Value,
 ) -> Result<Value, String> {
     // /api/sponsorblock/{videoId}
@@ -128,6 +243,17 @@ async fn dispatch_dynamic_routes(
         return Ok(json!({ "ok": true }));
     }
 
+    // /api/downloads/{id}/retry
+    if method == "POST" && path.starts_with("/api/downloads/") && path.ends_with("/retry") {
+        let id = path
+            .trim_start_matches("/api/downloads/")
+            .trim_end_matches("/retry");
+        return runtime
+            .downloads
+            .retry_download(id)
+            .map_err(|e| e.to_string());
+    }
+
     // DELETE /api/downloads/{id}
     if method == "DELETE" && path.starts_with("/api/downloads/") {
         let id = path.trim_start_matches("/api/downloads/");
@@ -136,6 +262,22 @@ async fn dispatch_dynamic_routes(
             .delete_download(id)
             .map_err(|e| e.to_string())?;
         return Ok(json!({ "ok": true }));
+    }
+
+    // DELETE /api/library/{id}
+    if method == "DELETE" && path.starts_with("/api/library/") {
+        let id = path.trim_start_matches("/api/library/");
+        let delete_file = query
+            .get("deleteFile")
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true"))
+            || body
+                .get("deleteFile")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        return runtime
+            .downloads
+            .delete_library_item(id, delete_file)
+            .map_err(|e| e.to_string());
     }
 
     // DELETE /api/history/{id}

@@ -138,6 +138,8 @@ export async function openChannelView(url, name, tab = "videos", opts = {}) {
   await _fetchChannelPage(1);
 }
 
+import { channelId, channelSettings } from "../content.js";
+
 async function _fetchChannelPage(page) {
   const cv = state.channelView;
   const loadId = ++_channelLoadId;
@@ -146,6 +148,9 @@ async function _fetchChannelPage(page) {
     const data = await api.get(`/api/channel?url=${encodeURIComponent(cv.url)}&tab=${encodeURIComponent(cv.tab)}&page=${page}`);
     if (loadId !== _channelLoadId) return;
     cv.meta = data;
+    if (data.channelId && Array.isArray(data.items)) {
+      for (const item of data.items) item.channelId ||= data.channelId;
+    }
     cv.name = data.name || cv.name;
     // Canonical channel URL by UC id so cache keys stay stable between @handle and UC id
     if (data.url) cv.url = data.url;
@@ -200,6 +205,7 @@ export function renderChannelView() {
       ${avatar}
       <div class="channel-header-info">
         <h2 class="channel-name">${escapeHtml(cv.name || "Canal")}</h2>
+        ${channelSettings(cv.meta?.channelId || channelId({ channelUrl: cv.url }))}
         <div class="meta">${escapeHtml(meta?.handle || "")}${meta?.handle && subs ? " · " : ""}${escapeHtml(subs)}</div>
       </div>
       <div style="display:flex;gap:8px;margin-left:auto">

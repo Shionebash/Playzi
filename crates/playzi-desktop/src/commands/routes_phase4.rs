@@ -1,9 +1,15 @@
-use playzi_core::db::PlayEventInput;
+use playzi_core::db::{PlayEventInput, normalize_end_reason};
+use playzi_core::playback_session::DEFAULT_PROFILE_ID;
 use playzi_core::playlist_import::{
     ImportCandidate, ResolvedImportItem, fetch_public_playlist_url, parse_import_text,
     score_candidate_match,
 };
-use playzi_core::playlists::{get_playlist, list_playlists};
+use playzi_core::playlists::{create_playlist_with_items, get_playlist, list_playlists};
+use playzi_core::recommendations::{
+    DEFAULT_RADIO_LIMIT, compute_local_radio_payload, compute_rediscovery_payload,
+    rediscovery_items_to_playlist_values, reset_inferred_preferences, set_radio_feedback,
+    set_radio_learning_paused,
+};
 use playzi_core::scrobbler::ScrobbleTrack;
 use playzi_core::storage_stats::compute_storage_stats;
 use serde_json::{Value, json};
@@ -40,18 +46,20 @@ pub(super) async fn dispatch_phase4_routes(
             let db = runtime.state.db().map_err(|e| e.to_string())?;
             let event_id = db.record_play_event(&input).map_err(|e| e.to_string())?;
 
-            let scrobbler = runtime.scrobbler.clone();
-            let scrobble_track = ScrobbleTrack {
-                title: input.title.clone(),
-                artist: input.channel.clone(),
-                album: String::new(),
-                duration_secs: input.duration_secs,
-                listened_secs: input.listened_secs,
-                timestamp_unix: 0,
-            };
-            tauri::async_runtime::spawn(async move {
-                let _ = scrobbler.maybe_scrobble(scrobble_track).await;
-            });
+            if normalize_end_reason(input.end_reason.as_deref()) != "network_error" {
+                let scrobbler = runtime.scrobbler.clone();
+                let scrobble_track = ScrobbleTrack {
+                    title: input.title.clone(),
+                    artist: input.channel.clone(),
+                    album: String::new(),
+                    duration_secs: input.duration_secs,
+                    listened_secs: input.listened_secs,
+                    timestamp_unix: 0,
+                };
+                tauri::async_runtime::spawn(async move {
+                    let _ = scrobbler.maybe_scrobble(scrobble_track).await;
+                });
+            }
 
             Ok(json!({ "ok": true, "eventId": event_id }))
         }
@@ -152,6 +160,120 @@ pub(super) async fn dispatch_phase4_routes(
 
             Ok(json!({ "items": resolved }))
         }
+        ("GET", "/api/music/local-radio") => {
+            let seed = query
+                .get("seed")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let limit = query
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_RADIO_LIMIT)
+                .clamp(1, 100);
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            let payload = compute_local_radio_payload(
+                &runtime.state,
+                &db,
+                DEFAULT_PROFILE_ID,
+                seed,
+                limit,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(payload).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/music/local-radio/feedback") => {
+            let item_key = body.get("itemKey").and_then(Value::as_str).unwrap_or("");
+            let artist_key = body.get("artistKey").and_then(Value::as_str).unwrap_or("");
+            let signal = body
+                .get("signal")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "signal es requerido".to_string())?;
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            set_radio_feedback(
+                &db,
+                DEFAULT_PROFILE_ID,
+                item_key,
+                artist_key,
+                signal,
+                chrono::Local::now().naive_local(),
+            )
+            .map_err(|e| e.to_string())?;
+            let payload = compute_local_radio_payload(
+                &runtime.state,
+                &db,
+                DEFAULT_PROFILE_ID,
+                None,
+                DEFAULT_RADIO_LIMIT,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(payload).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/music/local-radio/learning") => {
+            let paused = body
+                .get("paused")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "paused es requerido".to_string())?;
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            set_radio_learning_paused(
+                &db,
+                DEFAULT_PROFILE_ID,
+                paused,
+                chrono::Local::now().naive_local(),
+            )
+            .map_err(|e| e.to_string())?;
+            let payload = compute_local_radio_payload(
+                &runtime.state,
+                &db,
+                DEFAULT_PROFILE_ID,
+                None,
+                DEFAULT_RADIO_LIMIT,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(payload).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/music/local-radio/reset") => {
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            reset_inferred_preferences(
+                &db,
+                DEFAULT_PROFILE_ID,
+                chrono::Local::now().naive_local(),
+            )
+            .map_err(|e| e.to_string())?;
+            let payload = compute_local_radio_payload(
+                &runtime.state,
+                &db,
+                DEFAULT_PROFILE_ID,
+                None,
+                DEFAULT_RADIO_LIMIT,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(payload).map_err(|e| e.to_string())
+        }
+        ("GET", "/api/music/rediscovery") => {
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            let payload = compute_rediscovery_payload(&runtime.state, &db, DEFAULT_PROFILE_ID)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(payload).map_err(|e| e.to_string())
+        }
+        ("POST", "/api/music/rediscovery/save-playlist") => {
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            let payload = compute_rediscovery_payload(&runtime.state, &db, DEFAULT_PROFILE_ID)
+                .map_err(|e| e.to_string())?;
+            if payload.items.is_empty() {
+                return Err("No hay canciones de redescubrimiento para guardar".to_string());
+            }
+            let name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Redescubrimiento {}", payload.week_key));
+            let items = rediscovery_items_to_playlist_values(&payload.items);
+            let playlist = create_playlist_with_items(&runtime.state, &name, items)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "playlist": playlist }))
+        }
         ("POST", "/api/playlists/offline-sync/run") => {
             let outcome = sync_all_offline_playlists(runtime)?;
             Ok(outcome)
@@ -219,6 +341,7 @@ pub(super) fn sync_offline_playlist(runtime: &AppRuntime, playlist_id: &str) -> 
         items,
         kind: "audio".into(),
         quality: None,
+        audio_format: None,
         collection: Some(pl.name.clone()),
         batch_title: Some(format!("Offline: {}", pl.name)),
         skip_existing: true,

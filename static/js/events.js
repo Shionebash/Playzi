@@ -1,14 +1,24 @@
 import { api, startBackgroundTask } from "./api.js";
 import {
+  deletePairedDevice,
   initLocalServerBridge,
   onLocalServerClients,
+  onLocalServerDevicesChanged,
+  onLocalServerPairingRequested,
   onLocalServerStatus,
+  onLocalServerTransferCompleted,
+  pullTransferFromPeer,
   refreshLocalServerStatus,
   regenerateLocalServerPin,
+  respondPairingRequest,
+  revokePairedDevice,
+  scanLocalServerPeers,
   setLocalServerStatusRefreshHook,
+  updatePairedDeviceRole,
 } from "./local_server.js";
 import { openUniversalImportModal } from "./views/import_modal.js";
-import { syncUpdateModal } from "./views/update_modal.js";
+import { openDiagnosticsModal } from "./views/diagnostics.js";
+import { syncToolbarUpdateButton, syncUpdateModal } from "./views/update_modal.js";
 import { flushScrobbleQueueNow } from "./views/stats.js";
 import {
   openConnectedAccountModal,
@@ -33,6 +43,9 @@ import {
 import {
   _applySavedVolumeToMusic,
   _applySavedVolumeToVideo,
+  _getSavedVolumeState,
+  _saveVolumeState,
+  _sliderToLinearVolume,
   notifyAudioStreamLenMismatch,
 } from "./player/audio.js";
 import {
@@ -41,21 +54,28 @@ import {
   _itemToQueueEntry,
   _onTrackEnded,
   addToQueue,
+  applyRustQueueSession,
   closeWebPlayer,
   cycleRepeat,
   directPlay,
+  discardPersistedSession,
+  handleTrayVisibilityChange,
   loadWebPlayerItem,
   notifyStreamLenMismatch,
   openDeepLinkMedia,
   openWatchQueue,
   playTarget,
   refreshNativePlayerStatus,
+  resumePersistedSession,
   sendNativePlayerControl,
+  toggleAudioOnlyMode,
   toggleAutoplay,
   toggleShuffle,
 } from "./player/engine.js";
+import { openPanel as openNativePanel } from "./player/native_controls.js";
 import { openEqualizerModal } from "./player/equalizer.js";
 import {
+  applyCompanionState,
   handlePartyReaction,
   initCompanionBridge,
   sendPartyReaction,
@@ -90,8 +110,12 @@ import {
   extractNormalizedPlaylistId,
   fallbackThumb,
   findVideo,
+  isUrl,
   onMusicArtLoad,
   openExternalUrl,
+  pickFolder,
+  revealInFolder,
+  thumbSrc,
   toast,
 } from "./utils.js";
 import {
@@ -105,7 +129,9 @@ import { _expandRecomSection, doSearch, renderHome, renderSearch } from "./views
 import { openCommandPalette } from "./views/command_palette.js";
 import {
   _renderPlaylistDetail,
+  getFilteredLibraryItems,
   libraryCard,
+  playlistThumbHtml,
   refreshLocalServerConfigPanel,
   refreshStorageStats,
   renderCollections,
@@ -113,14 +139,19 @@ import {
   renderDownloads,
   renderHistory,
   renderLibrary,
+  renderMusic,
+  updateLibraryGrid,
 } from "./views/library.js";
 import {
   openAddSongToPlaylistModal,
   openAddToPlaylistModal,
+  openDeleteLibraryModal,
   openDownloadModal,
   openImportPlaylistModal,
   openPlaylistDownloadModal,
 } from "./views/modals.js";
+
+const _playlistCoverFetched = new Set();
 
 let _hadActiveDownloads = false;
 
@@ -222,6 +253,10 @@ export function bindEvents() {
       toast("Conexión restaurada. Puedes salir del Modo Offline cuando quieras.");
     }
   });
+  window.addEventListener("playzi:history-updated", () => {
+    if (state.view === "history") renderHistory();
+    else if (state.view === "home") renderHome();
+  });
   if ($("#offlineToggleBtn")) $("#offlineToggleBtn").onclick = () => toggleOfflineMode();
   if ($("#offlineExitBtn")) $("#offlineExitBtn").onclick = () => toggleOfflineMode(false);
   $$(".nav-item[data-view]").forEach((btn) => btn.addEventListener("click", () => setView(btn.dataset.view)));
@@ -292,6 +327,9 @@ export function bindEvents() {
       const prevHwAccel = state.config?.hardwareAcceleration !== false;
       const submittedConfig = {
         mediaRoot: form.get("mediaRoot"),
+        videoDownloadDir: String(form.get("videoDownloadDir") ?? "").trim(),
+        audioDownloadDir: String(form.get("audioDownloadDir") ?? "").trim(),
+        downloadOrganizeByFolder: form.get("downloadOrganizeByFolder") === "on",
         defaultPlayer: form.get("defaultPlayer"),
         mpvPath: form.get("mpvPath"),
         vlcPath: form.get("vlcPath"),
@@ -312,13 +350,20 @@ export function bindEvents() {
         sponsorblockEnabled: form.get("sponsorblockEnabled") === "on",
         sponsorblockCategories: form.getAll("sbCat").map((v) => String(v)),
         minimizeToTray: form.get("minimizeToTray") === "on",
+        trayWebviewMode: String(form.get("trayWebviewMode") || "suspend"),
+        autoAudioOnlyInTray: form.get("autoAudioOnlyInTray") === "on",
+        performanceProfile: String(form.get("performanceProfile") || "balanced"),
         globalShortcutsEnabled: form.get("globalShortcutsEnabled") === "on",
         hardwareAcceleration: form.get("hardwareAcceleration") === "on",
+        ambientLightEnabled: form.get("ambientLightEnabled") === "on",
         dynamicAmbientLight: form.get("dynamicAmbientLight") === "on",
+        uiAnimationsEnabled: form.get("uiAnimationsEnabled") === "on",
         dynamicAlbumTheme: form.get("dynamicAlbumTheme") === "on",
+        mascotEnabled: Boolean(document.getElementById("mascotActiveToggle")?.checked ?? (state.config?.mascotEnabled !== false)),
         localServerEnabled: form.get("localServerEnabled") === "on",
         localServerPort: Math.max(1024, Math.min(65535, Math.trunc(Number(form.get("localServerPort") || 38421)))),
         localServerLanEnabled: form.get("localServerLanEnabled") === "on",
+        localServerDiscoveryEnabled: form.get("localServerDiscoveryEnabled") === "on",
         scrobblingEnabled: form.get("scrobblingEnabled") === "on",
         listenbrainzToken: String(form.get("listenbrainzToken") || "").trim(),
         lastfmApiKey: String(form.get("lastfmApiKey") || "").trim(),
@@ -329,6 +374,13 @@ export function bindEvents() {
       try {
         const savedConfig = await api.post("/api/config", submittedConfig);
         state.config = { ...submittedConfig, ...savedConfig, playbackQuality: savedConfig.playbackQuality || submittedConfig.playbackQuality };
+        if (typeof state.config.ambientLightEnabled === "boolean") {
+          state.player.ambientLight = state.config.ambientLightEnabled;
+          localStorage.setItem("playzi-ambient-light", state.player.ambientLight ? "1" : "0");
+        }
+        if (typeof state.config.mascotEnabled === "boolean") {
+          setMascotEnabled(state.config.mascotEnabled, { persist: false });
+        }
         applyShortsVisibility();
         _syncAmbientState();
         _applySavedVolumeToMusic();
@@ -357,17 +409,196 @@ export function bindEvents() {
   });
 
   _setupHoverPrefetch();
-  document.body.addEventListener("change", (ev) => {
+  const _syncSegmentedGroup = (selectEl) => {
+    if (!selectEl) return;
+    const key = selectEl.id || selectEl.name;
+    if (!key) return;
+    const esc = globalThis.CSS?.escape ? CSS.escape(key) : key;
+    document.querySelectorAll(`[data-seg-for="${esc}"]`).forEach((btn) => {
+      const active = String(btn.dataset.segValue) === String(selectEl.value);
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  };
+  document.body.addEventListener("change", async (ev) => {
     if (ev.target?.id === "mascotActiveToggle") {
       const enabled = Boolean(ev.target.checked);
       setMascotEnabled(enabled);
+      const profileSel = document.querySelector('#configForm select[name="performanceProfile"]');
+      if (profileSel && profileSel.value !== "custom") {
+        profileSel.value = "custom";
+        _syncSegmentedGroup(profileSel);
+      }
       toast(enabled ? "Compañera activada" : "Compañera oculta");
+      return;
+    }
+    if (
+      ev.target?.id === "companionReducedMotionToggle"
+      || ev.target?.id === "companionReactionsToggle"
+      || ev.target?.id === "companionMaxFpsSelect"
+      || ev.target?.id === "companionCooldownSelect"
+    ) {
+      try {
+        const res = await api.post("/api/companion/settings", {
+          reducedMotion: Boolean(document.getElementById("companionReducedMotionToggle")?.checked),
+          reactionsEnabled: Boolean(document.getElementById("companionReactionsToggle")?.checked),
+          maxFps: Number(document.getElementById("companionMaxFpsSelect")?.value || 0),
+          reactionCooldownMs: Number(document.getElementById("companionCooldownSelect")?.value || 1500),
+        });
+        applyCompanionState(res);
+        toast("Ajustes de Compañera actualizados");
+      } catch (err) {
+        toast(err?.message || "No se pudo guardar los ajustes de Compañera", "err");
+      }
+      return;
+    }
+    if (ev.target?.id === "companionPackImportInput") {
+      const file = ev.target.files?.[0];
+      ev.target.value = "";
+      if (!file) return;
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        let binary = "";
+        for (let i = 0; i < buf.length; i += 0x8000) {
+          binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        }
+        const zipBase64 = btoa(binary);
+        const res = await api.post("/api/companion/packs/import", { zipBase64, activate: true });
+        if (res?.state) applyCompanionState(res.state);
+        toast(`Paquete "${res?.pack?.name || "personalizado"}" instalado`);
+        if (state.view === "config") renderConfig();
+      } catch (err) {
+        toast(err?.message || "Paquete inválido o no permitido", "err");
+      }
+      return;
+    }
+    if (ev.target?.matches?.('#configForm select[name="performanceProfile"]')) {
+      const formEl = ev.target.closest("#configForm");
+      const presets = {
+        lite: { ambientLightEnabled: false, dynamicAmbientLight: false, uiAnimationsEnabled: false, dynamicAlbumTheme: false, mascot: false },
+        balanced: { ambientLightEnabled: true, dynamicAmbientLight: false, uiAnimationsEnabled: true, dynamicAlbumTheme: true, mascot: true },
+        quality: { ambientLightEnabled: true, dynamicAmbientLight: true, uiAnimationsEnabled: true, dynamicAlbumTheme: true, mascot: true },
+      };
+      const preset = presets[ev.target.value];
+      if (preset && formEl) {
+        const setCb = (name, val) => {
+          const el = formEl.querySelector(`input[name="${name}"]`);
+          if (el) el.checked = val;
+        };
+        setCb("ambientLightEnabled", preset.ambientLightEnabled);
+        setCb("dynamicAmbientLight", preset.dynamicAmbientLight);
+        setCb("uiAnimationsEnabled", preset.uiAnimationsEnabled);
+        setCb("dynamicAlbumTheme", preset.dynamicAlbumTheme);
+        const mascotCb = document.getElementById("mascotActiveToggle");
+        if (mascotCb) mascotCb.checked = preset.mascot;
+      }
+      return;
+    }
+    if (ev.target?.matches?.('#configForm input[data-visual-toggle="1"]')) {
+      const profileSel = ev.target.closest("#configForm")?.querySelector('select[name="performanceProfile"]');
+      if (profileSel && profileSel.value !== "custom") {
+        profileSel.value = "custom";
+        _syncSegmentedGroup(profileSel);
+      }
     }
   });
   document.body.addEventListener("click", async (ev) => {
+    const configTabBtn = ev.target.closest("[data-config-tab]");
+    if (configTabBtn) {
+      const tab = configTabBtn.dataset.configTab;
+      if (tab) {
+        state.configTab = tab;
+        const layout = configTabBtn.closest(".config-layout") || document;
+        layout.querySelectorAll(".config-tab-btn").forEach((b) => {
+          const active = b.dataset.configTab === tab;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        layout.querySelectorAll(".config-tab-panel").forEach((p) => {
+          p.classList.toggle("is-active", p.dataset.configPanel === tab);
+        });
+      }
+      return;
+    }
+    const segBtn = ev.target.closest("[data-seg-for]");
+    if (segBtn) {
+      const forId = segBtn.dataset.segFor;
+      const sel = document.getElementById(forId)
+        || document.querySelector(`#configForm select[name="${forId}"]`);
+      if (sel && sel.value !== segBtn.dataset.segValue) {
+        sel.value = segBtn.dataset.segValue;
+        _syncSegmentedGroup(sel);
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      } else if (sel) {
+        _syncSegmentedGroup(sel);
+      }
+      return;
+    }
     const companionToggleBtn = ev.target.closest("[data-companion-toggle]");
     if (companionToggleBtn) {
       toggleCompanionWindow();
+      return;
+    }
+    const compSelectBtn = ev.target.closest("[data-companion-select]");
+    if (compSelectBtn) {
+      try {
+        const res = await api.post("/api/companion/settings", { activePackId: compSelectBtn.dataset.companionSelect });
+        applyCompanionState(res);
+        toast("Apariencia actualizada");
+        if (state.view === "config") renderConfig();
+      } catch (err) {
+        toast(err?.message || "No se pudo cambiar la apariencia", "err");
+      }
+      return;
+    }
+    const compRestoreBtn = ev.target.closest("[data-companion-restore]");
+    if (compRestoreBtn) {
+      try {
+        const res = await api.post("/api/companion/packs/restore-default", {});
+        applyCompanionState(res);
+        toast("Apariencia predeterminada restaurada");
+        if (state.view === "config") renderConfig();
+      } catch (err) {
+        toast(err?.message || "No se pudo restaurar la apariencia", "err");
+      }
+      return;
+    }
+    const compDeleteBtn = ev.target.closest("[data-companion-delete]");
+    if (compDeleteBtn) {
+      try {
+        const id = compDeleteBtn.dataset.companionDelete;
+        const res = await api.delete(`/api/companion/packs/${encodeURIComponent(id)}`);
+        if (res?.state) applyCompanionState(res.state);
+        toast("Paquete eliminado");
+        if (state.view === "config") renderConfig();
+      } catch (err) {
+        toast(err?.message || "No se pudo eliminar el paquete", "err");
+      }
+      return;
+    }
+    const compExportBtn = ev.target.closest("[data-companion-export]");
+    if (compExportBtn) {
+      try {
+        const packId = compExportBtn.dataset.companionExport || "default";
+        const res = await api.post("/api/companion/packs/export", { packId });
+        if (res?.zipBase64) {
+          const bin = atob(res.zipBase64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const blob = new Blob([bytes], { type: "application/zip" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = res.fileName || `${packId}.playzi-companion.zip`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast(`Paquete exportado: ${a.download}`);
+        }
+      } catch (err) {
+        toast(err?.message || "No se pudo exportar el paquete", "err");
+      }
       return;
     }
     const copyTextBtn = ev.target.closest("[data-copy-text]");
@@ -383,6 +614,41 @@ export function bindEvents() {
     }
     if (ev.target.closest("[data-local-server-regen-pin]")) {
       await regenerateLocalServerPin();
+      return;
+    }
+    const pairRespBtn = ev.target.closest("[data-connect-pair-respond]");
+    if (pairRespBtn) {
+      const reqId = pairRespBtn.getAttribute("data-connect-pair-respond") || "";
+      const accept = pairRespBtn.getAttribute("data-accept") === "1";
+      const roleSel = document.querySelector(`[data-connect-pair-role-select="${reqId}"]`);
+      const role = roleSel ? String(roleSel.value || "controller") : "controller";
+      await respondPairingRequest(reqId, accept, role);
+      return;
+    }
+    const devRevokeBtn = ev.target.closest("[data-connect-device-revoke]");
+    if (devRevokeBtn) {
+      await revokePairedDevice(devRevokeBtn.getAttribute("data-connect-device-revoke") || "");
+      return;
+    }
+    const devDelBtn = ev.target.closest("[data-connect-device-delete]");
+    if (devDelBtn) {
+      await deletePairedDevice(devDelBtn.getAttribute("data-connect-device-delete") || "");
+      return;
+    }
+    if (ev.target.closest("[data-connect-discovery-scan]")) {
+      await scanLocalServerPeers();
+      return;
+    }
+    const fillPeerBtn = ev.target.closest("[data-connect-fill-peer]");
+    if (fillPeerBtn) {
+      const urlInput = document.getElementById("connectTransferPeerUrl");
+      if (urlInput) urlInput.value = fillPeerBtn.getAttribute("data-connect-fill-peer") || "";
+      return;
+    }
+    if (ev.target.closest("[data-connect-transfer-pull]")) {
+      const urlInput = document.getElementById("connectTransferPeerUrl");
+      const tokInput = document.getElementById("connectTransferToken");
+      await pullTransferFromPeer(urlInput?.value || "", tokInput?.value || "");
       return;
     }
     const partyReactBtn = ev.target.closest("[data-party-reaction]");
@@ -526,7 +792,120 @@ export function bindEvents() {
       if (item) addToQueue(item);
     }
     const local = ev.target.closest("[data-local-play-default]");
-    if (local) await playTarget(local.dataset.path, null, local.dataset.path);
+    if (local) {
+      const libId = local.dataset.libraryId || "";
+      const path = local.dataset.path || "";
+      const item = state.library.find((it) => (libId && it.id === libId) || (path && it.path === path));
+      if (item?.fileExists === false) {
+        toast("El archivo no existe en el disco.");
+        return;
+      }
+      const isAudio = item ? (item.kind === "audio" || ["MP3", "OPUS", "M4A"].includes(String(item.format || "").toUpperCase())) : false;
+      await playTarget(
+        item?.path || path,
+        null,
+        item?.title || path,
+        item?.thumbnail || "",
+        item?.channel || "",
+        { audioOnly: isAudio },
+      );
+      return;
+    }
+
+    const deleteLibBtn = ev.target.closest("[data-delete-library]");
+    if (deleteLibBtn) {
+      const libId = deleteLibBtn.dataset.deleteLibrary;
+      const item = state.library.find((it) => it.id === libId);
+      if (item) {
+        openDeleteLibraryModal(item, () => {
+          if (state.view === "library") renderLibrary();
+          else if (state.view === "music") renderMusic();
+          else if (state.view === "collections") renderCollections();
+        });
+      }
+      return;
+    }
+
+    if (ev.target.closest("[data-prune-missing-library]")) {
+      try {
+        const res = await api.post("/api/library/prune-missing");
+        await refreshSummary();
+        renderLibrary();
+        toast(`Se limpiaron ${Number(res?.removed || 0)} entradas sin archivo.`);
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+
+    const revealBtn = ev.target.closest("[data-reveal-path]");
+    if (revealBtn && !revealBtn.disabled) {
+      await revealInFolder(revealBtn.dataset.revealPath);
+      return;
+    }
+
+    const libFilterBtn = ev.target.closest("[data-library-filter]");
+    if (libFilterBtn) {
+      runtime._libraryFilter = libFilterBtn.dataset.libraryFilter || "all";
+      runtime._libraryLimit = 100;
+      renderLibrary();
+      return;
+    }
+
+    if (ev.target.closest("[data-open-download-folders]")) {
+      state.configTab = "playback";
+      setView("config");
+      setTimeout(() => {
+        document.getElementById("configDownloadsFoldersPanel")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
+      return;
+    }
+
+    const pickFolderBtn = ev.target.closest("[data-pick-folder]");
+    if (pickFolderBtn) {
+      const key = pickFolderBtn.dataset.pickFolder;
+      const inputId = key === "audioDownloadDir" ? "configAudioDownloadDir" : "configVideoDownloadDir";
+      const input = document.getElementById(inputId);
+      const selected = await pickFolder(
+        input?.value || state.config?.[key] || state.config?.mediaRoot || "",
+        key === "audioDownloadDir" ? "Carpeta de música y audio" : "Carpeta de vídeos",
+      );
+      if (selected && input) {
+        input.value = selected;
+        try {
+          const saved = await api.post("/api/config", { [key]: selected });
+          state.config = { ...(state.config || {}), ...saved };
+          toast("Carpeta actualizada");
+        } catch (err) {
+          toast(err.message);
+        }
+      }
+      return;
+    }
+
+    const revealCfgFolderBtn = ev.target.closest("[data-reveal-folder]");
+    if (revealCfgFolderBtn) {
+      const key = revealCfgFolderBtn.dataset.revealFolder;
+      const inputId = key === "audioDownloadDir" ? "configAudioDownloadDir" : "configVideoDownloadDir";
+      const input = document.getElementById(inputId);
+      const targetPath = (input?.value || state.config?.[key] || state.config?.mediaRoot || "").trim();
+      await revealInFolder(targetPath);
+      return;
+    }
+
+    const resetFolderBtn = ev.target.closest("[data-reset-folder]");
+    if (resetFolderBtn) {
+      const key = resetFolderBtn.dataset.resetFolder;
+      try {
+        const saved = await api.post("/api/config", { [key]: "" });
+        state.config = { ...(state.config || {}), ...saved };
+        renderConfig();
+        toast("Carpeta restablecida a predeterminada");
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
 
     const urlPlay = ev.target.closest("[data-url-play]");
     if (urlPlay && state.query.trim()) {
@@ -643,6 +1022,41 @@ export function bindEvents() {
         toast(err.message);
       }
     }
+    const toolbarRefreshBtn = ev.target.closest("#toolbarRefreshFeedBtn");
+    if (toolbarRefreshBtn) {
+      if (toolbarRefreshBtn.classList.contains("is-refreshing")) return;
+      toolbarRefreshBtn.classList.add("is-refreshing");
+      toolbarRefreshBtn.disabled = true;
+      try {
+        if (state.view === "channels") {
+          toast("Actualizando canales...");
+          await startBackgroundTask(await api.post("/api/channels/refresh"), "Actualizando canales en segundo plano...");
+        } else if (state.view === "music") {
+          toast("Obteniendo recomendaciones de YT Music...");
+          await startBackgroundTask(await api.post("/api/music/recommendations/refresh"), "Actualizando YT Music en segundo plano...");
+        } else {
+          toast("Actualizando recomendaciones de YouTube y YT Music...");
+          const [ytRes, ytmRes] = await Promise.allSettled([
+            api.post("/api/recommendations/refresh"),
+            api.post("/api/music/recommendations/refresh"),
+          ]);
+          const taskRes = ytRes.status === "fulfilled"
+            ? ytRes.value
+            : (ytmRes.status === "fulfilled" ? ytmRes.value : null);
+          if (taskRes) {
+            await startBackgroundTask(taskRes, "Actualizando recomendaciones en segundo plano...");
+          } else if (ytRes.status === "rejected") {
+            throw ytRes.reason;
+          }
+        }
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        toolbarRefreshBtn.classList.remove("is-refreshing");
+        toolbarRefreshBtn.disabled = false;
+      }
+      return;
+    }
     if (ev.target.closest("#refreshRecom")) {
       try {
         toast("Actualizando recomendaciones de YouTube y YT Music...");
@@ -690,6 +1104,19 @@ export function bindEvents() {
       }
       return;
     }
+    const resumeSessionBtn = ev.target.closest("[data-home-resume-session]");
+    if (resumeSessionBtn) {
+      resumeSessionBtn.disabled = true;
+      await resumePersistedSession();
+      return;
+    }
+    const discardSessionBtn = ev.target.closest("[data-home-discard-session]");
+    if (discardSessionBtn) {
+      await discardPersistedSession();
+      renderHome();
+      toast("Sesión guardada descartada");
+      return;
+    }
     const homeExpand = ev.target.closest("[data-home-expand]");
     if (homeExpand) {
       const key = homeExpand.dataset.homeExpand;
@@ -729,6 +1156,17 @@ export function bindEvents() {
     if (ev.target.closest("[data-clear-downloads]")) {
       try {
         await api.post("/api/downloads/clear");
+        await refreshSummary();
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    const retryDownload = ev.target.closest("[data-retry-download]");
+    if (retryDownload) {
+      try {
+        await api.post(`/api/downloads/${retryDownload.dataset.retryDownload}/retry`);
+        toast("Reintentando descarga...");
         await refreshSummary();
       } catch (err) {
         toast(err.message);
@@ -967,8 +1405,7 @@ export function bindEvents() {
       toggleAmbientLight();
     }
     if (ev.target.closest("#toggleAudioOnly")) {
-      state.player.audioOnly = !state.player.audioOnly;
-      await loadWebPlayerItem(state.player.index);
+      await toggleAudioOnlyMode();
       if (state.player.pipMode) {
         await togglePipMode(true);
       }
@@ -984,7 +1421,15 @@ export function bindEvents() {
       return;
     }
     if (ev.target.closest("[data-eq-open]")) {
+      if (state.player.nativeGeneration && state.player.engineCapabilities?.perDeviceEq && state.view === "watch") {
+        openNativePanel().catch(err => toast(err.message));
+        return;
+      }
       openEqualizerModal();
+      return;
+    }
+    if (ev.target.closest("[data-diagnostics-open]")) {
+      openDiagnosticsModal();
       return;
     }
     const lyricSeekBtn = ev.target.closest("[data-lyric-seek]");
@@ -1009,11 +1454,12 @@ export function bindEvents() {
     }
     const playOfflineAll = ev.target.closest("[data-play-offline-all]");
     if (playOfflineAll) {
-      if (!state.library.length) {
-        toast("No hay archivos descargados en la biblioteca.");
+      const playable = getFilteredLibraryItems().filter((it) => it.fileExists !== false);
+      if (!playable.length) {
+        toast("No hay archivos disponibles para reproducir.");
         return;
       }
-      const entries = state.library.map((item) => ({
+      const entries = playable.map((item) => ({
         url: item.mediaUrl || item.path,
         title: item.title || item.filename || "Archivo local",
         channel: item.channel || "Local",
@@ -1050,8 +1496,27 @@ export function bindEvents() {
     }
     const historyPlay = ev.target.closest("[data-history-play]");
     if (historyPlay) {
-      const hItem = state.history.find((h) => h.url === historyPlay.dataset.historyPlay || h.id === historyPlay.dataset.historyPlay);
-      await playTarget(historyPlay.dataset.historyPlay, null, historyPlay.dataset.historyTitle || historyPlay.dataset.historyPlay, hItem?.thumbnail, hItem?.channel);
+      const target = historyPlay.dataset.historyPlay || "";
+      const histId = historyPlay.dataset.historyId || "";
+      const hItem = (histId ? state.history.find((h) => h.id === histId) : null)
+        || state.history.find((h) => h.url === target || h.target === target || h.id === target);
+      const title = historyPlay.dataset.historyTitle || hItem?.title || target;
+      const isAudioHistory = hItem?.source === "music"
+        || hItem?.kind === "audio"
+        || hItem?.player === "web-audio"
+        || hItem?.player === "native-audio"
+        || /music\.youtube\.com/i.test(target);
+      if (isUrl(target)) {
+        await openWatchQueue([{
+          url: target,
+          title,
+          thumbnail: hItem?.thumbnail || "",
+          channel: hItem?.channel || "",
+          durationText: hItem?.durationText || "",
+        }], 0, isAudioHistory ? "music" : "search");
+      } else {
+        await playTarget(target, null, title, hItem?.thumbnail, hItem?.channel);
+      }
       return;
     }
     const historyDownload = ev.target.closest("[data-download-history]");
@@ -1175,6 +1640,24 @@ export async function bindTauriEvents() {
       notifyAudioStreamLenMismatch(vid);
     }
   });
+  await listen("tray-visibility-changed", async (event) => {
+    const { hidden, generation } = event?.payload || {};
+    state.trayHidden = Boolean(hidden);
+    handleTrayVisibilityChange(state.trayHidden);
+    _syncAmbientState();
+    updateMascotWidgets();
+    if (hidden && Number.isInteger(generation) && !state.player.current &&
+        !state.player.loading && !state.player.pipMode && !state.party?.active) {
+      await window.__TAURI__.core.invoke("hibernate_idle_window", { generation }).catch(() => {});
+    }
+  });
+  await listen("queue-session-state", (event) => {
+    const snap = event?.payload;
+    if (!snap || typeof snap !== "object") return;
+    if (snap.current && (snap.current.url !== state.player.current?.url || snap.index !== state.player.index)) {
+      applyRustQueueSession(snap);
+    }
+  });
   await listen("tray-media-action", async (event) => {
     const action = String(event?.payload?.action || "");
     const useMusic = state.player.sourceContext === "music" || state.player.audioOnly;
@@ -1235,6 +1718,7 @@ export async function bindTauriEvents() {
     const ev = event.payload || {};
     state.updateStatus = ev;
     if (state.view === "config") renderConfig();
+    syncToolbarUpdateButton(ev);
     syncUpdateModal(ev, prevStatus);
     if (ev.status === "up-to-date" && ev.manual && prevStatus === "checking") {
       toast(`Playzi ya está actualizado (v${ev.currentVersion}).`);
@@ -1321,6 +1805,15 @@ export async function bindTauriEvents() {
       onLocalServerClients(event.payload.connectedClients);
     }
   });
+  await listen("local-server-pairing-requested", (event) => {
+    if (event.payload) onLocalServerPairingRequested(event.payload);
+  });
+  await listen("local-server-devices-changed", () => {
+    onLocalServerDevicesChanged();
+  });
+  await listen("local-server-transfer-completed", (event) => {
+    onLocalServerTransferCompleted(event.payload || {});
+  });
   await listen("local-server-command", async (event) => {
     const cmd = event.payload || {};
     const action = String(cmd.action || "");
@@ -1360,24 +1853,27 @@ export async function bindTauriEvents() {
       }
     } else if (action === "volume" && Number.isFinite(Number(cmd.value))) {
       const vol = Math.max(0, Math.min(1, Number(cmd.value)));
-      localStorage.setItem("playzi-volume", String(vol));
+      _saveVolumeState(_sliderToLinearVolume(vol), vol === 0);
       if (state.player.native?.active) {
         await sendNativePlayerControl({ action: "volume", value: Math.round(vol * 100) });
       } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
-        const a = _getAudioEl();
-        if (a) { a.volume = vol; a.muted = false; }
+        _applySavedVolumeToMusic();
       } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
-        state.player.vjs.volume(vol);
-        state.player.vjs.muted(false);
+        _applySavedVolumeToVideo(state.player.vjs);
       }
     } else if (action === "mute") {
       if (state.player.native?.active) {
         await sendNativePlayerControl({ action: "toggleMute" });
-      } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
-        const a = _getAudioEl();
-        if (a) a.muted = !a.muted;
-      } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
-        state.player.vjs.muted(!state.player.vjs.muted());
+      } else {
+        const saved = _getSavedVolumeState();
+        const nextMuted = !saved.muted;
+        const restoreVol = !nextMuted && saved.volume === 0 ? _sliderToLinearVolume(0.7) : saved.volume;
+        _saveVolumeState(restoreVol, nextMuted);
+        if (state.player.sourceContext === "music" || state.player.audioOnly) {
+          _applySavedVolumeToMusic();
+        } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+          _applySavedVolumeToVideo(state.player.vjs);
+        }
       }
     } else if (action === "playIndex" && Number.isInteger(cmd.index)) {
       if (_partyIsGuest()) return;
@@ -1388,7 +1884,8 @@ export async function bindTauriEvents() {
       const entry = _itemToQueueEntry(cmd.item);
       if (entry) {
         addToQueue(entry);
-        toast(`Añadido desde Remoto: ${entry.title || "pista"}`);
+        const from = cmd.sourceDeviceName || "Remoto";
+        toast(`Añadido desde ${from}: ${entry.title || "pista"}`);
       }
     } else if (action === "react") {
       const emoji = String(cmd.emoji || "🔥");
@@ -1398,6 +1895,65 @@ export async function bindTauriEvents() {
     }
   });
 }
+
+document.addEventListener("input", (ev) => {
+  if (ev.target?.id === "librarySearchInput") {
+    runtime._librarySearch = ev.target.value || "";
+    runtime._libraryLimit = 100;
+    updateLibraryGrid();
+  }
+});
+
+document.addEventListener("playzi:playlist-cover-error", async (ev) => {
+  const img = ev.target;
+  const host = img instanceof HTMLElement ? img.closest("[data-playlist-cover-host]") : null;
+  if (!host) return;
+  const id = ev.detail?.id || host.dataset.playlistCoverHost || "";
+  const url = ev.detail?.url || host.dataset.playlistCoverUrl || "";
+
+  const swapToCollage = (covers) => {
+    const valid = Array.isArray(covers) ? covers.filter(Boolean).slice(0, 4) : [];
+    if (valid.length >= 2) {
+      host.classList.add("playlist-collage");
+      host.innerHTML = valid.map((u) => `<img src="${escapeHtml(thumbSrc(u))}" alt="" loading="lazy" referrerpolicy="no-referrer" data-hide-on-error="1">`).join("");
+      return true;
+    }
+    return false;
+  };
+  const showFallback = () => {
+    img.style.display = "none";
+    const fb = host.querySelector(".playlist-thumb-fallback");
+    if (fb) fb.hidden = false;
+  };
+
+  const ytPl = (state.musicPlaylists || []).find((p) => (id && p.id === id) || (url && p.url === url));
+  if (ytPl && swapToCollage(ytPl.collageThumbnails)) return;
+  const localPl = (state.playlists || []).find((p) => id && p.id === id);
+  if (localPl && swapToCollage(localPl.collageThumbnails)) return;
+
+  const key = id || url;
+  if (!ytPl || !key || _playlistCoverFetched.has(key)) {
+    showFallback();
+    return;
+  }
+  _playlistCoverFetched.add(key);
+  try {
+    const res = await api.post("/api/music/playlist-covers", { id, url });
+    const covers = res?.collageThumbnails || [];
+    if (covers.length && ytPl) ytPl.collageThumbnails = covers;
+    if (!swapToCollage(covers)) showFallback();
+  } catch {
+    showFallback();
+  }
+});
+
+document.addEventListener("change", async (ev) => {
+  const roleSel = ev.target?.closest?.("[data-connect-device-role]");
+  if (!roleSel) return;
+  const deviceId = roleSel.getAttribute("data-connect-device-role") || "";
+  if (!deviceId) return;
+  await updatePairedDeviceRole(deviceId, String(roleSel.value || "controller"));
+});
 
 document.addEventListener("error", (ev) => {
   const target = ev.target;

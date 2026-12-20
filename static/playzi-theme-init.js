@@ -27,5 +27,8 @@
     document.documentElement.dataset.color = color;
     localStorage.setItem("playzi-color", color);
     syncDots();
+    if (typeof window.__playziPersistUiColor === "function") {
+      window.__playziPersistUiColor(color);
+    }
   });
 })();

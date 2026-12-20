@@ -585,6 +585,7 @@ async fn downloads_queue_semaphore_progress_and_cancellation() {
             url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
             kind: "video".into(),
             quality: Some("720p".into()),
+            audio_format: None,
             collection: Some("TestCol".into()),
             title: Some("Test Video".into()),
             channel: Some("Test Chan".into()),

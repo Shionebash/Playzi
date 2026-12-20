@@ -12,7 +12,8 @@ use crate::error::{CoreError, Result};
 use crate::state::AppState;
 use crate::youtube::extract_video_id;
 
-const SCHEMA_VERSION: i64 = 1;
+#[path = "content.rs"]
+pub mod content;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +53,99 @@ pub struct PlayEventInput {
     pub source_context: String,
     #[serde(default)]
     pub played_at: Option<String>,
+    #[serde(default)]
+    pub end_reason: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+}
+
+/// Normalizes a playback `end_reason` into the persisted Phase 4 vocabulary.
+pub fn normalize_end_reason(raw: Option<&str>) -> &'static str {
+    match raw
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("natural") => "natural",
+        Some("skip") => "skip",
+        Some("network_error") => "network_error",
+        Some("app_close") => "app_close",
+        Some("device_change") => "device_change",
+        _ => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPlayEventRow {
+    pub id: i64,
+    pub track_id: String,
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    pub thumb_url: String,
+    pub url: String,
+    pub played_at: String,
+    pub listened_secs: f64,
+    pub duration_secs: f64,
+    pub completed: bool,
+    pub source_context: String,
+    pub end_reason: String,
+    pub profile_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredTrackRow {
+    pub id: String,
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_secs: Option<f64>,
+    pub thumb_url: String,
+    pub url: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RadioFeedbackRow {
+    pub profile_id: String,
+    pub item_key: String,
+    pub artist_key: String,
+    pub signal: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeeklyRediscoveryRow {
+    pub profile_id: String,
+    pub week_key: String,
+    pub items_json: String,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDeviceRow {
+    pub device_id: String,
+    pub profile_id: String,
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+    pub created_at: String,
+    pub last_seen: String,
+    pub revoked_at: Option<String>,
+}
+
+/// Normalizes a Connect v2 device role into the persisted vocabulary.
+pub fn normalize_device_role(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "viewer" => "viewer",
+        "contributor" => "contributor",
+        _ => "controller",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,7 +250,7 @@ impl PlayziDb {
             )
             .map_err(db_err)?;
 
-        if current < SCHEMA_VERSION {
+        if current < 1 {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
@@ -255,13 +349,254 @@ impl PlayziDb {
             let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             tx.execute(
                 "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![SCHEMA_VERSION, now],
+                params![1, now],
             )
             .map_err(db_err)?;
         }
 
+        if current < 2 {
+            tx.execute_batch("
+                CREATE TABLE content_filters (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL DEFAULT 'default',
+                    kind TEXT NOT NULL CHECK(kind IN ('channel_id','keyword','shorts')),
+                    value TEXT NOT NULL, scopes_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX content_by_profile ON content_filters(profile_id);
+                CREATE TABLE channel_preferences (
+                    profile_id TEXT NOT NULL DEFAULT 'default', channel_id TEXT NOT NULL, quality TEXT,
+                    audio_lang TEXT, subtitle_lang TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(profile_id,channel_id)
+                );
+                INSERT INTO schema_migrations(version,applied_at) VALUES(2,CURRENT_TIMESTAMP);
+            ").map_err(db_err)?;
+        }
+
+        if current < 3 {
+            tx.execute_batch("
+                ALTER TABLE play_events ADD COLUMN end_reason TEXT NOT NULL DEFAULT 'unknown';
+                ALTER TABLE play_events ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default';
+                ALTER TABLE play_events ADD COLUMN duration_secs REAL NOT NULL DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS idx_play_events_profile_played ON play_events(profile_id, played_at);
+                CREATE TABLE IF NOT EXISTS radio_feedback (
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    item_key TEXT NOT NULL DEFAULT '',
+                    artist_key TEXT NOT NULL DEFAULT '',
+                    signal TEXT NOT NULL CHECK(signal IN ('more','less','exclude')),
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(profile_id, item_key, artist_key)
+                );
+                CREATE TABLE IF NOT EXISTS weekly_rediscovery (
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    week_key TEXT NOT NULL,
+                    items_json TEXT NOT NULL,
+                    generated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(profile_id, week_key)
+                );
+                INSERT INTO schema_migrations(version, applied_at) VALUES(3, CURRENT_TIMESTAMP);
+            ").map_err(db_err)?;
+        }
+
+        if current < 4 {
+            tx.execute_batch("
+                CREATE TABLE IF NOT EXISTS paired_devices (
+                    device_id TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('viewer','contributor','controller')) DEFAULT 'controller',
+                    token_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    revoked_at TEXT,
+                    PRIMARY KEY(profile_id, device_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(token_hash);
+                INSERT INTO schema_migrations(version, applied_at) VALUES(4, CURRENT_TIMESTAMP);
+            ").map_err(db_err)?;
+        }
+
         tx.commit().map_err(db_err)?;
         Ok(())
+    }
+
+    pub fn get_kv_json(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            "SELECT value_json FROM kv_state WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn set_kv_json(&self, key: &str, value_json: &str) -> Result<()> {
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO kv_state (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![key, value_json, now],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_kv(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute("DELETE FROM kv_state WHERE key = ?1", params![key])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn upsert_paired_device(
+        &self,
+        profile_id: &str,
+        device_id: &str,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<PairedDeviceRow> {
+        let profile_id = normalize_profile_id(profile_id);
+        let role = normalize_device_role(role);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO paired_devices (device_id, profile_id, name, role, token_hash, created_at, last_seen, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL)
+             ON CONFLICT(profile_id, device_id) DO UPDATE SET
+                name = excluded.name,
+                role = excluded.role,
+                token_hash = excluded.token_hash,
+                last_seen = CURRENT_TIMESTAMP,
+                revoked_at = NULL",
+            params![device_id, profile_id, name, role, token_hash],
+        )
+        .map_err(db_err)?;
+        drop(conn);
+        self.get_paired_device(profile_id, device_id)?
+            .ok_or_else(|| CoreError::External("No se pudo leer el dispositivo guardado".into()))
+    }
+
+    pub fn find_active_paired_device_by_token_hash(
+        &self,
+        profile_id: &str,
+        token_hash: &str,
+    ) -> Result<Option<PairedDeviceRow>> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            "SELECT device_id, profile_id, name, role, token_hash, created_at, last_seen, revoked_at
+             FROM paired_devices
+             WHERE profile_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL",
+            params![profile_id, token_hash],
+            map_paired_device_row,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn get_paired_device(
+        &self,
+        profile_id: &str,
+        device_id: &str,
+    ) -> Result<Option<PairedDeviceRow>> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            "SELECT device_id, profile_id, name, role, token_hash, created_at, last_seen, revoked_at
+             FROM paired_devices
+             WHERE profile_id = ?1 AND device_id = ?2",
+            params![profile_id, device_id],
+            map_paired_device_row,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn list_paired_devices(&self, profile_id: &str) -> Result<Vec<PairedDeviceRow>> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_id, profile_id, name, role, token_hash, created_at, last_seen, revoked_at
+                 FROM paired_devices
+                 WHERE profile_id = ?1
+                 ORDER BY (revoked_at IS NOT NULL) ASC, last_seen DESC, created_at DESC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![profile_id], map_paired_device_row)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_paired_device_role(
+        &self,
+        profile_id: &str,
+        device_id: &str,
+        role: &str,
+    ) -> Result<Option<PairedDeviceRow>> {
+        let profile_id = normalize_profile_id(profile_id);
+        let role = normalize_device_role(role);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn
+            .execute(
+                "UPDATE paired_devices
+                 SET role = ?3
+                 WHERE profile_id = ?1 AND device_id = ?2",
+                params![profile_id, device_id, role],
+            )
+            .map_err(db_err)?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_paired_device(profile_id, device_id)
+    }
+
+    pub fn touch_paired_device_last_seen(&self, profile_id: &str, device_id: &str) -> Result<()> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "UPDATE paired_devices
+             SET last_seen = CURRENT_TIMESTAMP
+             WHERE profile_id = ?1 AND device_id = ?2",
+            params![profile_id, device_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn revoke_paired_device(&self, profile_id: &str, device_id: &str) -> Result<bool> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn
+            .execute(
+                "UPDATE paired_devices
+                 SET revoked_at = CURRENT_TIMESTAMP
+                 WHERE profile_id = ?1 AND device_id = ?2 AND revoked_at IS NULL",
+                params![profile_id, device_id],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_paired_device(&self, profile_id: &str, device_id: &str) -> Result<bool> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let changed = conn
+            .execute(
+                "DELETE FROM paired_devices
+                 WHERE profile_id = ?1 AND device_id = ?2",
+                params![profile_id, device_id],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
     }
 
     pub fn load_app_state(&self) -> Result<Option<AppState>> {
@@ -383,11 +718,19 @@ impl PlayziDb {
             .map(ToString::to_string)
             .unwrap_or_else(|| Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
         let listened = input.listened_secs.max(0.0);
+        let duration = input.duration_secs.max(0.0);
+        let end_reason = normalize_end_reason(input.end_reason.as_deref());
+        let profile_id = input
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::playback_session::DEFAULT_PROFILE_ID);
 
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         conn.execute(
-            "INSERT INTO play_events (track_id, video_id, title, channel, thumb_url, url, played_at, listened_secs, completed, source_context)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO play_events (track_id, video_id, title, channel, thumb_url, url, played_at, listened_secs, duration_secs, completed, source_context, end_reason, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 track_id,
                 video_id,
@@ -397,12 +740,196 @@ impl PlayziDb {
                 input.url.trim(),
                 played_at,
                 listened,
+                duration,
                 if input.completed { 1 } else { 0 },
                 input.source_context.trim(),
+                end_reason,
+                profile_id,
             ],
         )
         .map_err(db_err)?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn load_play_events_for_profile(&self, profile_id: &str) -> Result<Vec<StoredPlayEventRow>> {
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, track_id, video_id, title, channel, thumb_url, url, played_at, listened_secs, duration_secs, completed, source_context, end_reason, profile_id
+                 FROM play_events
+                 WHERE profile_id = ?1
+                 ORDER BY id ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![profile], |r| {
+                Ok(StoredPlayEventRow {
+                    id: r.get(0)?,
+                    track_id: r.get(1)?,
+                    video_id: r.get(2)?,
+                    title: r.get(3)?,
+                    channel: r.get(4)?,
+                    thumb_url: r.get(5)?,
+                    url: r.get(6)?,
+                    played_at: r.get(7)?,
+                    listened_secs: r.get(8)?,
+                    duration_secs: r.get(9)?,
+                    completed: r.get::<_, i64>(10)? != 0,
+                    source_context: r.get(11)?,
+                    end_reason: r.get(12)?,
+                    profile_id: r.get(13)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn load_tracks_for_radio(&self) -> Result<Vec<StoredTrackRow>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, video_id, title, channel, duration_secs, thumb_url, url, source
+                 FROM tracks
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(StoredTrackRow {
+                    id: r.get(0)?,
+                    video_id: r.get(1)?,
+                    title: r.get(2)?,
+                    channel: r.get(3)?,
+                    duration_secs: r.get(4)?,
+                    thumb_url: r.get(5)?,
+                    url: r.get(6)?,
+                    source: r.get(7)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn load_radio_feedback(&self, profile_id: &str) -> Result<Vec<RadioFeedbackRow>> {
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT profile_id, item_key, artist_key, signal, updated_at
+                 FROM radio_feedback
+                 WHERE profile_id = ?1
+                 ORDER BY item_key ASC, artist_key ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![profile], |r| {
+                Ok(RadioFeedbackRow {
+                    profile_id: r.get(0)?,
+                    item_key: r.get(1)?,
+                    artist_key: r.get(2)?,
+                    signal: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn upsert_radio_feedback(
+        &self,
+        profile_id: &str,
+        item_key: &str,
+        artist_key: &str,
+        signal: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        if !matches!(signal, "more" | "less" | "exclude") {
+            return Err(CoreError::Validation(format!("Invalid radio signal: {signal}")));
+        }
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO radio_feedback (profile_id, item_key, artist_key, signal, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, item_key, artist_key)
+             DO UPDATE SET signal = excluded.signal, updated_at = excluded.updated_at",
+            params![profile, item_key, artist_key, signal, updated_at],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_radio_feedback(
+        &self,
+        profile_id: &str,
+        item_key: &str,
+        artist_key: &str,
+    ) -> Result<()> {
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "DELETE FROM radio_feedback WHERE profile_id = ?1 AND item_key = ?2 AND artist_key = ?3",
+            params![profile, item_key, artist_key],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn clear_radio_feedback(&self, profile_id: &str) -> Result<()> {
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "DELETE FROM radio_feedback WHERE profile_id = ?1",
+            params![profile],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn load_weekly_rediscovery(
+        &self,
+        profile_id: &str,
+        week_key: &str,
+    ) -> Result<Option<WeeklyRediscoveryRow>> {
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.query_row(
+            "SELECT profile_id, week_key, items_json, generated_at
+             FROM weekly_rediscovery
+             WHERE profile_id = ?1 AND week_key = ?2",
+            params![profile, week_key],
+            |r| {
+                Ok(WeeklyRediscoveryRow {
+                    profile_id: r.get(0)?,
+                    week_key: r.get(1)?,
+                    items_json: r.get(2)?,
+                    generated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn save_weekly_rediscovery(
+        &self,
+        profile_id: &str,
+        week_key: &str,
+        items_json: &str,
+        generated_at: &str,
+    ) -> Result<()> {
+        let profile = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO weekly_rediscovery (profile_id, week_key, items_json, generated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id, week_key)
+             DO UPDATE SET items_json = excluded.items_json, generated_at = excluded.generated_at",
+            params![profile, week_key, items_json, generated_at],
+        )
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub fn query_wrapped(&self, range: &str) -> Result<WrappedStats> {
@@ -903,7 +1430,7 @@ fn build_fts_query(raw: &str) -> String {
     tokens.join(" ")
 }
 
-fn parse_timestamp(raw: &str) -> Option<NaiveDateTime> {
+pub(crate) fn parse_timestamp(raw: &str) -> Option<NaiveDateTime> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -938,6 +1465,28 @@ fn compute_streak_days(days: &BTreeSet<NaiveDate>) -> u64 {
         cursor -= Duration::days(1);
     }
     streak
+}
+
+fn normalize_profile_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        crate::playback_session::DEFAULT_PROFILE_ID
+    } else {
+        trimmed
+    }
+}
+
+fn map_paired_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairedDeviceRow> {
+    Ok(PairedDeviceRow {
+        device_id: row.get(0)?,
+        profile_id: row.get(1)?,
+        name: row.get(2)?,
+        role: row.get(3)?,
+        token_hash: row.get(4)?,
+        created_at: row.get(5)?,
+        last_seen: row.get(6)?,
+        revoked_at: row.get(7)?,
+    })
 }
 
 fn str_val<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -1000,6 +1549,8 @@ mod tests {
             completed: true,
             source_context: "music".into(),
             played_at: Some(today),
+            end_reason: None,
+            profile_id: None,
         })
         .unwrap();
         db.record_play_event(&PlayEventInput {
@@ -1014,6 +1565,8 @@ mod tests {
             completed: false,
             source_context: "music".into(),
             played_at: Some(yesterday),
+            end_reason: None,
+            profile_id: None,
         })
         .unwrap();
 
@@ -1035,5 +1588,62 @@ mod tests {
         assert_eq!(pending[0].last_error, "network timeout");
         db.delete_scrobble(qid).unwrap();
         assert_eq!(db.pending_scrobble_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn migration_v4_paired_devices_crud_revocation_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("playzi.db");
+        {
+            let db = PlayziDb::open(&db_path).unwrap();
+            let saved = db
+                .upsert_paired_device("default", "dev-phone-1", "Pixel 9", "viewer", "hash_abc")
+                .unwrap();
+            assert_eq!(saved.role, "viewer");
+            assert!(saved.revoked_at.is_none());
+
+            let found = db
+                .find_active_paired_device_by_token_hash("default", "hash_abc")
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.device_id, "dev-phone-1");
+
+            let updated = db
+                .update_paired_device_role("default", "dev-phone-1", "contributor")
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated.role, "contributor");
+
+            db.touch_paired_device_last_seen("default", "dev-phone-1")
+                .unwrap();
+
+            assert!(db.revoke_paired_device("default", "dev-phone-1").unwrap());
+            assert!(!db.revoke_paired_device("default", "dev-phone-1").unwrap());
+            assert!(
+                db.find_active_paired_device_by_token_hash("default", "hash_abc")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Re-pairing clears revoked_at
+            let repaired = db
+                .upsert_paired_device("default", "dev-phone-1", "Pixel 9 Pro", "controller", "hash_xyz")
+                .unwrap();
+            assert!(repaired.revoked_at.is_none());
+            assert_eq!(repaired.role, "controller");
+        }
+
+        // Reopen database and confirm persistence
+        let db = PlayziDb::open(&db_path).unwrap();
+        let devices = db.list_paired_devices("default").unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "Pixel 9 Pro");
+        assert!(
+            db.find_active_paired_device_by_token_hash("default", "hash_xyz")
+                .unwrap()
+                .is_some()
+        );
+        assert!(db.delete_paired_device("default", "dev-phone-1").unwrap());
+        assert!(db.list_paired_devices("default").unwrap().is_empty());
     }
 }

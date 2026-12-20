@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,7 +83,31 @@ fn clear_dir_contents(dir: &Path) -> (u64, usize) {
 
 /// Computes disk usage statistics across Playzi's media, thumbnail, cache, and log directories.
 pub fn compute_storage_stats(cfg: &AppConfig) -> StorageStats {
-    let (dl_bytes, dl_files) = dir_usage(&cfg.media_root);
+    // Deduplicate nested roots (e.g., default media/Videos and media/Musica inside media_root)
+    // so files are never double-counted.
+    let mut canonical_roots: Vec<PathBuf> = Vec::new();
+    for root in cfg.allowed_media_roots() {
+        let resolved = root.canonicalize().unwrap_or(root);
+        if !resolved.exists() {
+            continue;
+        }
+        if canonical_roots
+            .iter()
+            .any(|existing| resolved.starts_with(existing))
+        {
+            continue;
+        }
+        canonical_roots.retain(|existing| !existing.starts_with(&resolved));
+        canonical_roots.push(resolved);
+    }
+
+    let mut dl_bytes = 0u64;
+    let mut dl_files = 0usize;
+    for root in &canonical_roots {
+        let (b, f) = dir_usage(root);
+        dl_bytes = dl_bytes.saturating_add(b);
+        dl_files += f;
+    }
 
     let thumbs_dir = cfg.data_dir.join("thumbs");
     let (th_bytes, th_files) = dir_usage(&thumbs_dir);

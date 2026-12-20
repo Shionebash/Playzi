@@ -1,3 +1,4 @@
+import { windowQuality } from "./resources.js";
 import { api } from "../api.js";
 import { $, IS_TAURI, state } from "../state.js";
 import { findVideo, isUrl } from "../utils.js";
@@ -27,10 +28,12 @@ let _queueAddedPrefetchTimer = null;
 
 function _getQueuePrefetchCount() {
   const raw = state.config?.queuePrefetchCount;
-  if (raw === null || raw === undefined || raw === "") return PREFETCH_DEFAULT_COUNT;
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return PREFETCH_DEFAULT_COUNT;
-  return Math.max(0, Math.min(10, Math.trunc(n)));
+  const parsed = (raw === null || raw === undefined || raw === "") ? PREFETCH_DEFAULT_COUNT : Number(raw);
+  const count = Number.isFinite(parsed) ? Math.max(0, Math.min(10, Math.trunc(parsed))) : PREFETCH_DEFAULT_COUNT;
+  if (state.config?.performanceProfile === "lite") {
+    return Math.min(count, 1);
+  }
+  return count;
 }
 
 function _getQueuePrefetchDelaySecs() {
@@ -122,7 +125,7 @@ function _prefetchUpcomingItems({ allowMaturedAdded = true, playbackReady = fals
   _pruneQueueAddedTracking();
   const now = Date.now();
   const isAudio = state.player.sourceContext === "music" || state.player.audioOnly;
-  const rawQuality = state.config?.playbackQuality || "best";
+  const rawQuality = windowQuality(state.config?.playbackQuality);
   const upcoming = state.player.queue.slice(state.player.index + 1, state.player.index + 1 + count);
 
   for (const item of upcoming) {
@@ -249,7 +252,7 @@ function prefetchPlayback(url, forceAudio = false) {
   _markPrefetched(url);
   _prefetchInFlight += 1;
   const isAudio = forceAudio || String(url).includes("music.youtube.com");
-  const quality = encodeURIComponent(state.config?.playbackQuality || "best");
+  const quality = encodeURIComponent(windowQuality(state.config?.playbackQuality));
   if (IS_TAURI) {
     const endpoint = isAudio
       ? `/api/player/audio?url=${encodeURIComponent(url)}&prefetch=1`

@@ -1,5 +1,7 @@
 # Playzi Hub (Cloudflare Workers + Durable Objects)
 
+> **Status: Inactive / Not Used in Production.** Playzi uses [`vercel-hub/`](../vercel-hub/README.md) as its primary production hub (Friends, Watch Party, and Discord Activity). This directory is kept as an optional/legacy WebSocket relay reference.
+
 Lightweight, free-tier compatible WebSocket relay and social hub for Playzi Watch Party.
 
 ## Features

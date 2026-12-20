@@ -205,11 +205,7 @@ pub fn start_deeplink_listener(root: PathBuf, app: AppHandle) {
             let _ = writer.flush();
 
             if let Some(target) = parse_playzi_deeplink(raw_url) {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                let _ = crate::ensure_main_window(&app);
                 if let Some(pending) = app.try_state::<PendingDeepLink>() {
                     pending.set(target.clone());
                 }

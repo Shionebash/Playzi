@@ -11,6 +11,9 @@ const ENV_KEY_ORDER: &[&str] = &[
     "APP_HOST",
     "APP_PORT",
     "MEDIA_ROOT",
+    "VIDEO_DOWNLOAD_DIR",
+    "AUDIO_DOWNLOAD_DIR",
+    "DOWNLOAD_ORGANIZE_BY_FOLDER",
     "DATA_DIR",
     "STATE_FILE",
     "DEFAULT_PLAYER",
@@ -32,6 +35,9 @@ const ENV_KEY_ORDER: &[&str] = &[
     "SPONSORBLOCK_ENABLED",
     "SPONSORBLOCK_CATEGORIES",
     "MINIMIZE_TO_TRAY",
+    "TRAY_WEBVIEW_MODE",
+    "UI_THEME",
+    "UI_COLOR",
     "GLOBAL_SHORTCUTS_ENABLED",
     "HARDWARE_ACCELERATION",
     "DYNAMIC_AMBIENT_LIGHT",
@@ -39,6 +45,7 @@ const ENV_KEY_ORDER: &[&str] = &[
     "LOCAL_SERVER_ENABLED",
     "LOCAL_SERVER_PORT",
     "LOCAL_SERVER_LAN_ENABLED",
+    "LOCAL_SERVER_DISCOVERY_ENABLED",
     "SCROBBLING_ENABLED",
     "LISTENBRAINZ_TOKEN",
     "LASTFM_API_KEY",
@@ -73,6 +80,9 @@ pub struct PublicConfig {
     pub app_host: String,
     pub app_port: u16,
     pub media_root: String,
+    pub video_download_dir: String,
+    pub audio_download_dir: String,
+    pub download_organize_by_folder: bool,
     pub data_dir: String,
     pub default_player: String,
     pub players: PlayersConfig,
@@ -94,13 +104,22 @@ pub struct PublicConfig {
     pub sponsorblock_enabled: bool,
     pub sponsorblock_categories: Vec<String>,
     pub minimize_to_tray: bool,
+    pub tray_webview_mode: String,
+    pub ui_theme: String,
+    pub ui_color: String,
+    pub auto_audio_only_in_tray: bool,
+    pub performance_profile: String,
     pub global_shortcuts_enabled: bool,
     pub hardware_acceleration: bool,
+    pub ambient_light_enabled: bool,
     pub dynamic_ambient_light: bool,
     pub dynamic_album_theme: bool,
+    pub ui_animations_enabled: bool,
+    pub mascot_enabled: bool,
     pub local_server_enabled: bool,
     pub local_server_port: u16,
     pub local_server_lan_enabled: bool,
+    pub local_server_discovery_enabled: bool,
     pub scrobbling_enabled: bool,
     pub listenbrainz_token: String,
     pub lastfm_api_key: String,
@@ -113,6 +132,9 @@ pub struct PublicConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ConfigUpdate {
     pub media_root: Option<String>,
+    pub video_download_dir: Option<String>,
+    pub audio_download_dir: Option<String>,
+    pub download_organize_by_folder: Option<bool>,
     pub default_player: Option<String>,
     pub mpv_path: Option<String>,
     pub vlc_path: Option<String>,
@@ -134,13 +156,22 @@ pub struct ConfigUpdate {
     pub sponsorblock_enabled: Option<bool>,
     pub sponsorblock_categories: Option<Vec<String>>,
     pub minimize_to_tray: Option<bool>,
+    pub tray_webview_mode: Option<String>,
+    pub ui_theme: Option<String>,
+    pub ui_color: Option<String>,
+    pub auto_audio_only_in_tray: Option<bool>,
+    pub performance_profile: Option<String>,
     pub global_shortcuts_enabled: Option<bool>,
     pub hardware_acceleration: Option<bool>,
+    pub ambient_light_enabled: Option<bool>,
     pub dynamic_ambient_light: Option<bool>,
     pub dynamic_album_theme: Option<bool>,
+    pub ui_animations_enabled: Option<bool>,
+    pub mascot_enabled: Option<bool>,
     pub local_server_enabled: Option<bool>,
     pub local_server_port: Option<u16>,
     pub local_server_lan_enabled: Option<bool>,
+    pub local_server_discovery_enabled: Option<bool>,
     pub scrobbling_enabled: Option<bool>,
     pub listenbrainz_token: Option<String>,
     pub lastfm_api_key: Option<String>,
@@ -156,6 +187,9 @@ pub struct AppConfig {
     pub app_host: String,
     pub app_port: u16,
     pub media_root: PathBuf,
+    pub video_download_dir: PathBuf,
+    pub audio_download_dir: PathBuf,
+    pub download_organize_by_folder: bool,
     pub data_dir: PathBuf,
     pub state_file: PathBuf,
     pub default_player: String,
@@ -180,13 +214,22 @@ pub struct AppConfig {
     pub sponsorblock_enabled: bool,
     pub sponsorblock_categories: Vec<String>,
     pub minimize_to_tray: bool,
+    pub tray_webview_mode: String,
+    pub ui_theme: String,
+    pub ui_color: String,
+    pub auto_audio_only_in_tray: bool,
+    pub performance_profile: String,
     pub global_shortcuts_enabled: bool,
     pub hardware_acceleration: bool,
+    pub ambient_light_enabled: bool,
     pub dynamic_ambient_light: bool,
     pub dynamic_album_theme: bool,
+    pub ui_animations_enabled: bool,
+    pub mascot_enabled: bool,
     pub local_server_enabled: bool,
     pub local_server_port: u16,
     pub local_server_lan_enabled: bool,
+    pub local_server_discovery_enabled: bool,
     pub scrobbling_enabled: bool,
     pub listenbrainz_token: String,
     pub lastfm_api_key: String,
@@ -217,6 +260,20 @@ impl AppConfig {
         let app_host = get("APP_HOST", "127.0.0.1");
         let app_port = get("APP_PORT", "8765").parse::<u16>().unwrap_or(8765);
         let media_root = PathBuf::from(get("MEDIA_ROOT", &root.join("media").to_string_lossy()));
+        let video_download_dir = PathBuf::from(get(
+            "VIDEO_DOWNLOAD_DIR",
+            &media_root.join("Videos").to_string_lossy(),
+        ));
+        let audio_download_dir = PathBuf::from(get(
+            "AUDIO_DOWNLOAD_DIR",
+            &media_root.join("Musica").to_string_lossy(),
+        ));
+        let download_organize_by_folder = matches!(
+            get("DOWNLOAD_ORGANIZE_BY_FOLDER", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
         let data_dir = PathBuf::from(get("DATA_DIR", &root.join("data").to_string_lossy()));
         let state_file = PathBuf::from(get(
             "STATE_FILE",
@@ -231,7 +288,7 @@ impl AppConfig {
             .parse::<usize>()
             .unwrap_or(12)
             .clamp(1, 100);
-        let playback_quality = get("PLAYBACK_QUALITY", "best");
+        let playback_quality = get("PLAYBACK_QUALITY", "auto");
         let queue_prefetch_count = get("QUEUE_PREFETCH_COUNT", "1")
             .parse::<usize>()
             .unwrap_or(1)
@@ -316,6 +373,32 @@ impl AppConfig {
                 .as_str(),
             "1" | "true" | "yes" | "on"
         );
+        let tray_webview_mode = if let Some(raw) = file_map
+            .get("TRAY_WEBVIEW_MODE")
+            .cloned()
+            .or_else(|| std::env::var("TRAY_WEBVIEW_MODE").ok())
+            .filter(|v| !v.trim().is_empty())
+        {
+            normalize_tray_webview_mode(&raw)
+        } else if matches!(
+            get("HIBERNATE_WEBVIEW_ON_TRAY", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no" | "off"
+        ) {
+            "hide".to_string()
+        } else {
+            "suspend".to_string()
+        };
+        let ui_theme = normalize_ui_theme(&get("UI_THEME", "dark"));
+        let ui_color = normalize_ui_color(&get("UI_COLOR", "pink"));
+        let auto_audio_only_in_tray = matches!(
+            get("AUTO_AUDIO_ONLY_IN_TRAY", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let performance_profile = normalize_performance_profile(&get("PERFORMANCE_PROFILE", "balanced"));
         let global_shortcuts_enabled = matches!(
             get("GLOBAL_SHORTCUTS_ENABLED", "true")
                 .to_ascii_lowercase()
@@ -324,6 +407,12 @@ impl AppConfig {
         );
         let hardware_acceleration = matches!(
             get("HARDWARE_ACCELERATION", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let ambient_light_enabled = matches!(
+            get("AMBIENT_LIGHT_ENABLED", "true")
                 .to_ascii_lowercase()
                 .as_str(),
             "1" | "true" | "yes" | "on"
@@ -340,6 +429,18 @@ impl AppConfig {
                 .as_str(),
             "1" | "true" | "yes" | "on"
         );
+        let ui_animations_enabled = matches!(
+            get("UI_ANIMATIONS_ENABLED", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let mascot_enabled = matches!(
+            get("MASCOT_ENABLED", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
         let local_server_enabled = matches!(
             get("LOCAL_SERVER_ENABLED", "false")
                 .to_ascii_lowercase()
@@ -352,6 +453,12 @@ impl AppConfig {
             .clamp(1024, 65535);
         let local_server_lan_enabled = matches!(
             get("LOCAL_SERVER_LAN_ENABLED", "false")
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+        let local_server_discovery_enabled = matches!(
+            get("LOCAL_SERVER_DISCOVERY_ENABLED", "false")
                 .to_ascii_lowercase()
                 .as_str(),
             "1" | "true" | "yes" | "on"
@@ -397,6 +504,9 @@ impl AppConfig {
             app_host,
             app_port,
             media_root,
+            video_download_dir,
+            audio_download_dir,
+            download_organize_by_folder,
             data_dir,
             state_file,
             default_player,
@@ -421,13 +531,22 @@ impl AppConfig {
             sponsorblock_enabled,
             sponsorblock_categories,
             minimize_to_tray,
+            tray_webview_mode,
+            ui_theme,
+            ui_color,
+            auto_audio_only_in_tray,
+            performance_profile,
             global_shortcuts_enabled,
             hardware_acceleration,
+            ambient_light_enabled,
             dynamic_ambient_light,
             dynamic_album_theme,
+            ui_animations_enabled,
+            mascot_enabled,
             local_server_enabled,
             local_server_port,
             local_server_lan_enabled,
+            local_server_discovery_enabled,
             scrobbling_enabled,
             listenbrainz_token,
             lastfm_api_key,
@@ -437,8 +556,34 @@ impl AppConfig {
         }
     }
 
+    pub fn download_dir_for_kind(&self, kind: &str) -> &Path {
+        if kind.eq_ignore_ascii_case("audio") {
+            &self.audio_download_dir
+        } else {
+            &self.video_download_dir
+        }
+    }
+
+    /// Returns deduplicated allowed media roots covering legacy `media_root`,
+    /// `video_download_dir`, and `audio_download_dir`.
+    pub fn allowed_media_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(3);
+        for candidate in [
+            self.media_root.clone(),
+            self.video_download_dir.clone(),
+            self.audio_download_dir.clone(),
+        ] {
+            if !roots.iter().any(|existing: &PathBuf| existing == &candidate) {
+                roots.push(candidate);
+            }
+        }
+        roots
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.media_root)?;
+        fs::create_dir_all(&self.video_download_dir)?;
+        fs::create_dir_all(&self.audio_download_dir)?;
         fs::create_dir_all(&self.data_dir)?;
         Ok(())
     }
@@ -448,6 +593,9 @@ impl AppConfig {
             app_host: self.app_host.clone(),
             app_port: self.app_port,
             media_root: self.media_root.to_string_lossy().into_owned(),
+            video_download_dir: self.video_download_dir.to_string_lossy().into_owned(),
+            audio_download_dir: self.audio_download_dir.to_string_lossy().into_owned(),
+            download_organize_by_folder: self.download_organize_by_folder,
             data_dir: self.data_dir.to_string_lossy().into_owned(),
             default_player: self.default_player.clone(),
             players: PlayersConfig {
@@ -472,13 +620,22 @@ impl AppConfig {
             sponsorblock_enabled: self.sponsorblock_enabled,
             sponsorblock_categories: self.sponsorblock_categories.clone(),
             minimize_to_tray: self.minimize_to_tray,
+            tray_webview_mode: self.tray_webview_mode.clone(),
+            ui_theme: self.ui_theme.clone(),
+            ui_color: self.ui_color.clone(),
+            auto_audio_only_in_tray: self.auto_audio_only_in_tray,
+            performance_profile: self.performance_profile.clone(),
             global_shortcuts_enabled: self.global_shortcuts_enabled,
             hardware_acceleration: self.hardware_acceleration,
+            ambient_light_enabled: self.ambient_light_enabled,
             dynamic_ambient_light: self.dynamic_ambient_light,
             dynamic_album_theme: self.dynamic_album_theme,
+            ui_animations_enabled: self.ui_animations_enabled,
+            mascot_enabled: self.mascot_enabled,
             local_server_enabled: self.local_server_enabled,
             local_server_port: self.local_server_port,
             local_server_lan_enabled: self.local_server_lan_enabled,
+            local_server_discovery_enabled: self.local_server_discovery_enabled,
             scrobbling_enabled: self.scrobbling_enabled,
             listenbrainz_token: self.listenbrainz_token.clone(),
             lastfm_api_key: self.lastfm_api_key.clone(),
@@ -546,6 +703,28 @@ impl ConfigStore {
             patch.search_limit.map(|n| n.clamp(1, 100).to_string()),
         );
         apply_non_empty("PLAYBACK_QUALITY", patch.playback_quality);
+        if let Some(v) = patch.video_download_dir {
+            let s = sanitize_env_value(&v);
+            if s.is_empty() {
+                env_map.remove("VIDEO_DOWNLOAD_DIR");
+            } else {
+                env_map.insert("VIDEO_DOWNLOAD_DIR".to_string(), s);
+            }
+        }
+        if let Some(v) = patch.audio_download_dir {
+            let s = sanitize_env_value(&v);
+            if s.is_empty() {
+                env_map.remove("AUDIO_DOWNLOAD_DIR");
+            } else {
+                env_map.insert("AUDIO_DOWNLOAD_DIR".to_string(), s);
+            }
+        }
+        if let Some(v) = patch.download_organize_by_folder {
+            env_map.insert(
+                "DOWNLOAD_ORGANIZE_BY_FOLDER".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
         if let Some(n) = patch.queue_prefetch_count {
             env_map.insert("QUEUE_PREFETCH_COUNT".to_string(), n.clamp(0, 10).to_string());
         }
@@ -616,6 +795,30 @@ impl ConfigStore {
                 if v { "true" } else { "false" }.to_string(),
             );
         }
+        if let Some(mode) = patch.tray_webview_mode {
+            env_map.insert(
+                "TRAY_WEBVIEW_MODE".to_string(),
+                normalize_tray_webview_mode(&mode),
+            );
+        }
+        if let Some(theme) = patch.ui_theme {
+            env_map.insert("UI_THEME".to_string(), normalize_ui_theme(&theme));
+        }
+        if let Some(color) = patch.ui_color {
+            env_map.insert("UI_COLOR".to_string(), normalize_ui_color(&color));
+        }
+        if let Some(v) = patch.auto_audio_only_in_tray {
+            env_map.insert(
+                "AUTO_AUDIO_ONLY_IN_TRAY".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(profile) = patch.performance_profile {
+            env_map.insert(
+                "PERFORMANCE_PROFILE".to_string(),
+                normalize_performance_profile(&profile),
+            );
+        }
         if let Some(v) = patch.global_shortcuts_enabled {
             env_map.insert(
                 "GLOBAL_SHORTCUTS_ENABLED".to_string(),
@@ -628,6 +831,12 @@ impl ConfigStore {
                 if v { "true" } else { "false" }.to_string(),
             );
         }
+        if let Some(v) = patch.ambient_light_enabled {
+            env_map.insert(
+                "AMBIENT_LIGHT_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
         if let Some(v) = patch.dynamic_ambient_light {
             env_map.insert(
                 "DYNAMIC_AMBIENT_LIGHT".to_string(),
@@ -637,6 +846,18 @@ impl ConfigStore {
         if let Some(v) = patch.dynamic_album_theme {
             env_map.insert(
                 "DYNAMIC_ALBUM_THEME".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.ui_animations_enabled {
+            env_map.insert(
+                "UI_ANIMATIONS_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.mascot_enabled {
+            env_map.insert(
+                "MASCOT_ENABLED".to_string(),
                 if v { "true" } else { "false" }.to_string(),
             );
         }
@@ -655,6 +876,12 @@ impl ConfigStore {
         if let Some(v) = patch.local_server_lan_enabled {
             env_map.insert(
                 "LOCAL_SERVER_LAN_ENABLED".to_string(),
+                if v { "true" } else { "false" }.to_string(),
+            );
+        }
+        if let Some(v) = patch.local_server_discovery_enabled {
+            env_map.insert(
+                "LOCAL_SERVER_DISCOVERY_ENABLED".to_string(),
                 if v { "true" } else { "false" }.to_string(),
             );
         }
@@ -713,6 +940,39 @@ fn read_env_map(path: &Path) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+fn normalize_performance_profile(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quality" | "high" => "quality".to_string(),
+        "lite" | "light" => "lite".to_string(),
+        "balanced" => "balanced".to_string(),
+        "custom" => "custom".to_string(),
+        _ => "balanced".to_string(),
+    }
+}
+
+fn normalize_tray_webview_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "suspend" | "destroy" | "hide" => raw.trim().to_ascii_lowercase(),
+        _ => "suspend".to_string(),
+    }
+}
+
+fn normalize_ui_theme(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        _ => "dark".to_string(),
+    }
+}
+
+fn normalize_ui_color(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pink" | "amber" | "blue" | "purple" | "green" | "teal" => {
+            raw.trim().to_ascii_lowercase()
+        }
+        _ => "pink".to_string(),
+    }
 }
 
 fn sanitize_env_value(raw: &str) -> String {
@@ -787,5 +1047,112 @@ mod tests {
         let reloaded = AppConfig::load_from_root(dir.path());
         assert!(!reloaded.hardware_acceleration);
         assert!(reloaded.dynamic_ambient_light);
+    }
+
+    #[test]
+    fn tray_webview_mode_and_ui_theme_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::load_from_root(dir.path());
+        let initial = store.public_config();
+        assert_eq!(initial.tray_webview_mode, "suspend");
+        assert_eq!(initial.ui_theme, "dark");
+        assert_eq!(initial.ui_color, "pink");
+
+        let updated = store
+            .update(ConfigUpdate {
+                tray_webview_mode: Some("destroy".to_string()),
+                ui_theme: Some("light".to_string()),
+                ui_color: Some("teal".to_string()),
+                ..Default::default()
+            })
+            .expect("config update");
+        assert_eq!(updated.tray_webview_mode, "destroy");
+        assert_eq!(updated.ui_theme, "light");
+        assert_eq!(updated.ui_color, "teal");
+
+        let reloaded = AppConfig::load_from_root(dir.path());
+        assert_eq!(reloaded.tray_webview_mode, "destroy");
+        assert_eq!(reloaded.ui_theme, "light");
+        assert_eq!(reloaded.ui_color, "teal");
+    }
+
+    #[test]
+    fn visual_quality_toggles_persist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::load_from_root(dir.path());
+        let initial = store.public_config();
+        assert_eq!(initial.performance_profile, "balanced");
+        assert!(initial.ambient_light_enabled);
+        assert!(initial.ui_animations_enabled);
+        assert!(initial.mascot_enabled);
+
+        let updated = store
+            .update(ConfigUpdate {
+                performance_profile: Some("light".to_string()),
+                ambient_light_enabled: Some(false),
+                ui_animations_enabled: Some(false),
+                mascot_enabled: Some(false),
+                ..Default::default()
+            })
+            .expect("config update");
+        assert_eq!(updated.performance_profile, "lite");
+        assert!(!updated.ambient_light_enabled);
+        assert!(!updated.ui_animations_enabled);
+        assert!(!updated.mascot_enabled);
+
+        let reloaded = AppConfig::load_from_root(dir.path());
+        assert_eq!(reloaded.performance_profile, "lite");
+        assert!(!reloaded.ambient_light_enabled);
+        assert!(!reloaded.ui_animations_enabled);
+        assert!(!reloaded.mascot_enabled);
+    }
+
+    #[test]
+    fn separate_download_dirs_defaults_overrides_and_reset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom_videos = dir.path().join("MyVideos");
+        let custom_music = dir.path().join("MyMusic");
+
+        let store = ConfigStore::load_from_root(dir.path());
+        let initial = store.public_config();
+        assert_eq!(
+            PathBuf::from(&initial.video_download_dir),
+            PathBuf::from(&initial.media_root).join("Videos")
+        );
+        assert_eq!(
+            PathBuf::from(&initial.audio_download_dir),
+            PathBuf::from(&initial.media_root).join("Musica")
+        );
+        assert!(initial.download_organize_by_folder);
+
+        let updated = store
+            .update(ConfigUpdate {
+                video_download_dir: Some(custom_videos.to_string_lossy().into_owned()),
+                audio_download_dir: Some(custom_music.to_string_lossy().into_owned()),
+                download_organize_by_folder: Some(false),
+                ..Default::default()
+            })
+            .expect("config update");
+        assert_eq!(PathBuf::from(&updated.video_download_dir), custom_videos);
+        assert_eq!(PathBuf::from(&updated.audio_download_dir), custom_music);
+        assert!(!updated.download_organize_by_folder);
+        assert!(custom_videos.is_dir());
+        assert!(custom_music.is_dir());
+
+        let reset = store
+            .update(ConfigUpdate {
+                video_download_dir: Some(String::new()),
+                audio_download_dir: Some(String::new()),
+                ..Default::default()
+            })
+            .expect("config reset");
+        assert_eq!(
+            PathBuf::from(&reset.video_download_dir),
+            PathBuf::from(&reset.media_root).join("Videos")
+        );
+        assert_eq!(
+            PathBuf::from(&reset.audio_download_dir),
+            PathBuf::from(&reset.media_root).join("Musica")
+        );
     }
 }

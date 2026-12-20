@@ -8,7 +8,32 @@ pub(super) async fn dispatch_catalog_routes(
     body: Value,
 ) -> Result<RouteDispatch, String> {
     let res = match (method, path) {
-        ("GET", "/api/search") => {
+        ("POST", "/api/content/playback") => {
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            let settings = db.content(playzi_core::playback_session::DEFAULT_PROFILE_ID, &Value::Null)?;
+            let id = body["channelId"].as_str().unwrap_or("");
+            Ok(playzi_core::db::content::playback_preferences(
+                &body["manual"],
+                &settings["preferences"][id],
+                &json!({"playbackQuality":runtime.config.snapshot().playback_quality}),
+            ))
+        }
+        ("POST", "/api/content") => {
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            db.content(playzi_core::playback_session::DEFAULT_PROFILE_ID, &body)
+        }
+        ("POST", "/api/content/filter") | ("GET", "/api/search") => {
+            let db = runtime.state.db().map_err(|e| e.to_string())?;
+            let content = db.content(playzi_core::playback_session::DEFAULT_PROFILE_ID, &Value::Null)?;
+            let rules = content["rules"].as_array().unwrap();
+            let show = runtime.config.snapshot().show_shorts;
+            let bypass = query.get("bypass_filters").is_some_and(|s| s == "true") || body["bypass_filters"] == true;
+            use playzi_core::db::content::filtered;
+            if method == "POST" {
+                let scope = body["scope"].as_str().unwrap_or("home");
+                let items = body["items"].as_array().cloned().unwrap_or_default();
+                return Ok(RouteDispatch::Matched(filtered(items, rules, scope, show, bypass, usize::MAX)));
+            }
             let q = query.get("q").map(String::as_str).unwrap_or("");
             let scope = query.get("scope").map(String::as_str).unwrap_or("youtube");
             let filter = query.get("search_filter").map(String::as_str);
@@ -16,23 +41,32 @@ pub(super) async fn dispatch_catalog_routes(
             let limit = query
                 .get("limit")
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(default_limit);
+                .unwrap_or(default_limit).clamp(1, 100);
+            let apply = |items: Value| filtered(items.as_array().cloned().unwrap_or_default(), rules, "search", show, bypass, limit);
 
+            let needs_more = |batch: &[playzi_core::youtube::MediaItem]| {
+                let result = apply(json!(batch));
+                result["hidden_count"] != 0 && result["items"].as_array().unwrap().len() < limit
+            };
             let items = if scope.eq_ignore_ascii_case("music")
                 || scope.eq_ignore_ascii_case("ytmusic")
             {
                 let ytm = runtime.build_ytmusic_client().map_err(|e| e.to_string())?;
-                ytm.search_music(q, filter, limit)
+                ytm.search_candidates(q, filter, limit, needs_more)
                     .await
                     .map_err(|e| e.to_string())?
             } else {
                 runtime
                     .youtube
-                    .search(q, limit)
+                    .search_candidates(q, limit, needs_more)
                     .await
                     .map_err(|e| e.to_string())?
             };
-            Ok(json!({ "items": items }))
+            let mut result = apply(json!(items));
+            if query.get("include_candidates").is_some_and(|s| s == "true") {
+                result["candidates"] = json!(items);
+            }
+            Ok(result)
         }
         ("GET", "/api/downloads") => {
             let items = runtime.downloads.list_downloads().map_err(|e| e.to_string())?;
@@ -68,6 +102,12 @@ pub(super) async fn dispatch_catalog_routes(
                 .to_string();
             let quality = body
                 .get("quality")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let audio_format = body
+                .get("audioFormat")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -176,6 +216,7 @@ pub(super) async fn dispatch_catalog_routes(
                 items,
                 kind,
                 quality,
+                audio_format,
                 collection: Some(collection),
                 batch_title: Some(batch_title),
                 skip_existing,
@@ -197,9 +238,32 @@ pub(super) async fn dispatch_catalog_routes(
             let items = runtime.downloads.list_library().map_err(|e| e.to_string())?;
             Ok(json!({ "items": items }))
         }
+        ("POST", "/api/library/prune-missing") => {
+            let removed = runtime
+                .downloads
+                .prune_missing_library_items()
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
         ("GET", "/api/history") => {
             let items = list_history(&runtime.state).map_err(|e| e.to_string())?;
             Ok(json!({ "items": items }))
+        }
+        ("POST", "/api/history") => {
+            let has_url = body
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_target = body
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_url && !has_target {
+                return Err("Se requiere url o target para registrar historial".into());
+            }
+            let item = playzi_core::history::add_history_event(&runtime.state, body)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "item": item }))
         }
         ("GET", "/api/channels") => {
             let items = list_channels(&runtime.state).map_err(|e| e.to_string())?;

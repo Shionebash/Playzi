@@ -1,8 +1,9 @@
 import { api } from "../api.js";
 import { refreshLists, refreshSummary } from "../auth.js";
-import { $, DEFAULT_MUSIC_SEARCH_LIMIT, state } from "../state.js";
+import { notifyMascotSessionEvent } from "../player/mascot.js";
+import { $, DEFAULT_MUSIC_SEARCH_LIMIT, IS_TAURI, state } from "../state.js";
 import { setView } from "../theme.js";
-import { escapeHtml, findMatchingPlaylistByUrl, thumbSrc, toast } from "../utils.js";
+import { escapeHtml, findMatchingPlaylistByUrl, pickFolder, thumbSrc, toast } from "../utils.js";
 
 export function openAddToPlaylistModal(url, meta) {
   const playlists = state.playlists;
@@ -48,6 +49,7 @@ export function openAddToPlaylistModal(url, meta) {
       try {
         await api.post(`/api/playlists/${btn.dataset.addToPlId}/items`, { url, ...meta });
         toast("Agregado a playlist ✓");
+        notifyMascotSessionEvent("favorite");
         close();
         const data = await api.get("/api/playlists");
         state.playlists = data.items || [];
@@ -64,6 +66,7 @@ export function openAddToPlaylistModal(url, meta) {
       const pl = await api.post("/api/playlists", { name });
       await api.post(`/api/playlists/${pl.id}/items`, { url, ...meta });
       toast(`Playlist "${name}" creada y item agregado ✓`);
+      notifyMascotSessionEvent("favorite");
       close();
       const data = await api.get("/api/playlists");
       state.playlists = data.items || [];
@@ -74,20 +77,42 @@ export function openAddToPlaylistModal(url, meta) {
 export function openDownloadModal(item, kind, presetCollection = "") {
   const root = $("#modalRoot");
   const isAudio = kind === "audio";
+  let quality = "1080p";
+  let audioFormat = String(state.config?.audioFormat || "opus").toLowerCase();
+  if (!["opus", "mp3", "m4a"].includes(audioFormat)) audioFormat = "opus";
+  const dirKey = isAudio ? "audioDownloadDir" : "videoDownloadDir";
+  const currentDir = () => String(state.config?.[dirKey] || state.config?.mediaRoot || "");
+
   root.innerHTML = `
     <div class="modal-backdrop">
       <div class="modal">
         <h2>${escapeHtml(isAudio ? "Descargar audio" : "Descargar video")}</h2>
         <p>${escapeHtml(item.title)}</p>
-        <div class="field">
-          <label>Calidad</label>
-          <div class="pills">
-            ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-quality="${q}" ${isAudio ? 'style="display:none"' : ""}>${q}</button>`).join("")}
+        ${isAudio ? `
+          <div class="field">
+            <label>Formato de audio</label>
+            <div class="pills">
+              ${[["opus", "OPUS"], ["mp3", "MP3"], ["m4a", "M4A"]].map(([fmt, label]) => `<button class="pill ${audioFormat === fmt ? "active" : ""}" type="button" data-audio-format="${fmt}">${label}</button>`).join("")}
+            </div>
           </div>
-        </div>
+        ` : `
+          <div class="field">
+            <label>Calidad</label>
+            <div class="pills">
+              ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-quality="${q}">${q}</button>`).join("")}
+            </div>
+          </div>
+        `}
         <div class="field">
           <label>Colección</label>
           <input id="collectionInput" class="form-input" placeholder="Opcional" value="${escapeHtml(presetCollection)}">
+        </div>
+        <div class="field">
+          <label>Carpeta de destino (${isAudio ? "Música" : "Vídeos"})</label>
+          <div class="modal-folder-preview">
+            <span class="modal-folder-path" id="downloadModalDirPreview" title="${escapeHtml(currentDir())}">${escapeHtml(currentDir() || "Predeterminada")}</span>
+            ${IS_TAURI ? `<button class="btn btn-subtle btn-sm" type="button" id="downloadModalPickDir">Cambiar...</button>` : ""}
+          </div>
         </div>
         <div class="modal-actions">
           <button class="btn btn-ghost" type="button" id="cancelModal">Cancelar</button>
@@ -96,20 +121,90 @@ export function openDownloadModal(item, kind, presetCollection = "") {
       </div>
     </div>
   `;
-  let quality = "1080p";
   root.querySelectorAll("[data-quality]").forEach((btn) => {
     btn.addEventListener("click", () => {
       quality = btn.dataset.quality;
       root.querySelectorAll("[data-quality]").forEach((b) => b.classList.toggle("active", b === btn));
     });
   });
+  root.querySelectorAll("[data-audio-format]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      audioFormat = btn.dataset.audioFormat;
+      root.querySelectorAll("[data-audio-format]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+  const pickBtn = $("#downloadModalPickDir");
+  if (pickBtn) {
+    pickBtn.onclick = async () => {
+      const selected = await pickFolder(
+        currentDir(),
+        isAudio ? "Carpeta para descargas de música" : "Carpeta para descargas de vídeos",
+      );
+      if (!selected) return;
+      try {
+        const saved = await api.post("/api/config", { [dirKey]: selected });
+        state.config = { ...(state.config || {}), ...saved };
+        const preview = $("#downloadModalDirPreview");
+        if (preview) {
+          preview.textContent = selected;
+          preview.title = selected;
+        }
+        toast("Carpeta de destino actualizada");
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
   $("#cancelModal").onclick = () => root.innerHTML = "";
   $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) root.innerHTML = ""; };
   $("#confirmDownload").onclick = async () => {
     const collection = $("#collectionInput")?.value || "";
     root.innerHTML = "";
-    await startDownload(item, kind, quality, collection);
+    await startDownload(item, kind, isAudio ? null : quality, collection, isAudio ? audioFormat : null);
   };
+}
+
+export function openDeleteLibraryModal(item, onDeleted = null) {
+  const root = $("#modalRoot");
+  if (!root || !item) return;
+  const fileExists = item.fileExists !== false;
+  root.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal">
+        <h2>Eliminar de la biblioteca</h2>
+        <p style="margin-bottom:8px"><strong>${escapeHtml(item.title || "Archivo local")}</strong></p>
+        ${item.path ? `<div class="modal-folder-path modal-folder-path--block" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</div>` : ""}
+        <p class="meta" style="margin-top:8px">
+          ${fileExists
+            ? `Tamaño: ${escapeHtml(item.size || "--")}. Elige si deseas quitar solo la entrada de Playzi o borrar también el archivo del disco.`
+            : "El archivo ya no existe en el disco. Puedes quitar esta entrada fantasma de la biblioteca."}
+        </p>
+        <div class="modal-actions modal-actions--wrap">
+          <button class="btn btn-ghost" type="button" id="cancelDeleteLibModal">Cancelar</button>
+          <button class="btn btn-subtle" type="button" id="deleteLibOnlyBtn">Solo quitar de Playzi</button>
+          ${fileExists ? `<button class="btn btn-danger" type="button" id="deleteLibDiskBtn">Eliminar también del disco</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+
+  const close = () => { root.innerHTML = ""; };
+  const perform = async (deleteFile) => {
+    close();
+    try {
+      await api.delete(`/api/library/${encodeURIComponent(item.id)}?deleteFile=${deleteFile ? "1" : "0"}`);
+      toast(deleteFile ? "Entrada y archivo eliminados" : "Quitado de la biblioteca");
+      await refreshSummary();
+      if (typeof onDeleted === "function") onDeleted();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  $("#cancelDeleteLibModal").onclick = close;
+  $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) close(); };
+  $("#deleteLibOnlyBtn").onclick = () => perform(false);
+  const diskBtn = $("#deleteLibDiskBtn");
+  if (diskBtn) diskBtn.onclick = () => perform(true);
 }
 
 export function openPlaylistDownloadModal({
@@ -354,9 +449,9 @@ export function openImportPlaylistModal(url = "") {
   };
 }
 
-async function startDownload(item, kind, quality = "1080p", collection = "") {
+async function startDownload(item, kind, quality = "1080p", collection = "", audioFormat = null) {
   try {
-    await api.post("/api/downloads", {
+    const payload = {
       url: item.url || state.query.trim(),
       title: item.title,
       channel: item.channel || item.sourceChannelName,
@@ -364,7 +459,9 @@ async function startDownload(item, kind, quality = "1080p", collection = "") {
       kind,
       quality,
       collection,
-    });
+    };
+    if (audioFormat) payload.audioFormat = audioFormat;
+    await api.post("/api/downloads", payload);
     toast("Descarga iniciada");
     setView("downloads");
     await refreshSummary();

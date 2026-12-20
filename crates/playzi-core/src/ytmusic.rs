@@ -40,6 +40,8 @@ pub struct MusicPlaylistSummary {
     pub subtitle: String,
     pub url: String,
     pub thumbnail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collage_thumbnails: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,12 +312,39 @@ impl YtMusicClient {
         if query.is_empty() {
             return Ok(Vec::new());
         }
+        self.search_candidates(query, filter, limit, |_| false).await
+    }
+
+    pub async fn search_candidates(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        limit: usize,
+        needs_more: impl Fn(&[MediaItem]) -> bool,
+    ) -> Result<Vec<MediaItem>> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let mut payload = json!({ "query": query });
         if let Some(params) = filter.and_then(search_filter_params) {
             payload["params"] = Value::String(params.to_string());
         }
-        let data = self.post_innertube("search", payload).await?;
+        let mut data = self.post_innertube("search", payload).await?;
         let mut items = parse_music_items(&data, limit.clamp(1, 50));
+        if needs_more(&items) {
+            items = parse_music_items(&data, 100);
+            for _ in 0..2 {
+                if !needs_more(&items) { break; }
+                let Some(token) = extract_music_continuation(&data) else { break; };
+                let Ok(next) = self.post_innertube("search", json!({"continuation": token})).await else { break; };
+                data = next;
+                for item in parse_music_items(&data, 50) {
+                    if !items.iter().any(|old| old.id == item.id) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
         self.enrich_missing_durations(&mut items).await;
         if let Some(f) = filter {
             for item in &mut items {
@@ -356,7 +385,9 @@ impl YtMusicClient {
         let mut songs = parse_music_items(&data, 50);
 
         let mut extra_pages = 0usize;
-        while extra_pages + 1 < max_pages {
+        while extra_pages + 1 < max_pages
+            || (extra_pages < 2 && crate::db::content::needs_refill(store, &songs))
+        {
             let Some(token) = extract_music_continuation(&data) else {
                 break;
             };
@@ -700,7 +731,42 @@ impl YtMusicClient {
             ));
         }
         let data = self.browse("FEmusic_liked_playlists").await?;
-        let playlists = parse_music_playlists(&data, 40);
+        let mut playlists = parse_music_playlists(&data, 40);
+
+        // Enrich up to 6 playlists missing a real cover (or using a placeholder) with up to 4
+        // track covers so the UI can render a crisp 2x2 collage immediately.
+        let mut enriched = 0usize;
+        for p in &mut playlists {
+            if enriched >= 6 {
+                break;
+            }
+            if is_placeholder_playlist_thumb(&p.thumbnail) && p.collage_thumbnails.len() < 2 {
+                enriched += 1;
+                if let Ok(songs) = self.fetch_playlist_songs_with_limit(&p.id, Some(8)).await {
+                    let mut covers = Vec::new();
+                    let mut seen = HashSet::new();
+                    for s in songs {
+                        if let Some(t) = s.thumbnail
+                            && !t.trim().is_empty()
+                            && seen.insert(t.clone())
+                        {
+                            covers.push(t);
+                            if covers.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                    if !covers.is_empty() {
+                        if p.thumbnail.is_empty() || is_placeholder_playlist_thumb(&p.thumbnail) {
+                            p.thumbnail = covers[0].clone();
+                        }
+                        if covers.len() >= 2 {
+                            p.collage_thumbnails = covers;
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(st) = store {
             let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -962,7 +1028,7 @@ pub fn parse_music_playlists(data: &Value, limit: usize) -> Vec<MusicPlaylistSum
         }
         let title = text_from_node(renderer.get("title")).unwrap_or_else(|| "Playlist".into());
         let subtitle = text_from_node(renderer.get("subtitle")).unwrap_or_default();
-        let thumbnail = first_nested_thumbnail(renderer).unwrap_or_default();
+        let (thumbnail, collage_thumbnails) = extract_playlist_thumbnails(renderer);
 
         playlists.push(MusicPlaylistSummary {
             url: format!("https://music.youtube.com/playlist?list={playlist_id}"),
@@ -970,6 +1036,7 @@ pub fn parse_music_playlists(data: &Value, limit: usize) -> Vec<MusicPlaylistSum
             title,
             subtitle,
             thumbnail,
+            collage_thumbnails,
         });
         if playlists.len() >= limit {
             break;
@@ -1245,6 +1312,57 @@ fn first_string_field(node: &Value, key: &str) -> Option<String> {
     }
 }
 
+fn collect_nested_thumbnails(node: &Value, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    match node {
+        Value::Object(map) => {
+            let mut handled_thumbs = false;
+            if let Some(t) = map.get("thumbnails")
+                && let Some(url) = last_thumbnail_url(Some(t))
+                && !url.trim().is_empty()
+            {
+                handled_thumbs = true;
+                if seen.insert(url.clone()) {
+                    out.push(url);
+                }
+            }
+            for (k, v) in map {
+                if k == "thumbnails" && handled_thumbs {
+                    continue;
+                }
+                collect_nested_thumbnails(v, out, seen);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_nested_thumbnails(v, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn extract_playlist_thumbnails(renderer: &Value) -> (String, Vec<String>) {
+    if let Some(tr) = renderer.get("thumbnailRenderer") {
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        collect_nested_thumbnails(tr, &mut urls, &mut seen);
+        if urls.len() >= 2 {
+            let collage: Vec<String> = urls.iter().take(4).cloned().collect();
+            return (urls[0].clone(), collage);
+        }
+        if let Some(single) = urls.into_iter().next() {
+            return (single, Vec::new());
+        }
+    }
+    let fallback = first_nested_thumbnail(renderer).unwrap_or_default();
+    (fallback, Vec::new())
+}
+
+pub fn is_placeholder_playlist_thumb(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.is_empty() || lower.contains("no_thumbnail") || lower.contains("default_playlist")
+}
+
 fn first_nested_thumbnail(node: &Value) -> Option<String> {
     if let Some(url) = last_thumbnail_url(Some(node)) {
         return Some(url);
@@ -1339,5 +1457,40 @@ mod tests {
             extract_playlist_continuation(&data, true).as_deref(),
             Some("PAGE_2_TOKEN")
         );
+    }
+
+    #[test]
+    fn extract_playlist_thumbnails_handles_mixart_and_multi_cover() {
+        let mixart = json!({
+            "thumbnailRenderer": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://music.youtube.com/image/mixart?r=123", "width": 226, "height": 226 },
+                            { "url": "https://music.youtube.com/image/mixart?r=123&s=544", "width": 544, "height": 544 }
+                        ]
+                    }
+                }
+            }
+        });
+        let (primary, collage) = extract_playlist_thumbnails(&mixart);
+        assert_eq!(primary, "https://music.youtube.com/image/mixart?r=123&s=544");
+        assert!(collage.is_empty());
+
+        let multi = json!({
+            "thumbnailRenderer": {
+                "collageThumbnailRenderer": {
+                    "thumbnails": [
+                        { "thumbnails": [{ "url": "https://i.ytimg.com/vi/a/hqdefault.jpg", "width": 480, "height": 360 }] },
+                        { "thumbnails": [{ "url": "https://i.ytimg.com/vi/b/hqdefault.jpg", "width": 480, "height": 360 }] },
+                        { "thumbnails": [{ "url": "https://i.ytimg.com/vi/c/hqdefault.jpg", "width": 480, "height": 360 }] },
+                        { "thumbnails": [{ "url": "https://i.ytimg.com/vi/d/hqdefault.jpg", "width": 480, "height": 360 }] }
+                    ]
+                }
+            }
+        });
+        let (primary2, collage2) = extract_playlist_thumbnails(&multi);
+        assert_eq!(primary2, "https://i.ytimg.com/vi/a/hqdefault.jpg");
+        assert_eq!(collage2.len(), 4);
     }
 }

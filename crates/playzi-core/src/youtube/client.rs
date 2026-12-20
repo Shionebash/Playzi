@@ -100,6 +100,10 @@ impl YouTubeClient {
 
     /// Searches YouTube via InnerTube `/youtubei/v1/search` (or fetches metadata if `query` is a YouTube URL).
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<MediaItem>> {
+        self.search_candidates(query, limit, |_| false).await
+    }
+
+    pub async fn search_candidates(&self, query: &str, limit: usize, needs_more: impl Fn(&[MediaItem]) -> bool) -> Result<Vec<MediaItem>> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(Vec::new());
@@ -107,7 +111,7 @@ impl YouTubeClient {
         let limit = limit.clamp(1, 50);
         let cache_key = format!("{query}|{limit}");
         if let Some(cached) = self.search_cache.get(&cache_key) {
-            return Ok(cached);
+            if !needs_more(&cached) { return Ok(cached); }
         }
 
         let items = if is_youtube_url(query) {
@@ -116,10 +120,24 @@ impl YouTubeClient {
             let data = self
                 .post_innertube("search", json!({ "query": query }))
                 .await?;
-            parse_search_items(&data, limit)
+            let mut items = parse_search_items(&data, limit);
+            if needs_more(&items) {
+                items = parse_search_items(&data, usize::MAX);
+                let mut page = data;
+                for _ in 0..2 {
+                    if !needs_more(&items) { break; }
+                    let Some(token) = extract_yt_continuation(&page) else { break; };
+                    let Ok(next) = self.post_innertube("search", json!({"continuation":token})).await else { break; };
+                    page = next;
+                    for item in parse_search_items(&page, usize::MAX) {
+                        if !items.iter().any(|old| old.id == item.id) { items.push(item); }
+                    }
+                }
+            }
+            items
         };
 
-        self.search_cache.set(cache_key, items.clone());
+        if items.len() <= limit { self.search_cache.set(cache_key, items.clone()); }
         Ok(items)
     }
 
@@ -270,7 +288,7 @@ impl YouTubeClient {
         }
 
         let mut page = 1usize;
-        while page < max_pages {
+        while page < max_pages || (page < 3 && crate::db::content::needs_refill(store, &items)) {
             let Some(token) = extract_yt_continuation(&data) else {
                 break;
             };
@@ -353,7 +371,7 @@ impl YouTubeClient {
                 combined.push(mix);
             }
         }
-        let video_cap = if merge_existing { 120 } else { 60 };
+        let video_cap = if merge_existing || page > max_pages { 120 } else { 60 };
         for item in items.into_iter().take(video_cap) {
             if combined_ids.insert(item.id.clone()) {
                 combined.push(item);

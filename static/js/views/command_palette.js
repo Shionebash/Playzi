@@ -4,6 +4,7 @@ import { openSleepTimerModal } from "../player/sleep_timer.js";
 import { $, state } from "../state.js";
 import { setTheme, setView } from "../theme.js";
 import { escapeHtml } from "../utils.js";
+import { openDiagnosticsModal } from "./diagnostics.js";
 import { doSearch } from "./home.js";
 
 function _toggleCurrentPlayback() {
@@ -68,6 +69,12 @@ export function openCommandPalette({ onTogglePip, onToggleOffline } = {}) {
       title: state.offlineMode ? "Desactivar Modo Offline" : "Activar Modo Offline",
       sub: "Solo contenido descargado",
       run: () => { if (onToggleOffline) onToggleOffline(); },
+    },
+    {
+      group: "Ayuda",
+      title: "Abrir Panel de diagnóstico",
+      sub: "Sesión, carga, continuidad, recursos e informe depurado",
+      run: () => openDiagnosticsModal(),
     },
     {
       group: "Acciones",

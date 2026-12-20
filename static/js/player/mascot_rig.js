@@ -1,17 +1,62 @@
 import { getMascotAudioLevels } from "./audio.js";
+import { normalizeMascotAudioInput } from "./mascot_reactions.js";
 
-const RIG_BASE = new URL("../../assets/mascot-rig/", import.meta.url).href;
+const DEFAULT_RIG_BASE = new URL("../../assets/mascot-rig/", import.meta.url).href;
+let _activePackId = "default";
+let _activeRigBase = DEFAULT_RIG_BASE;
+let _fallbackUsedForPack = false;
+let _accessibility = { reducedMotion: false, maxFps: 0 };
 
 let _rigPromise = null;
 let _rigAssets = null;
 let _rigChannel = null;
+let _activeRigs = 0;
+let _releaseTimer = null;
+let _generation = 0;
+
+export function setActiveMascotPack(packId = "default", baseUrl = DEFAULT_RIG_BASE, { broadcast = false } = {}) {
+  const nextId = String(packId || "default").trim() || "default";
+  const nextBase = (nextId === "default" || !baseUrl)
+    ? DEFAULT_RIG_BASE
+    : (baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
+  if (nextId === _activePackId && nextBase === _activeRigBase) return false;
+  _activePackId = nextId;
+  _activeRigBase = nextBase;
+  _fallbackUsedForPack = false;
+  ++_generation;
+  _rigPromise = null;
+  _rigAssets = null;
+  if (broadcast && _rigChannel) {
+    try {
+      _rigChannel.postMessage({ type: "rig-updated", packId: _activePackId, baseUrl: _activeRigBase });
+    } catch {}
+  }
+  return true;
+}
+
+export function setMascotAccessibility({ reducedMotion, maxFps } = {}) {
+  if (typeof reducedMotion === "boolean") {
+    _accessibility.reducedMotion = reducedMotion;
+  }
+  if (maxFps !== undefined) {
+    const n = Number(maxFps);
+    _accessibility.maxFps = Number.isFinite(n) && n > 0 ? Math.max(8, Math.min(60, Math.round(n))) : 0;
+  }
+}
+
+export function getMascotAccessibility() {
+  return { ..._accessibility };
+}
 
 function _ensureRigChannel() {
   if (_rigChannel || typeof BroadcastChannel === "undefined") return;
   try {
     _rigChannel = new BroadcastChannel("playzi-mascot-rig");
     _rigChannel.onmessage = (ev) => {
-      if (ev?.data?.type === "rig-updated") {
+      if (ev?.data?.type === "rig-updated" && (_activeRigs || _rigAssets)) {
+        if (ev.data.packId && ev.data.baseUrl) {
+          setActiveMascotPack(ev.data.packId, ev.data.baseUrl);
+        }
         reloadMascotRigAssets().catch(() => {});
       }
     };
@@ -43,11 +88,22 @@ export function normalizeLayerTransform(raw) {
   return { x, y, scaleX, scaleY, rotation, left: { x: lx, y: ly }, right: { x: rx, y: ry } };
 }
 
+function drawLayer(ctx, img, crop, size, x = 0, y = 0) {
+  if (!crop) {
+    ctx.drawImage(img, x, y, size, size);
+    return;
+  }
+  const [left, top, width, height, sourceW, sourceH] = crop;
+  ctx.drawImage(img, x + left * size / sourceW, y + top * size / sourceH,
+    width * size / sourceW, height * size / sourceH);
+}
+
 export function drawRigLayerWithTransform(ctx, img, id, size, config) {
   if (!img) return;
+  const crop = config?.layers?.[id]?.crop;
   const t = normalizeLayerTransform(config?.transforms?.[id]);
   if (!t) {
-    ctx.drawImage(img, 0, 0, size, size);
+    drawLayer(ctx, img, crop, size);
     return;
   }
   const pivot = config?.layers?.[id]?.pivot || [0.5, 0.5];
@@ -71,17 +127,17 @@ export function drawRigLayerWithTransform(ctx, img, id, size, config) {
     ctx.beginPath();
     ctx.rect(-size, -size, midX + size, size * 3);
     ctx.clip();
-    ctx.drawImage(img, t.left.x, t.left.y, size, size);
+    drawLayer(ctx, img, crop, size, t.left.x, t.left.y);
     ctx.restore();
 
     ctx.save();
     ctx.beginPath();
     ctx.rect(midX, -size, size * 2, size * 3);
     ctx.clip();
-    ctx.drawImage(img, t.right.x, t.right.y, size, size);
+    drawLayer(ctx, img, crop, size, t.right.x, t.right.y);
     ctx.restore();
   } else {
-    ctx.drawImage(img, 0, 0, size, size);
+    drawLayer(ctx, img, crop, size);
   }
   ctx.restore();
 }
@@ -127,24 +183,34 @@ export async function loadMascotRigAssets(forceReload = false) {
   _ensureRigChannel();
   if (!forceReload && _rigAssets) return _rigAssets;
   if (!forceReload && _rigPromise) return _rigPromise;
+  const generation = ++_generation;
+  const baseUrl = _activeRigBase;
+  const packId = _activePackId;
   const req = (async () => {
     const bust = Date.now();
-    const resp = await fetch(`${RIG_BASE}rig.json?t=${bust}`, { cache: "no-store" });
+    const resp = await fetch(`${baseUrl}rig.json?t=${bust}`, { cache: "no-store" });
     if (!resp.ok) throw new Error(`rig.json HTTP ${resp.status}`);
     const config = await resp.json();
     const ver = encodeURIComponent(String(config.version ?? 2));
-    const images = _rigAssets?.images ? { ..._rigAssets.images } : {};
+    const images = {};
     const entries = Object.entries(config.layers || {});
     await Promise.all(
       entries.map(async ([id, meta]) => {
-        if (!forceReload && images[id]) return;
-        images[id] = await _loadImage(`${RIG_BASE}${meta.file}?v=${ver}`);
+        const variant = meta.crop ? "-" + meta.crop.join("-") : "";
+        images[id] = await _loadImage(`${baseUrl}${meta.file}?v=${ver}${variant}`);
       }),
     );
-    _rigAssets = { config, images };
-    return _rigAssets;
-  })().catch((err) => {
-    _rigPromise = null;
+    const assets = { config, images, packId };
+    if (generation === _generation) _rigAssets = assets;
+    return assets;
+  })().catch(async (err) => {
+    if (generation === _generation) _rigPromise = null;
+    if (packId !== "default" && !_fallbackUsedForPack && generation === _generation) {
+      _fallbackUsedForPack = true;
+      _activePackId = "default";
+      _activeRigBase = DEFAULT_RIG_BASE;
+      return loadMascotRigAssets(true);
+    }
     throw err;
   });
   _rigPromise = req;
@@ -163,6 +229,21 @@ export function setLiveRigConfig(config) {
 
 let _eyeBufferCanvas = null;
 let _eyeBufferCtx = null;
+
+function releaseUnusedRig() {
+  if (_activeRigs) return;
+  ++_generation;
+  _rigPromise = null;
+  _rigAssets = null;
+  if (_eyeBufferCanvas) _eyeBufferCanvas.width = _eyeBufferCanvas.height = 0;
+  _eyeBufferCanvas = _eyeBufferCtx = null;
+}
+
+export function releaseMascotRigNow() {
+  clearTimeout(_releaseTimer);
+  _releaseTimer = null;
+  releaseUnusedRig();
+}
 
 function _getEyeBuffer(size) {
   if (!_eyeBufferCanvas && typeof document !== "undefined") {
@@ -256,6 +337,8 @@ export class MascotRigController {
     this._running = false;
     this._raf = 0;
     this._lastTs = 0;
+    this._frameMs = 0;
+    this._activation = 0;
     this._time = 0;
 
     // Smoothly interpolated animation channels
@@ -282,6 +365,10 @@ export class MascotRigController {
     this._mouthHold = 0;
     this._mouthState = "mouth_closed";
     this._resizeObserver = null;
+    this._intersection = null;
+    this._visible = true;
+    this._active = false;
+    this._onVisibility = () => this._syncActivity();
     this.getAudioLevels = null;
 
     _bindPointerOnce();
@@ -293,8 +380,9 @@ export class MascotRigController {
 
   triggerReaction(duration = 1.45) {
     this._reactionTimer = Math.max(this._reactionTimer, duration);
-    this._tailL.vel -= 1.4;
-    this._tailR.vel += 1.4;
+    const impulse = _accessibility.reducedMotion ? 0.35 : 1.4;
+    this._tailL.vel -= impulse;
+    this._tailR.vel += impulse;
   }
 
   setGroupVisible(groupId, visible) {
@@ -313,32 +401,66 @@ export class MascotRigController {
   start() {
     if (this._running) return;
     this._running = true;
+    document.addEventListener("visibilitychange", this._onVisibility);
+    if (typeof IntersectionObserver !== "undefined") {
+      this._visible = false;
+      this._intersection = new IntersectionObserver(([entry]) => {
+        this._visible = entry.isIntersecting;
+        this._syncActivity();
+      });
+      this._intersection.observe(this.canvas);
+    }
+    this._syncActivity();
+  }
+
+  _syncActivity() {
+    const active = this._running && this._visible && !document.hidden;
+    if (active === this._active) return;
+    this._active = active;
+    const activation = ++this._activation;
+    if (!active) {
+      cancelAnimationFrame(this._raf);
+      this._raf = 0;
+      this._resizeObserver?.disconnect();
+      this._resizeObserver = null;
+      // The full-size editor keeps its live calibration between preview sessions.
+      if (this.cropMode !== "full") this.canvas.width = this.canvas.height = 1;
+      _activeRigs--;
+      if (_activeRigs === 0 && this.cropMode !== "full") {
+        if (document.hidden) releaseMascotRigNow();
+        else _releaseTimer = setTimeout(releaseUnusedRig, 15000);
+      }
+      return;
+    }
+    ++_activeRigs;
+    clearTimeout(_releaseTimer);
     this._lastTs = performance.now();
+    this._frameMs = 0;
     this._attachResizeObserver();
     loadMascotRigAssets()
       .then(() => {
-        if (this._running) this._loop(performance.now());
+        if (activation === this._activation) this._loop(performance.now());
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (activation !== this._activation) return;
+        console.warn("Mascot rig unavailable", err);
+        this.stop();
+      });
   }
 
   stop() {
     this._running = false;
-    if (this._raf) {
-      cancelAnimationFrame(this._raf);
-      this._raf = 0;
-    }
-    if (this._resizeObserver) {
-      this._resizeObserver.disconnect();
-      this._resizeObserver = null;
-    }
+    document.removeEventListener("visibilitychange", this._onVisibility);
+    this._intersection?.disconnect();
+    this._intersection = null;
+    this._syncActivity();
   }
 
   _attachResizeObserver() {
     if (this._resizeObserver || typeof ResizeObserver === "undefined") return;
     const target = this.canvas.parentElement || this.canvas;
     this._resizeObserver = new ResizeObserver(() => {
-      if (this._running && _rigAssets) {
+      if (this._active && _rigAssets) {
         this._render();
       }
     });
@@ -346,7 +468,9 @@ export class MascotRigController {
   }
 
   _syncCanvasResolution() {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const perfProfile = typeof document !== "undefined" ? document.body?.dataset?.perfProfile || "balanced" : "balanced";
+    const maxDpr = perfProfile === "quality" ? 2 : perfProfile === "lite" ? 1 : 1.5;
+    const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
     const host = this.canvas.parentElement || this.canvas;
     const rect = host.getBoundingClientRect();
     if (!rect || rect.width < 2 || rect.height < 2) {
@@ -371,7 +495,7 @@ export class MascotRigController {
   }
 
   _loop(ts) {
-    if (!this._running) return;
+    if (!this._active) return;
     if (!this.canvas.isConnected) {
       this.stop();
       return;
@@ -381,7 +505,8 @@ export class MascotRigController {
       this._lastTs = ts;
       return;
     }
-    const dt = Math.min(0.05, Math.max(0.001, (ts - this._lastTs) / 1000));
+    if (ts - this._lastTs < this._frameMs - 0.5) return;
+    const dt = Math.min(0.08, Math.max(0.001, (ts - this._lastTs) / 1000));
     this._lastTs = ts;
     this._time += dt;
 
@@ -393,30 +518,41 @@ export class MascotRigController {
   _update(dt) {
     const state = this.getState ? this.getState() : { mood: "dj", isPlaying: false };
     const mood = state.mood || "dj";
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    const reduced = Boolean(_accessibility.reducedMotion) || Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const perfProfile = typeof document !== "undefined" ? document.body?.dataset?.perfProfile || "balanced" : "balanced";
+    const moving = state.isPlaying || this.demoBeat || this._reactionTimer > 0;
+    let targetFps = 30;
+    if (reduced || perfProfile === "lite") {
+      targetFps = moving ? 15 : 8;
+    } else if (perfProfile === "quality") {
+      targetFps = moving ? 60 : 15;
+    } else {
+      targetFps = moving ? 30 : 12;
+    }
+    if (_accessibility.maxFps > 0) {
+      targetFps = Math.min(targetFps, _accessibility.maxFps);
+    }
+    this._frameMs = 1000 / Math.max(8, targetFps);
     const motionScale = reduced ? 0.28 : 1.0;
 
     if (this._reactionTimer > 0) {
       this._reactionTimer = Math.max(0, this._reactionTimer - dt);
     }
 
-    // Audio reactivity (real Web Audio AnalyserNode, or external provider for Companion window)
-    let audio = this.getAudioLevels ? this.getAudioLevels() : getMascotAudioLevels();
-    if (this.demoBeat) {
-      const beat = Math.pow(0.5 + 0.5 * Math.sin(this._time * 6.8), 3);
-      const voice = Math.max(0, Math.sin(this._time * 9.5) * 0.5 + 0.45) * (0.4 + 0.6 * Math.sin(this._time * 2.3) ** 2);
-      audio = { bass: beat * 0.85, mid: voice * 0.8, high: beat * 0.5, energy: (beat + voice) * 0.5, active: true };
-    } else if (!audio.active && state.isPlaying) {
-      // Smooth musical pulse fallback if audio graph isn't attached yet
-      const beat = Math.pow(0.5 + 0.5 * Math.sin(this._time * 5.6), 4);
-      const voice = Math.max(0, Math.sin(this._time * 7.4) * 0.45 + 0.35);
-      audio = { bass: beat * 0.48, mid: voice * 0.42, high: beat * 0.3, energy: 0.4, active: true };
-    }
+    // Audio reactivity: Web Audio / Rust PCM (`bands`), libmpv (`energy`), or clean `idle`
+    const rawAudio = this.getAudioLevels ? this.getAudioLevels() : getMascotAudioLevels();
+    const audio = normalizeMascotAudioInput(rawAudio, {
+      isPlaying: Boolean(state.isPlaying),
+      demoBeat: this.demoBeat,
+      time: this._time,
+    });
+    const targetBass = audio.mode === "energy" ? audio.energy * 0.68 : audio.bass;
+    const targetMid = audio.mode === "energy" ? 0 : audio.mid;
 
     const attack = 1 - Math.exp(-18 * dt);
     const release = 1 - Math.exp(-7 * dt);
-    this._bassSmooth += (audio.bass - this._bassSmooth) * (audio.bass > this._bassSmooth ? attack : release);
-    this._vocalSmooth += (audio.mid - this._vocalSmooth) * (audio.mid > this._vocalSmooth ? attack : release);
+    this._bassSmooth += (targetBass - this._bassSmooth) * (targetBass > this._bassSmooth ? attack : release);
+    this._vocalSmooth += (targetMid - this._vocalSmooth) * (targetMid > this._vocalSmooth ? attack : release);
 
     // Pointer / idle gaze tracking
     const idleX = Math.sin(this._time * 0.65) * 0.35;

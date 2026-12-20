@@ -3,6 +3,11 @@ use super::*;
 /// Validates a playback target: HTTP(S) URLs pass through; local files must exist
 /// and reside inside `media_root` (preventing path traversal).
 pub fn validate_play_target(target: &str, media_root: &Path) -> Result<String> {
+    validate_play_target_in_roots(target, &[media_root.to_path_buf()])
+}
+
+/// Validates a playback target against one or more allowed media root directories.
+pub fn validate_play_target_in_roots(target: &str, allowed_roots: &[PathBuf]) -> Result<String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(CoreError::Validation("Playback target is empty".into()));
@@ -19,10 +24,14 @@ pub fn validate_play_target(target: &str, media_root: &Path) -> Result<String> {
         )));
     }
     let canonical_target = candidate.canonicalize()?;
-    let canonical_root = media_root.canonicalize()?;
-    if !canonical_target.starts_with(&canonical_root) {
+    let in_allowed_root = allowed_roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|canonical_root| canonical_target.starts_with(&canonical_root))
+            .unwrap_or(false)
+    });
+    if !in_allowed_root {
         return Err(CoreError::Validation(
-            "Local media path is outside MEDIA_ROOT".into(),
+            "Local media path is outside allowed download folders".into(),
         ));
     }
     Ok(canonical_target.to_string_lossy().to_string())
@@ -157,7 +166,7 @@ pub(super) fn build_mpv_args_with_ytdlp(
             "--ytdl-format={}",
             format_selector(quality, false, audio_only)
         ));
-        args.push("--ytdl-raw-options-append=extractor-args=youtube:player_client=web_safari".to_string());
+        args.push("--ytdl-raw-options-append=extractor-args=youtube:player_client=web_safari,default".to_string());
         if let Some(cd) = cache_dir {
             args.push(format!("--ytdl-raw-options-append=cache-dir={}", cd.display()));
         }
@@ -354,7 +363,7 @@ pub(super) fn resolve_vlc_stream_urls(
         cmd.arg("--no-warnings")
             .arg("--no-playlist")
             .arg("--extractor-args")
-            .arg("youtube:player_client=web_safari")
+            .arg("youtube:player_client=web_safari,default")
             .arg("--cache-dir")
             .arg(cache_dir)
             .arg("-f")

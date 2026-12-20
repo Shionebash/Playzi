@@ -1,6 +1,7 @@
 import { _isMembersOnlyError, api } from "../api.js";
 import {
   _applyPartyPlayerRestrictions,
+  _onPartyStateUpdate,
   _partyCanPlayPause,
   _partyCanRemoveQueue,
   _partyIsGuest,
@@ -13,6 +14,7 @@ import {
   _getAudioEl,
   _nativePlayerBarHtml,
   _onTrackEnded,
+  _teardownMediaSurface,
   loadWebPlayerItem,
 } from "../player/engine.js";
 import { isEqEnabled } from "../player/equalizer.js";
@@ -24,7 +26,8 @@ import {
   watchMascotCardHtml,
 } from "../player/mascot.js";
 import { getSleepTimerBadgeText, isSleepTimerActive } from "../player/sleep_timer.js";
-import { $, IS_TAURI, PLAYER_ICONS, state } from "../state.js";
+import { $, IS_TAURI, MASCOT_SCRUBBER_SVG, PLAYER_ICONS, PLAYZI_SPINNER_SVG, state } from "../state.js";
+import { VirtualListController } from "../virtual_list.js";
 import {
   _ambient,
   _ambientClear,
@@ -57,6 +60,7 @@ function _watchSidebarHtml() {
   const partyActive = Boolean(state.party?.active);
   return `
       <div class="watch-sidebar">
+        <button type="button" class="btn btn-ghost" data-content="focus" aria-pressed="${document.body.classList.contains("watch-focus")}">Concentración</button>
         ${watchMascotCardHtml()}
         <div class="watch-sidebar-section watch-sidebar-section--users${c.users ? " is-collapsed" : ""}" id="watch-users-section"${partyActive ? "" : ' style="display:none"'}>
           <button class="watch-queue-hdr" type="button" data-watch-section-toggle="users" aria-expanded="${c.users ? "false" : "true"}">
@@ -106,7 +110,7 @@ function _videoLayoutHtml() {
             <video id="webPlayerVideo" class="video-js vjs-default-skin vjs-big-play-centered" preload="auto" playsinline crossorigin="anonymous"></video>
             <div id="webPlayerOverlay" class="player-overlay" style="display:none">
               <div class="player-overlay-card">
-                <div class="player-overlay-spinner"></div>
+                <div class="player-overlay-spinner" aria-hidden="true">${PLAYZI_SPINNER_SVG}</div>
                 <div class="player-overlay-title" id="webPlayerOverlayStage">Conectando con YouTube...</div>
                 <div class="player-overlay-bar"><div class="player-overlay-bar-fill"></div></div>
                 <div class="player-overlay-sub" id="webPlayerOverlaySub"></div>
@@ -122,6 +126,7 @@ function _videoLayoutHtml() {
             </div>
           </div>
         </div>
+        <button type="button" class="btn btn-ghost theater-focus" data-content="focus" aria-pressed="${document.body.classList.contains("watch-focus")}">Concentración</button>
         <div id="watch-info"></div>
         <div id="watch-description-root"></div>
         <div id="watch-comments-root"></div>
@@ -143,6 +148,7 @@ function _musicLayoutHtml() {
     </div>
     <div class="watch-layout watch-layout--music">
       <div class="watch-main watch-main--music">
+        <button type="button" id="nativeAudioOptions" class="btn btn-ghost" data-native-controls="open" ${state.player.nativeGeneration ? "" : "hidden"}>Salida y ecualizador</button>
         <div class="music-player-card">
           <div class="music-art-wrap">
             <img id="musicArt" class="music-art" src="" alt="" crossorigin="anonymous" referrerpolicy="no-referrer" style="display:none"
@@ -155,7 +161,7 @@ function _musicLayoutHtml() {
           <div class="music-progress">
             <span id="musicCurrent" class="music-time">0:00</span>
             <div class="music-track" id="musicProgressWrap">
-              <div class="music-fill" id="musicProgressFill" style="width:0%"></div>
+              <div class="music-fill" id="musicProgressFill" style="width:0%"><span class="music-scrubber-thumb" aria-hidden="true">${MASCOT_SCRUBBER_SVG}</span></div>
             </div>
             <span id="musicDuration" class="music-time">0:00</span>
           </div>
@@ -193,7 +199,7 @@ function _musicLayoutHtml() {
   `;
 }
 
-export function renderWatch() {
+export function renderWatch(prepared = null) {
   const root = $("#view-watch");
   const isMusicCtx = state.player.sourceContext === "music";
   const useMusicLayout = isMusicCtx || state.player.audioOnly;
@@ -202,30 +208,23 @@ export function renderWatch() {
     : Boolean(root.querySelector(".watch-layout--video") && document.getElementById("webPlayerVideo"));
 
   if (!hasCorrectLayout) {
-    _ambientStop();
+    _teardownMediaSurface(prepared);
     _ambient.hasDrawnFrame = false;
     _ambient.corsBlocked = false;
     _ambient.fallbackThumbKey = "";
-    // Abort any existing listeners before rebuilding DOM
-    if (state.player._listenerAbort) {
-      state.player._listenerAbort.abort();
-      state.player._listenerAbort = null;
-    }
-    if (state.player.vjs && !state.player.vjs.isDisposed()) {
-      state.player.vjs.dispose();
-      state.player.vjs = null;
-    }
-    if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
-      state.player.audioVjs.dispose();
-      state.player.audioVjs = null;
-    }
     root.innerHTML = useMusicLayout ? _musicLayoutHtml() : _videoLayoutHtml();
     if (useMusicLayout) {
       const ac = new AbortController();
       state.player._listenerAbort = ac;
       const sig = { signal: ac.signal };
       // music: ended listener on native <audio>
-      const media = $("#webPlayerAudio");
+      if (prepared) {
+        const slot = root.querySelector("audio");
+        slot.parentElement.moveBefore(prepared.root, slot);
+        slot.remove();
+        prepared.root.hidden = false;
+      }
+      const media = prepared?.media || $("#webPlayerAudio");
       media.addEventListener("ended", () => { _onTrackEnded(); }, sig);
       _setupMusicListeners(sig);
     }
@@ -532,6 +531,15 @@ function _renderWatchComments() {
   `;
 }
 
+// Queue tiles are only about 74 px wide.
+function queueThumbAttrs(url) {
+  const small = normalizeThumbUrl(url).replace(
+    /^(https?:\/\/(?:[\w-]+\.)*ytimg\.com\/vi\/[\w-]{11}\/)(?:maxresdefault|sddefault|hqdefault)\.jpg(?:\?.*)?$/i,
+    "$1mqdefault.jpg",
+  );
+  return thumbAttrs(small);
+}
+
 export async function _loadVideoDetails(item, loadId) {
   if (!item?.url || !IS_TAURI) return;
   state.player.details = null;
@@ -554,7 +562,7 @@ export async function _loadVideoDetails(item, loadId) {
     state.player.detailsLoading = false;
     state.player.detailsVideoId = details?.videoId || "";
     _updateVideoMeta();
-    _applyVideoDetailsToPlayer(details);
+    if (!state.player.libmpvActive) _applyVideoDetailsToPlayer(details);
     if (details?.commentsContinuation) {
       _loadVideoComments(details.commentsContinuation, loadId, { reset: true });
     } else {
@@ -703,7 +711,9 @@ function _updateMusicMeta(error = "") {
   }
 }
 
-export function _updateWatchRelated() {
+import { visibleItems } from "../content.js";
+
+export async function _updateWatchRelated() {
   const el = $("#watch-related");
   const hdr = $("#watch-related-hdr");
   if (!el) return;
@@ -711,7 +721,9 @@ export function _updateWatchRelated() {
   const rawItems = ctx === "music"
     ? state.musicRecommendations
     : (state.recommendations.length ? state.recommendations : state.feed);
-  const items = ctx === "music" ? rawItems : rawItems.filter((item) => !_isShort(item));
+  const page = await visibleItems("related", rawItems);
+  if (!page || !el.isConnected) return;
+  const items = page.items;
   if (hdr) hdr.textContent = `Relacionados · ${items.length}`;
   el.innerHTML = items.slice(0, 30).map((item) => {
     const channelName = item.sourceChannelName
@@ -720,7 +732,7 @@ export function _updateWatchRelated() {
     const itemUrl = item.url || item.feedId || "";
     return `
       <div class="queue-item" data-related-url="${escapeHtml(itemUrl)}">
-        ${item.thumbnail ? `<img class="queue-thumb" ${thumbAttrs(item.thumbnail)}>` : `<div class="queue-thumb"></div>`}
+        ${item.thumbnail ? `<img class="queue-thumb" ${queueThumbAttrs(item.thumbnail)}>` : `<div class="queue-thumb"></div>`}
         <div class="queue-info">
           <div class="queue-title">${escapeHtml(item.title || "")}</div>
           <div class="queue-meta">${escapeHtml(channelName)}${item.durationText ? ` · ${escapeHtml(item.durationText)}` : ""}</div>
@@ -729,6 +741,40 @@ export function _updateWatchRelated() {
       </div>
     `;
   }).join("");
+}
+
+const _watchQueueVirtual = new VirtualListController({
+  itemHeight: 64,
+  overscan: 6,
+  rowSelector: ".queue-item[data-queue-idx]",
+  idxAttr: "data-queue-idx",
+  onActivate: async (idx) => {
+    if (state.party?.active && state.party.role === "guest") {
+      toast("Solo el host puede cambiar la pista actual");
+      return;
+    }
+    await loadWebPlayerItem(idx);
+  },
+  onRemove: async (idx) => {
+    if (!(state.party?.active && _partyCanRemoveQueue())) return;
+    try {
+      const snap = await api.post("/api/party/queue/remove", { index: idx });
+      _onPartyStateUpdate(snap);
+    } catch (err) { toast(err.message); }
+  },
+});
+
+function _watchQueueStructureKey(q, isParty, canRemoveFromQueue) {
+  let key = `${isParty ? 1 : 0}:${canRemoveFromQueue ? 1 : 0}:${q.length}`;
+  for (let i = 0; i < q.length; i++) {
+    const item = q[i];
+    key += `|${item.url || ""}\x1f${item.title || ""}\x1f${item.channel || ""}\x1f${item.durationText || ""}\x1f${item.thumbnail || ""}\x1f${item.addedBy?.userId || ""}`;
+  }
+  return key;
+}
+
+export function _getWatchQueueVirtual() {
+  return _watchQueueVirtual;
 }
 
 export function _updateWatchQueue() {
@@ -744,29 +790,39 @@ export function _updateWatchQueue() {
       ? `Cola compartida · ${q.length ? `${idx + 1} / ${q.length}` : "0"}`
       : `Cola · ${idx + 1} / ${q.length}`;
   }
-  el.innerHTML = q.map((item, i) => {
-    const addedBy = item.addedBy;
-    const addedLabel = addedBy?.displayName
-      ? `<div class="queue-added-by" title="${escapeHtml(addedBy.googleAccountName ? `${addedBy.displayName} (Google: ${addedBy.googleAccountName} · ${addedBy.userId})` : `${addedBy.displayName} (${addedBy.userId || ""})`)}">Agregado por ${escapeHtml(addedBy.displayName)}</div>`
-      : "";
-    const removeBtn = canRemoveFromQueue
-      ? `<button class="queue-remove-btn" type="button" data-party-remove-idx="${i}" title="Quitar de la cola">×</button>`
-      : "";
-    return `
-      <div class="queue-item ${i === idx ? "active" : ""}" data-queue-idx="${i}">
-        <span class="queue-idx">${i === idx ? "▶" : i + 1}</span>
-        ${item.thumbnail ? `<img class="queue-thumb" ${thumbAttrs(item.thumbnail)}>` : `<div class="queue-thumb"></div>`}
-        <div class="queue-info">
-          <div class="queue-title">${escapeHtml(item.title || item.url)}</div>
-          <div class="queue-meta">${escapeHtml(item.channel || "")}${item.durationText ? ` · ${escapeHtml(item.durationText)}` : ""}</div>
-          ${addedLabel}
+  _watchQueueVirtual.update({
+    container: el,
+    items: q,
+    activeIndex: idx,
+    structureKey: _watchQueueStructureKey(q, isParty, canRemoveFromQueue),
+    renderItem: (item, i, { isActive, tabIndex }) => {
+      const addedBy = item.addedBy;
+      const addedLabel = addedBy?.displayName
+        ? `<div class="queue-added-by" title="${escapeHtml(addedBy.googleAccountName ? `${addedBy.displayName} (Google: ${addedBy.googleAccountName} · ${addedBy.userId})` : `${addedBy.displayName} (${addedBy.userId || ""})`)}">Agregado por ${escapeHtml(addedBy.displayName)}</div>`
+        : "";
+      const removeBtn = canRemoveFromQueue
+        ? `<button class="queue-remove-btn" type="button" data-party-remove-idx="${i}" title="Quitar de la cola">×</button>`
+        : "";
+      return `
+        <div class="queue-item ${isActive ? "active" : ""}" data-queue-idx="${i}" role="option" aria-selected="${isActive ? "true" : "false"}" tabindex="${tabIndex}">
+          <span class="queue-idx">${isActive ? "▶" : i + 1}</span>
+          ${item.thumbnail ? `<img class="queue-thumb" ${queueThumbAttrs(item.thumbnail)}>` : `<div class="queue-thumb"></div>`}
+          <div class="queue-info">
+            <div class="queue-title">${escapeHtml(item.title || item.url)}</div>
+            <div class="queue-meta">${escapeHtml(item.channel || "")}${item.durationText ? ` · ${escapeHtml(item.durationText)}` : ""}</div>
+            ${addedLabel}
+          </div>
+          ${removeBtn}
         </div>
-        ${removeBtn}
-      </div>
-    `;
-  }).join("");
-  const activeEl = el.querySelector(".queue-item.active");
-  if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+      `;
+    },
+    updateRowActive: (row, i, isActive) => {
+      row.classList?.toggle("active", isActive);
+      row.setAttribute?.("aria-selected", isActive ? "true" : "false");
+      const badge = row.querySelector?.(".queue-idx");
+      if (badge) badge.textContent = isActive ? "▶" : String(i + 1);
+    },
+  });
 }
 
 export function _updateWatchUsers() {

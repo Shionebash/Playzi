@@ -24,7 +24,10 @@ pub fn request_graceful_quit(app_handle: AppHandle) {
     }
     tauri::async_runtime::spawn(async move {
         let runtime = app_handle.state::<AppRuntime>().inner().clone();
+        let libmpv_host = app_handle.state::<crate::libmpv_host::LibmpvHost>().inner().clone();
+        runtime.persist_session_snapshot();
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            let _ = tokio::task::spawn_blocking(move || libmpv_host.shutdown()).await;
             runtime.player.shutdown().await;
             runtime.discord.shutdown().await;
             runtime.party.leave_or_stop().await;
@@ -35,21 +38,125 @@ pub fn request_graceful_quit(app_handle: AppHandle) {
     });
 }
 
+pub fn notify_tray_visibility(app: &AppHandle, hidden_in_tray: bool) {
+    TRAY_WEBVIEW_RUNNING.store(false, Ordering::SeqCst);
+    TRAY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let _ = app.emit(
+        "tray-visibility-changed",
+        serde_json::json!({ "hidden": hidden_in_tray }),
+    );
+}
+
+#[cfg(windows)]
+pub fn suspend_main_webview(win: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let _ = win.with_webview(|wv| unsafe {
+        let controller = wv.controller();
+        let _ = controller.SetIsVisible(false);
+        if let Ok(core) = controller.CoreWebView2()
+            && let Ok(core3) = core.cast::<ICoreWebView2_3>()
+        {
+            let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = core3.TrySuspend(&handler);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn suspend_main_webview(_win: &tauri::WebviewWindow) {}
+
+#[cfg(windows)]
+pub fn resume_main_webview(win: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+
+    let _ = win.with_webview(|wv| unsafe {
+        let controller = wv.controller();
+        let _ = controller.SetIsVisible(true);
+        if let Ok(core) = controller.CoreWebView2()
+            && let Ok(core3) = core.cast::<ICoreWebView2_3>()
+        {
+            let _ = core3.Resume();
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn resume_main_webview(_win: &tauri::WebviewWindow) {}
+
+// A late reply from an earlier hide must never suspend a restored window.
+static TRAY_WEBVIEW_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn tray_webview_running() -> bool {
+    TRAY_WEBVIEW_RUNNING.load(Ordering::SeqCst)
+}
+
+static TRAY_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn hide_or_hibernate_main_window(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else { return };
+    if win.hide().is_err() {
+        return;
+    }
+    TRAY_WEBVIEW_RUNNING.store(true, Ordering::SeqCst);
+    let generation = TRAY_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    // Without a reply from the player, keep the WebView alive.
+    let _ = win.emit("tray-visibility-changed", serde_json::json!({
+        "hidden": true, "generation": generation
+    }));
+}
+
+#[tauri::command]
+pub fn hibernate_idle_window(window: tauri::WebviewWindow, generation: u32) {
+    if window.label() != "main"
+        || TRAY_GENERATION.load(Ordering::SeqCst) != generation
+        || window.is_visible().unwrap_or(true)
+    {
+        return;
+    }
+    let app = window.app_handle();
+    let cfg = app.state::<AppRuntime>().config.snapshot();
+    if app.try_state::<crate::libmpv_host::LibmpvHost>()
+        .is_some_and(|host| {
+            let status = host.status(&cfg.data_dir);
+            status.active && !status.audio_only
+        })
+    {
+        return;
+    }
+    match cfg.tray_webview_mode.as_str() {
+        "destroy" => {
+            if window.destroy().is_ok() {
+                TRAY_WEBVIEW_RUNNING.store(false, Ordering::SeqCst);
+            }
+        }
+        "suspend" => {
+            TRAY_WEBVIEW_RUNNING.store(false, Ordering::SeqCst);
+            suspend_main_webview(&window);
+        }
+        _ => {}
+    }
+}
+
 pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(true);
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
-            let _ = win.hide();
-        } else {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
+            hide_or_hibernate_main_window(app);
+            return;
         }
     }
+    let _ = crate::ensure_main_window(app);
 }
 
 pub fn emit_media_action(app: &AppHandle, action: &str) {
+    if crate::session_controller::handle_media_action_in_background(app, action) {
+        return;
+    }
     let _ = app.emit(
         "tray-media-action",
         serde_json::json!({ "action": action }),
@@ -166,6 +273,10 @@ pub struct PipWindowState {
 }
 
 impl PipWindowState {
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
     pub fn set_pip_mode(
         &self,
         app: &AppHandle,
@@ -212,9 +323,13 @@ impl PipWindowState {
                 && let Some(prev) = guard.take()
             {
                 if prev.was_maximized {
+                    let _ = win.set_size(Size::Logical(LogicalSize::new(1280.0, 820.0)));
                     let _ = win.maximize();
                 } else {
-                    let _ = win.set_size(Size::Physical(prev.inner_size));
+                    let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+                    let lw = (prev.inner_size.width as f64 / sf).max(900.0);
+                    let lh = (prev.inner_size.height as f64 / sf).max(600.0);
+                    let _ = win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
                     if let Some(pos) = prev.position {
                         let _ = win.set_position(pos);
                     }

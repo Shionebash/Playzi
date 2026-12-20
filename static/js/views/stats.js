@@ -201,21 +201,85 @@ function _paintStats(root, stats) {
 }
 
 // ── Automatic Play-Event + Scrobble Tracker ──────────────────────────────────
+const VALID_END_REASONS = new Set(["natural", "skip", "network_error", "app_close", "device_change"]);
+const DEVICE_CHANGE_WINDOW_MS = 3000;
+
 let _trackerTimer = null;
 let _activeKey = "";
 let _activeTrack = null;
 let _listenedSecs = 0;
 let _reported = false;
+let _deviceChangeUntil = 0;
+let _unloadHandler = null;
+let _deviceChangeHandler = null;
 
-function _activeMediaElement() {
-  const audio = document.getElementById("webPlayerAudio");
-  if (audio && !audio.paused && audio.currentTime > 0) return audio;
-  const video = document.querySelector("#view-watch video");
-  if (video && !video.paused && video.currentTime > 0) return video;
-  return audio || video || null;
+function _trackKey(track) {
+  return track ? String(track.url || track.id || track.title || "") : "";
 }
 
-function _sendEvent(track, listenedSecs, durationSecs, completed) {
+function _effectiveReason(reason) {
+  const normalized = VALID_END_REASONS.has(reason) ? reason : "skip";
+  if (normalized !== "natural" && Date.now() <= _deviceChangeUntil) {
+    return "device_change";
+  }
+  return normalized;
+}
+
+function _activePlaybackSnapshot() {
+  const deckB = document.getElementById("playziDeckB");
+  if (deckB && !deckB.paused && deckB.currentTime > 0) {
+    return {
+      isPlaying: true,
+      positionSecs: Number(deckB.currentTime || 0),
+      durationSecs: Number(deckB.duration || 0),
+    };
+  }
+  const audio = document.getElementById("webPlayerAudio");
+  if (audio && !audio.paused && audio.currentTime > 0) {
+    return {
+      isPlaying: true,
+      positionSecs: Number(audio.currentTime || 0),
+      durationSecs: Number(audio.duration || 0),
+    };
+  }
+  const video = document.querySelector("#view-watch video");
+  if (video && !video.paused && video.currentTime > 0) {
+    return {
+      isPlaying: true,
+      positionSecs: Number(video.currentTime || 0),
+      durationSecs: Number(video.duration || 0),
+    };
+  }
+  const libmpv = state.player?.libmpvState;
+  if (
+    libmpv &&
+    (libmpv.active || libmpv.playing || Number(libmpv.positionSecs || 0) > 0 || Number(libmpv.durationSecs || 0) > 0)
+  ) {
+    const isPlaying = typeof libmpv.playing === "boolean"
+      ? libmpv.playing
+      : Boolean(libmpv.active && !libmpv.paused && !libmpv.idleActive);
+    return {
+      isPlaying,
+      positionSecs: Number(libmpv.positionSecs || 0),
+      durationSecs: Number(libmpv.durationSecs || 0),
+    };
+  }
+  const fallback = audio || video || deckB || null;
+  if (fallback) {
+    return {
+      isPlaying: !fallback.paused,
+      positionSecs: Number(fallback.currentTime || 0),
+      durationSecs: Number(fallback.duration || 0),
+    };
+  }
+  return {
+    isPlaying: Boolean(state.player?.playing),
+    positionSecs: 0,
+    durationSecs: 0,
+  };
+}
+
+function _sendEvent(track, listenedSecs, durationSecs, completed, endReason) {
   if (!track || !track.title) return;
   const payload = {
     trackId: String(track.id || track.url || ""),
@@ -228,42 +292,106 @@ function _sendEvent(track, listenedSecs, durationSecs, completed) {
     durationSecs: Number.isFinite(durationSecs) ? durationSecs : 0,
     completed: Boolean(completed),
     sourceContext: String(track.source || state.view || ""),
+    endReason: String(endReason || "skip"),
   };
   api.post("/api/stats/play-event", payload).catch(() => {});
   _cachedStats = null;
 }
 
+function _resetActiveTrack(cur) {
+  if (_activeTrack && !_reported && _listenedSecs >= 1) {
+    const snap = _activePlaybackSnapshot();
+    const listened = Math.max(_listenedSecs, snap.positionSecs > 0 ? snap.positionSecs : 0);
+    const dur = Number(_activeTrack.durationSecs || _activeTrack.duration || snap.durationSecs || 0);
+    _reported = true;
+    _sendEvent(_activeTrack, listened, dur, dur > 0 && listened / dur >= 0.80, _effectiveReason("skip"));
+  }
+  _activeKey = _trackKey(cur);
+  _activeTrack = cur ? { ...cur } : null;
+  _listenedSecs = 0;
+  _reported = false;
+}
+
+export function markDeviceChangeWindow() {
+  _deviceChangeUntil = Date.now() + DEVICE_CHANGE_WINDOW_MS;
+}
+
+export function reportTrackTransition(reason = "skip") {
+  const cur = state.player?.current || null;
+  const curKey = _trackKey(cur);
+  if (curKey !== _activeKey && (!_activeTrack || _reported)) {
+    _activeKey = curKey;
+    _activeTrack = cur ? { ...cur } : null;
+    _listenedSecs = 0;
+    _reported = false;
+  }
+  if (!_activeTrack || _reported) return false;
+
+  const snap = _activePlaybackSnapshot();
+  const effectiveReason = _effectiveReason(reason);
+  const listened = Math.max(_listenedSecs, snap.positionSecs > 0 ? snap.positionSecs : 0);
+  const dur = Number(_activeTrack.durationSecs || _activeTrack.duration || snap.durationSecs || 0);
+
+  let completed = false;
+  if (effectiveReason === "natural") {
+    completed = true;
+  } else if (effectiveReason === "skip") {
+    if (!(_listenedSecs >= 1 || snap.positionSecs >= 1)) return false;
+    completed = dur > 0 && listened / dur >= 0.80;
+  } else {
+    completed = false;
+  }
+
+  _reported = true;
+  _sendEvent(_activeTrack, listened, dur, completed, effectiveReason);
+  return true;
+}
+
 export function startPlayEventTracker() {
   if (_trackerTimer) return;
+  _unloadHandler = () => {
+    reportTrackTransition("app_close");
+  };
+  _deviceChangeHandler = () => {
+    markDeviceChangeWindow();
+  };
+  globalThis.window?.addEventListener?.("beforeunload", _unloadHandler);
+  globalThis.navigator?.mediaDevices?.addEventListener?.("devicechange", _deviceChangeHandler);
   _trackerTimer = setInterval(() => {
-    const cur = state.player?.current;
-    const key = cur ? String(cur.url || cur.id || cur.title || "") : "";
+    const cur = state.player?.current || null;
+    const key = _trackKey(cur);
 
     if (key !== _activeKey) {
-      if (_activeTrack && !_reported && _listenedSecs >= 20) {
-        _sendEvent(_activeTrack, _listenedSecs, Number(_activeTrack.duration || 0), false);
-      }
-      _activeKey = key;
-      _activeTrack = cur ? { ...cur } : null;
-      _listenedSecs = 0;
-      _reported = false;
+      _resetActiveTrack(cur);
       return;
     }
 
     if (!cur) return;
-    const media = _activeMediaElement();
-    const isPlaying = media ? !media.paused : Boolean(state.player?.playing);
-    if (!isPlaying) return;
+    const snap = _activePlaybackSnapshot();
+    if (!snap.isPlaying) return;
 
     _listenedSecs += 5;
-    const dur = Number(media?.duration || cur.duration || 0);
-    const threshold = dur >= 60 ? Math.min(240, Math.max(30, dur * 0.5)) : 30;
-
-    if (!_reported && _listenedSecs >= threshold) {
-      _reported = true;
-      _sendEvent(cur, _listenedSecs, dur, dur > 0 && _listenedSecs >= dur * 0.85);
-    }
   }, 5000);
+}
+
+export function stopPlayEventTracker() {
+  if (_trackerTimer) {
+    clearInterval(_trackerTimer);
+    _trackerTimer = null;
+  }
+  if (_unloadHandler) {
+    globalThis.window?.removeEventListener?.("beforeunload", _unloadHandler);
+    _unloadHandler = null;
+  }
+  if (_deviceChangeHandler) {
+    globalThis.navigator?.mediaDevices?.removeEventListener?.("devicechange", _deviceChangeHandler);
+    _deviceChangeHandler = null;
+  }
+  _activeKey = "";
+  _activeTrack = null;
+  _listenedSecs = 0;
+  _reported = false;
+  _deviceChangeUntil = 0;
 }
 
 export async function flushScrobbleQueueNow() {

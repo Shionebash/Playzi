@@ -22,6 +22,8 @@ pub struct Playlist {
     pub last_sync: String,
     pub item_count: usize,
     pub thumbnail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collage_thumbnails: Vec<String>,
     pub items: Vec<Value>,
     pub created_at: String,
     #[serde(flatten)]
@@ -37,6 +39,23 @@ fn first_thumb(items: &[Value]) -> String {
         .to_string()
 }
 
+fn collect_collage_thumbs(items: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if let Some(raw) = item.get("thumbnail").and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn normalize_playlist(raw: &Value) -> Playlist {
     let mut pl = serde_json::from_value::<Playlist>(raw.clone()).unwrap_or_default();
     if pl.source.is_empty() {
@@ -47,6 +66,12 @@ pub fn normalize_playlist(raw: &Value) -> Playlist {
     }
     if pl.thumbnail.is_empty() {
         pl.thumbnail = first_thumb(&pl.items);
+    }
+    if pl.collage_thumbnails.len() < 2 {
+        let derived = collect_collage_thumbs(&pl.items);
+        if derived.len() >= 2 {
+            pl.collage_thumbnails = derived;
+        }
     }
     pl.item_count = pl.items.len();
     pl
@@ -349,6 +374,7 @@ pub fn import_or_update_playlist_items(
         last_sync: now.clone(),
         item_count: items.len(),
         thumbnail: thumb.clone(),
+        collage_thumbnails: collect_collage_thumbs(&items),
         items,
         created_at: now.clone(),
         extra: BTreeMap::new(),
@@ -459,7 +485,53 @@ pub fn create_playlist(store: &StateStore, name: &str) -> Result<Playlist> {
         last_sync: String::new(),
         item_count: 0,
         thumbnail: String::new(),
+        collage_thumbnails: Vec::new(),
         items: Vec::new(),
+        created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        extra: BTreeMap::new(),
+    };
+    let val = serde_json::to_value(&playlist)?;
+    store.update(|data| {
+        data.playlists.push(val);
+        Ok(())
+    })?;
+    Ok(playlist)
+}
+
+pub fn create_playlist_with_items(
+    store: &StateStore,
+    name: &str,
+    items: Vec<Value>,
+) -> Result<Playlist> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err(CoreError::Validation("Nombre de playlist vacio".into()));
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(key) = item_dedup_key(&item) {
+            if !seen.insert(key) {
+                continue;
+            }
+        }
+        deduped.push(item);
+    }
+    let thumbnail = first_thumb(&deduped);
+    let item_count = deduped.len();
+    let playlist = Playlist {
+        id: Uuid::new_v4().to_string(),
+        name: clean.to_string(),
+        source: "playzi".to_string(),
+        external_url: String::new(),
+        external_id: String::new(),
+        import_mode: "local".to_string(),
+        offline_sync: false,
+        last_sync: String::new(),
+        item_count,
+        thumbnail,
+        collage_thumbnails: collect_collage_thumbs(&deduped),
+        items: deduped,
         created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         extra: BTreeMap::new(),
     };

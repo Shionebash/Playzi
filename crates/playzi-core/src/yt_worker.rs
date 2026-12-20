@@ -20,21 +20,35 @@ use crate::youtube::format_duration;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const WORKER_COLD_START_TIMEOUT: Duration = Duration::from_secs(16);
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct WorkerProcess {
     _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    generation: u64,
+    last_activity: Instant,
+    idle_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        if let Some(handle) = self.idle_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 /// Persistent IPC client for the local MIT `yt-worker/worker.mjs` (`YouTube.js` + `BgUtils`).
-/// Lazily spawns a single hidden Node.js child process and transparently falls back to `yt-dlp`
-/// on any error, timeout, or missing runtime.
+/// Lazily spawns a single hidden Node.js child process, releases it after 5 minutes of
+/// inactivity, and transparently falls back to `yt-dlp` on any error, timeout, or missing runtime.
 #[derive(Clone)]
 pub(crate) struct YtWorkerClient {
     config: ConfigStore,
     proc: Arc<TokioMutex<Option<WorkerProcess>>>,
     next_id: Arc<AtomicU64>,
+    generation_seq: Arc<AtomicU64>,
+    idle_timeout: Duration,
 }
 
 impl YtWorkerClient {
@@ -43,7 +57,36 @@ impl YtWorkerClient {
             config,
             proc: Arc::new(TokioMutex::new(None)),
             next_id: Arc::new(AtomicU64::new(1)),
+            generation_seq: Arc::new(AtomicU64::new(1)),
+            idle_timeout: WORKER_IDLE_TIMEOUT,
         }
+    }
+
+    fn schedule_idle_reaper(
+        proc_lock: Arc<TokioMutex<Option<WorkerProcess>>>,
+        expected_gen: u64,
+        idle_timeout: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            tokio::time::sleep(idle_timeout).await;
+            // Non-blocking try_lock: if a request currently holds the lock, it is active
+            // and will schedule a fresh idle reaper when it completes.
+            let Ok(mut guard) = proc_lock.try_lock() else {
+                return;
+            };
+            let should_release = guard
+                .as_ref()
+                .is_some_and(|w| w.generation == expected_gen && w.last_activity.elapsed() >= idle_timeout);
+            if should_release {
+                if let Some(mut worker) = guard.take() {
+                    let _ = worker._child.start_kill();
+                    eprintln!(
+                        "[playzi] yt-worker idle for {}s; released Node worker",
+                        idle_timeout.as_secs()
+                    );
+                }
+            }
+        })
     }
 
     pub(crate) async fn resolve_video(
@@ -71,9 +114,15 @@ impl YtWorkerClient {
         line.push('\n');
 
         let mut guard = self.proc.lock().await;
+        if let Some(existing) = guard.as_mut() {
+            if let Some(handle) = existing.idle_task.take() {
+                handle.abort();
+            }
+        }
         let is_cold_start = guard.is_none();
         if is_cold_start {
-            *guard = Some(spawn_worker(&node_bin, &script_path)?);
+            let generation = self.generation_seq.fetch_add(1, Ordering::Relaxed);
+            *guard = Some(spawn_worker(&node_bin, &script_path, generation)?);
         }
         let req_timeout = if is_cold_start {
             WORKER_COLD_START_TIMEOUT
@@ -107,6 +156,16 @@ impl YtWorkerClient {
                 return Err(CoreError::External("yt-worker request timed out".into()));
             }
         };
+
+        if let Some(worker) = guard.as_mut() {
+            worker.last_activity = Instant::now();
+            worker.idle_task = Some(Self::schedule_idle_reaper(
+                self.proc.clone(),
+                worker.generation,
+                self.idle_timeout,
+            ));
+        }
+        drop(guard);
 
         parse_worker_response(&resp_line, video_id, original_url)
     }
@@ -145,7 +204,7 @@ fn resolve_node_binary() -> Option<String> {
     None
 }
 
-fn spawn_worker(node_bin: &str, script_path: &Path) -> Result<WorkerProcess> {
+fn spawn_worker(node_bin: &str, script_path: &Path, generation: u64) -> Result<WorkerProcess> {
     let mut cmd = TokioCommand::new(node_bin);
     cmd.arg(script_path);
     if let Some(dir) = script_path.parent() {
@@ -174,6 +233,9 @@ fn spawn_worker(node_bin: &str, script_path: &Path) -> Result<WorkerProcess> {
         _child: child,
         stdin,
         stdout: BufReader::new(stdout),
+        generation,
+        last_activity: Instant::now(),
+        idle_task: None,
     })
 }
 
@@ -439,5 +501,52 @@ mod tests {
 
         let empty_json = json!({ "id": 1, "ok": true, "data": { "duration": 10, "formats": [] } });
         assert!(parse_worker_response(&empty_json.to_string(), "abc12345678", "https://youtu.be/abc12345678").is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_releases_idle_worker_but_skips_busy_lock() {
+        let Some(node_bin) = resolve_node_binary() else {
+            return;
+        };
+        let mut cmd = TokioCommand::new(&node_bin);
+        cmd.args(["-e", "setInterval(() => {}, 10000)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().expect("spawn dummy node worker");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let proc_lock = Arc::new(TokioMutex::new(Some(WorkerProcess {
+            _child: child,
+            stdin,
+            stdout,
+            generation: 1,
+            last_activity: Instant::now(),
+            idle_task: None,
+        })));
+
+        // While lock is held (simulating in-flight request), reaper must NOT release worker.
+        let held = proc_lock.lock().await;
+        let handle1 = YtWorkerClient::schedule_idle_reaper(
+            proc_lock.clone(),
+            1,
+            Duration::from_millis(30),
+        );
+        handle1.await.unwrap();
+        assert!(held.is_some(), "busy worker must not be released");
+        drop(held);
+
+        // Once unlocked and idle for >= timeout, reaper must release worker.
+        let handle2 = YtWorkerClient::schedule_idle_reaper(
+            proc_lock.clone(),
+            1,
+            Duration::from_millis(40),
+        );
+        handle2.await.unwrap();
+        assert!(proc_lock.lock().await.is_none(), "idle worker should be released");
     }
 }

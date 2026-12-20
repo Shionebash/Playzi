@@ -1,3 +1,4 @@
+import { windowQuality, tuneBuffer } from "./resources.js";
 import {
   _logWebPlayer,
   api,
@@ -7,7 +8,7 @@ import {
 } from "../api.js";
 import { _partyIsGuest, _updateWatchPartyBar } from "../party.js";
 import { loadWebPlayerItem } from "../player/engine.js";
-import { $, IS_TAURI, runtime, state } from "../state.js";
+import { $, IS_TAURI, MASCOT_SCRUBBER_SVG, PLAYER_ICONS, PLAYZI_SPINNER_SVG, runtime, state } from "../state.js";
 import { _formatTime, escapeHtml, toast } from "../utils.js";
 
 export function _registerAudioMenu(player) {
@@ -31,6 +32,7 @@ export function _registerAudioMenu(player) {
       if (!track || !p || p.isDisposed()) return;
       const label = track.label || track.name || track.lang;
       const isDef = Boolean(track.isDefault ?? track.default);
+      (state.player.manualPreferences ??= {}).audioLang = track.lang;
       state.player.audioLang = track.lang;
       const curTime = Number(p.currentTime() || 0);
       toast(`Cambiando audio a ${label}...`);
@@ -95,7 +97,8 @@ export function _registerAudioMenu(player) {
 }
 
 function _formatQualityLabel(qualityValue) {
-  if (qualityValue === "best") {
+  if (qualityValue === "best") return "Máxima";
+  if (qualityValue === "auto") {
     const h = state.player.currentHeight;
     return h ? `Auto (${h}p)` : "Auto";
   }
@@ -118,8 +121,11 @@ export function _registerQualityMenu(player) {
     async handleClick() {
       const p = this.player();
       if (!p || p.isDisposed()) return;
-      const selectedQ = this.options_.qualityValue;
-      state.player.activeQuality = selectedQ;
+      const choice = this.options_.qualityValue;
+      const selectedQ = windowQuality(choice);
+      (state.player.manualPreferences ??= {}).quality = choice;
+      state.player.activeQuality = choice;
+      const loadId = state.player._loadingId;
       const curTime = p.currentTime();
       const wasPaused = p.paused();
 
@@ -128,8 +134,8 @@ export function _registerQualityMenu(player) {
         if (!url) return;
         toast(`Cambiando calidad a ${_formatQualityLabel(selectedQ)}...`);
         try {
-          const info = await api.get(`/api/player/info?url=${encodeURIComponent(url)}&quality=${encodeURIComponent(selectedQ)}`);
-          if (!p || p.isDisposed()) return;
+          const info = await api.get(`/api/player/info?url=${encodeURIComponent(url)}&quality=${encodeURIComponent(selectedQ)}&audio_lang=${encodeURIComponent(state.player.audioLang || "")}`);
+          if (p.isDisposed() || loadId !== state.player._loadingId || choice !== state.player.activeQuality || selectedQ !== windowQuality(choice)) return;
           if (Array.isArray(info.availableQualities) && info.availableQualities.length) {
             state.player.availableQualities = info.availableQualities;
           }
@@ -146,7 +152,7 @@ export function _registerQualityMenu(player) {
             && info.video?.ext !== "webm" && info.audio?.ext !== "webm"
             && Boolean(info.video?.initRange && info.video?.indexRange && info.audio?.initRange && info.audio?.indexRange);
           const proxiedSrc = isDashPair
-            ? streamDashProxyUrl(url, selectedQ)
+            ? streamDashProxyUrl(url, selectedQ, state.player.audioLang)
             : (isHls && !videoHasAudio && hlsAudioUrl)
               ? streamMasterProxyUrl(rawSrc, hlsAudioUrl, {
                   vcodec: info.video?.vcodec || "",
@@ -161,11 +167,17 @@ export function _registerQualityMenu(player) {
             : isHls
               ? "application/x-mpegURL"
               : (info.video?.ext === "webm" ? "video/webm" : "video/mp4");
+          state.player.requestedQuality = selectedQ;
+          const position = p.currentTime();
+          const paused = p.paused();
           p.src({ src: proxiedSrc, type: mimeType });
+          tuneBuffer(p, info);
           p.one("canplay", () => {
+            if (loadId !== state.player._loadingId) return;
             runtime._applyingPartySync = true;
-            p.currentTime(curTime);
-            if (!wasPaused) p.play().catch(() => {});
+            p.currentTime(position);
+            if (paused) p.pause();
+            else p.play().catch(() => {});
             setTimeout(() => { runtime._applyingPartySync = false; }, 250);
           });
           const btn = p.controlBar.getChild("QualityButton");
@@ -188,7 +200,7 @@ export function _registerQualityMenu(player) {
         setTimeout(() => { runtime._applyingPartySync = false; }, 250);
       });
       const btn = p.controlBar.getChild("QualityButton");
-      if (btn) btn.items.forEach((it) => it.selected(it.options_.qualityValue === selectedQ));
+      if (btn) btn.items.forEach((it) => it.selected(it.options_.qualityValue === choice));
     }
   }
 
@@ -203,7 +215,7 @@ export function _registerQualityMenu(player) {
       const detected = Array.isArray(state.player.availableQualities) && state.player.availableQualities.length
         ? state.player.availableQualities
         : defaultQualities;
-      const list = ["best", ...detected.filter((q) => q !== "best")];
+      const list = ["auto", "best", ...detected.filter((q) => q !== "best" && q !== "auto")];
       return list.map((q) => new QualityMenuItem(p, {
         label: _formatQualityLabel(q),
         qualityValue: q,
@@ -213,7 +225,23 @@ export function _registerQualityMenu(player) {
 
   if (!videojs.getComponent("QualityButton")) videojs.registerComponent("QualityButton", QualityButton);
   if (!videojs.getComponent("QualityMenuItem")) videojs.registerComponent("QualityMenuItem", QualityMenuItem);
-  player.controlBar.addChild("QualityButton", {}, player.controlBar.children().length - 1);
+  const button = player.controlBar.addChild("QualityButton", {}, player.controlBar.children().length - 1);
+  if (typeof ResizeObserver === "undefined") return;
+  let timer;
+  const resize = new ResizeObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (player.isDisposed() || state.trayHidden || document.hidden || state.player.loading || state.player.audioOnly ||
+          state.player.activeQuality !== "auto" || state.player.current?.isLive || state.party?.active ||
+          !player.el().clientWidth || state.player.requestedQuality === windowQuality("auto")) return;
+      button.items?.find(item => item.options_.qualityValue === "auto")?.handleClick();
+    }, 1400);
+  });
+  resize.observe(player.el());
+  player.one("dispose", () => {
+    clearTimeout(timer);
+    resize.disconnect();
+  });
 }
 
 const _SUB_PREF_KEY = "playzi-sub-pref";
@@ -246,7 +274,7 @@ export function _clearPlayerSubtitles(player) {
 
 let _subtitleReqSeq = 0;
 
-async function _applySubtitleSelection(player, track, tlang = null, label = "") {
+async function _applySubtitleSelection(player, track, tlang = null, label = "", persist = true) {
   if (!player || player.isDisposed()) return;
   const reqSeq = ++_subtitleReqSeq;
   const loadId = state.player._loadingId;
@@ -288,7 +316,7 @@ async function _applySubtitleSelection(player, track, tlang = null, label = "") 
       }
     }
     try {
-      localStorage.setItem(_SUB_PREF_KEY, JSON.stringify({
+      if (persist) localStorage.setItem(_SUB_PREF_KEY, JSON.stringify({
         enabled: true,
         languageCode: track.languageCode,
         tlang: tlang || "",
@@ -328,6 +356,8 @@ export function _registerSubtitleMenu(player) {
         }
         return;
       }
+      (state.player.manualPreferences ??= {}).subtitleLang = opts.tlang || opts.track?.languageCode || "";
+      state.player.subtitleLang = null;
       _applySubtitleSelection(p, opts.track || null, opts.tlang || null, opts.displayLabel || "");
     }
   }
@@ -456,7 +486,7 @@ function _toggleChaptersPopover(player) {
   pop.innerHTML = `
     <div class="vjs-chapters-popover-hdr">
       <span>Capítulos (${chapters.length})</span>
-      <button type="button" class="vjs-chapters-popover-close" aria-label="Cerrar">✕</button>
+      <button type="button" class="vjs-chapters-popover-close" aria-label="Cerrar">${PLAYER_ICONS.close(14)}</button>
     </div>
     <div class="vjs-chapters-popover-list">
       ${chapters.map((ch) => `
@@ -629,6 +659,17 @@ export function _applyVideoDetailsToPlayer(details) {
   }
   // Restore user's saved subtitle preference if enabled
   try {
+    const lang = state.player.subtitleLang;
+    if (lang && state.player.manualPreferences?.subtitleLang == null) {
+      const tracks = details?.captionTracks || [];
+      const match = tracks.find(t => t.languageCode === lang && !t.isAuto)
+        || tracks.find(t => t.languageCode === lang);
+      if (match) {
+        _applySubtitleSelection(player, match, null, match.name, false);
+        return;
+      }
+      state.player.preferenceNotes.subtitles = "Subtítulos " + lang + " no disponibles. Se usa el ajuste global.";
+    }
     const raw = localStorage.getItem(_SUB_PREF_KEY);
     if (raw) {
       const pref = JSON.parse(raw);
@@ -648,6 +689,53 @@ export function _applyVideoDetailsToPlayer(details) {
       }
     }
   } catch (_) {}
+}
+
+export function _mountVjsDuotoneIcons(player) {
+  const root = player?.el?.();
+  if (!root) return;
+  const setIcon = (selector, html) => {
+    const el = root.querySelector(selector);
+    if (el) el.innerHTML = html;
+  };
+  setIcon(".vjs-big-play-button .vjs-icon-placeholder", PLAYER_ICONS.play(30));
+  setIcon(
+    ".vjs-play-control .vjs-icon-placeholder",
+    `<span class="pz-vjs-ico pz-vjs-ico--play">${PLAYER_ICONS.play(18)}</span>` +
+      `<span class="pz-vjs-ico pz-vjs-ico--pause">${PLAYER_ICONS.pause(18)}</span>` +
+      `<span class="pz-vjs-ico pz-vjs-ico--replay">${PLAYER_ICONS.replay(18)}</span>`,
+  );
+  setIcon(
+    ".vjs-mute-control .vjs-icon-placeholder",
+    `<span class="pz-vjs-ico pz-vjs-ico--vol-high">${PLAYER_ICONS.volHigh(18)}</span>` +
+      `<span class="pz-vjs-ico pz-vjs-ico--vol-low">${PLAYER_ICONS.volLow(18)}</span>` +
+      `<span class="pz-vjs-ico pz-vjs-ico--vol-mute">${PLAYER_ICONS.volMute(18)}</span>`,
+  );
+  setIcon(".vjs-subtitles-menu-button .vjs-icon-placeholder", PLAYER_ICONS.subtitles(18));
+  setIcon(".vjs-quality-button .vjs-icon-placeholder", PLAYER_ICONS.quality(18));
+  setIcon(".vjs-audio-lang-button .vjs-icon-placeholder", PLAYER_ICONS.audioLang(18));
+  setIcon(
+    ".vjs-theater-button .vjs-icon-placeholder",
+    `<span class="pz-vjs-ico pz-vjs-ico--theater">${PLAYER_ICONS.theater(18)}</span>` +
+      `<span class="pz-vjs-ico pz-vjs-ico--theater-on">${PLAYER_ICONS.theaterActive(18)}</span>`,
+  );
+  setIcon(".vjs-picture-in-picture-control .vjs-icon-placeholder", PLAYER_ICONS.pip(18));
+  setIcon(
+    ".vjs-fullscreen-control .vjs-icon-placeholder",
+    `<span class="pz-vjs-ico pz-vjs-ico--fs">${PLAYER_ICONS.fullscreen(18)}</span>` +
+      `<span class="pz-vjs-ico pz-vjs-ico--fs-exit">${PLAYER_ICONS.fullscreenExit(18)}</span>`,
+  );
+  const spinnerEl = root.querySelector(".vjs-loading-spinner");
+  if (spinnerEl && !spinnerEl.querySelector(".pz-spinner-svg")) {
+    spinnerEl.insertAdjacentHTML("beforeend", PLAYZI_SPINNER_SVG);
+  }
+  const playProgressEl = root.querySelector(".vjs-play-progress");
+  if (playProgressEl && !playProgressEl.querySelector(".vjs-scrubber-thumb")) {
+    playProgressEl.insertAdjacentHTML(
+      "beforeend",
+      `<span class="vjs-scrubber-thumb" aria-hidden="true">${MASCOT_SCRUBBER_SVG}</span>`,
+    );
+  }
 }
 
 export function _registerTheaterBtn(player) {

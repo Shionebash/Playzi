@@ -53,7 +53,8 @@ export function thumbSrc(url, preferMaxRes = false) {
   if (!normalized) return "";
   if (normalized.startsWith("/") && !normalized.startsWith("//")) return normalized;
   if (IS_TAURI) {
-    const base = (location.protocol === "http:" && location.hostname.endsWith("localhost"))
+    const isHttpLocal = location.protocol === "http:" && (location.hostname.endsWith("localhost") || location.hostname === "127.0.0.1");
+    const base = isHttpLocal
       ? "http://playzi-thumb.localhost/"
       : "playzi-thumb://localhost/";
     return `${base}?url=${encodeURIComponent(normalized)}`;
@@ -97,6 +98,16 @@ export function fallbackThumb(img) {
     _ambientClear();
     return;
   }
+  if (img.dataset.playlistCoverUrl || img.dataset.playlistCoverId) {
+    img.dispatchEvent(new CustomEvent("playzi:playlist-cover-error", {
+      bubbles: true,
+      detail: {
+        id: img.dataset.playlistCoverId || "",
+        url: img.dataset.playlistCoverUrl || "",
+      },
+    }));
+    return;
+  }
   img.remove();
 }
 
@@ -114,9 +125,98 @@ export function isUrl(value) {
   return /(youtube\.com|youtu\.be|music\.youtube\.com)/i.test(value || "");
 }
 
+export function extractYoutubeVideoId(url) {
+  const m = /(?:(?:^|[?&])v=|youtu\.be\/|\/(?:shorts|live|embed)\/)([A-Za-z0-9_-]{11})(?:$|[?&#/])/i.exec(String(url || ""));
+  return m ? m[1] : "";
+}
+
 export function deriveThumbnail(url) {
-  const m = /(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/.exec(url || "");
-  return m ? `https://i.ytimg.com/vi/${m[1]}/hqdefault.jpg` : "";
+  const id = extractYoutubeVideoId(url);
+  return id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : "";
+}
+
+function _extractYoutubePlaylistId(url) {
+  const raw = String(url || "");
+  if (extractYoutubeVideoId(raw)) return "";
+  if (!/(?:youtube\.com|music\.youtube\.com)/i.test(raw)) return "";
+  const m = /[?&]list=([A-Za-z0-9_-]+)/i.exec(raw);
+  return m ? m[1] : "";
+}
+
+export function canonicalHistoryKey(item) {
+  const candidate = String(item?.url || item?.target || "").trim();
+  const vid = extractYoutubeVideoId(candidate);
+  if (vid) return `yt:${vid}`;
+  const listId = _extractYoutubePlaylistId(candidate);
+  if (listId) return `ytpl:${listId}`;
+  if (candidate) {
+    const withoutFrag = candidate.split("#")[0].trim();
+    const normalized = /^https?:\/\//i.test(withoutFrag)
+      ? withoutFrag.replace(/\/+$/, "").toLowerCase()
+      : withoutFrag.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    if (normalized) return normalized;
+  }
+  const title = String(item?.title || "").trim();
+  if (title) return `title:${title.toLowerCase()}`;
+  return `id:${String(item?.id || "")}`;
+}
+
+function _isWeakHistoryTitle(title, url, target) {
+  const t = String(title || "").trim();
+  if (!t) return true;
+  if (t.toLowerCase() === "sin titulo" || t.toLowerCase() === "sin título") return true;
+  if (/^https?:\/\//i.test(t)) return true;
+  if (url && t === String(url).trim()) return true;
+  if (target && t === String(target).trim()) return true;
+  return false;
+}
+
+export function isPlayableHistoryItem(item) {
+  if (!item || typeof item !== "object") return false;
+  const action = String(item.action || item.kind || "").trim().toLowerCase();
+  if (action === "import") return false;
+  const candidate = String(item.url || item.target || "").trim();
+  if (!candidate) return false;
+  if (/youtube\.com\/playlist\b/i.test(candidate) && !extractYoutubeVideoId(candidate)) return false;
+  if (/(?:youtube\.com|music\.youtube\.com)/i.test(candidate) && /[?&]list=/i.test(candidate) && !extractYoutubeVideoId(candidate)) {
+    return false;
+  }
+  return true;
+}
+
+export function dedupeHistoryItems(items) {
+  if (!Array.isArray(items) || !items.length) return [];
+  const out = [];
+  const indexByKey = new Map();
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const key = canonicalHistoryKey(raw);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      const copy = { ...raw };
+      indexByKey.set(key, out.length);
+      out.push(copy);
+    } else {
+      const target = out[existingIdx];
+      if (_isWeakHistoryTitle(target.title, target.url, target.target) && !_isWeakHistoryTitle(raw.title, raw.url, raw.target)) {
+        target.title = raw.title;
+      }
+      if (!target.thumbnail && raw.thumbnail) target.thumbnail = raw.thumbnail;
+      if (!target.channel && raw.channel) target.channel = raw.channel;
+      if (!target.durationText && raw.durationText) target.durationText = raw.durationText;
+      if (!target.url && raw.url) target.url = raw.url;
+      if (!target.target && raw.target) target.target = raw.target;
+      if (!target.player && raw.player) target.player = raw.player;
+      if (!target.kind && raw.kind) target.kind = raw.kind;
+    }
+  }
+  for (const item of out) {
+    if (!item.thumbnail) {
+      const derived = deriveThumbnail(item.url || item.target || "");
+      if (derived) item.thumbnail = derived;
+    }
+  }
+  return out;
 }
 
 export function toast(message) {
@@ -461,6 +561,36 @@ export async function openExternalUrl(url) {
     }
   }
   window.open(cleanUrl, "_blank", "noopener,noreferrer");
+}
+
+export async function pickFolder(initialDir = "", title = "Seleccionar carpeta") {
+  if (!IS_TAURI || !window.__TAURI__?.core?.invoke) {
+    toast("El selector nativo de carpetas está disponible solo en la app de escritorio.");
+    return null;
+  }
+  try {
+    return await window.__TAURI__.core.invoke("pick_folder", {
+      initialDir: initialDir || null,
+      title: title || null,
+    });
+  } catch (err) {
+    toast(err?.message || String(err));
+    return null;
+  }
+}
+
+export async function revealInFolder(path) {
+  const cleanPath = String(path || "").trim();
+  if (!cleanPath) return;
+  if (!IS_TAURI || !window.__TAURI__?.core?.invoke) {
+    toast("Abrir carpeta está disponible solo en la app de escritorio.");
+    return;
+  }
+  try {
+    await window.__TAURI__.core.invoke("reveal_in_folder", { path: cleanPath });
+  } catch (err) {
+    toast(err?.message || String(err));
+  }
 }
 
 export function findMatchingPlaylistByUrl(url = "") {

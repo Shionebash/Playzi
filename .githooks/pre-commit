@@ -50,12 +50,12 @@ STAGED_TAURI_VER=$(extract_tauri_version < "$TAURI_CONF")
 if [ -n "$HEAD_VER" ] && [ "$STAGED_CARGO_VER" != "$HEAD_VER" ]; then
   # User explicitly changed Cargo.toml version: sync all version files to it
   sh "$REPO_ROOT/scripts/bump-version.sh" "$STAGED_CARGO_VER"
+  git add "$CARGO_TOML" "$TAURI_CONF" "$REPO_ROOT/Cargo.lock" "$ACTIVITY_APP"
 elif [ -n "$HEAD_VER" ] && [ "$STAGED_TAURI_VER" != "$HEAD_VER" ]; then
   # User explicitly changed tauri.conf.json version: sync all version files to it
   sh "$REPO_ROOT/scripts/bump-version.sh" "$STAGED_TAURI_VER"
+  git add "$CARGO_TOML" "$TAURI_CONF" "$REPO_ROOT/Cargo.lock" "$ACTIVITY_APP"
 else
-  # No explicit version specified: auto-bump patch (x.y.0..x.y.9 -> x.(y+1).0)
-  sh "$REPO_ROOT/scripts/bump-version.sh"
+  # Do NOT auto-bump on local commits; only verify manifests remain aligned
+  sh "$REPO_ROOT/scripts/bump-version.sh" --check >/dev/null
 fi
-
-git add "$CARGO_TOML" "$TAURI_CONF" "$REPO_ROOT/Cargo.lock" "$ACTIVITY_APP"

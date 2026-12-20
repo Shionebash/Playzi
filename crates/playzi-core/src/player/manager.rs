@@ -16,6 +16,7 @@ pub struct PlayerManager {
     pub(super) innertube_client: reqwest::Client,
     pub(super) yt_worker: YtWorkerClient,
     pub(super) playback: Arc<Mutex<PlaybackState>>,
+    pub(super) last_timings: Arc<Mutex<crate::diagnostics::PlaybackTimings>>,
     pub(super) session: Arc<Mutex<ManagedSession>>,
     pub(super) events: broadcast::Sender<PlayerEvent>,
 }
@@ -51,6 +52,7 @@ impl PlayerManager {
             innertube_client,
             yt_worker,
             playback: Arc::new(Mutex::new(PlaybackState::default())),
+            last_timings: Arc::new(Mutex::new(crate::diagnostics::PlaybackTimings::default())),
             session: Arc::new(Mutex::new(ManagedSession {
                 child: None,
                 ipc_endpoint: None,
@@ -84,6 +86,29 @@ impl PlayerManager {
             }
         }
         guard.clone()
+    }
+
+    pub fn last_playback_timings(&self) -> crate::diagnostics::PlaybackTimings {
+        self.last_timings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn record_resolve_timing(
+        &self,
+        video_id: Option<String>,
+        source_tier: &str,
+        resolve_ms: u64,
+        fallback_reason: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.last_timings.lock() {
+            guard.video_id = video_id;
+            guard.source_tier = Some(source_tier.to_string());
+            guard.resolve_ms = Some(resolve_ms);
+            guard.fallback_reason = fallback_reason;
+            guard.updated_at = Some(chrono::Utc::now().timestamp());
+        }
     }
 
     /// Appends a single timestamped diagnostic line to `data/web-player.log` (auto-rotated at 1 MiB).
@@ -177,7 +202,7 @@ impl PlayerManager {
             )));
         }
 
-        let target = validate_play_target(&req.target, &cfg.media_root)?;
+        let target = validate_play_target_in_roots(&req.target, &cfg.allowed_media_roots())?;
         let quality = req
             .quality
             .as_deref()
@@ -231,7 +256,7 @@ impl PlayerManager {
                 }
             }
         } else if backend == PlayerBackend::Mpv {
-            build_mpv_args_with_ytdlp(
+            let mut mpv_args = build_mpv_args_with_ytdlp(
                 &target,
                 quality,
                 req.audio_only,
@@ -241,7 +266,12 @@ impl PlayerManager {
                 Some(&ytdlp_cache),
                 js_runtime.as_ref(),
                 None,
-            )
+            );
+            mpv_args.insert(
+                0,
+                format!("--log-file={}", cfg.data_dir.join("mpv.log").display()),
+            );
+            mpv_args
         } else {
             build_player_args(
                 backend,
@@ -604,6 +634,14 @@ impl PlayerManager {
                             cached.formats.len()
                         ),
                     );
+                    if !is_prefetch {
+                        self.record_resolve_timing(
+                            Some(vid.clone()),
+                            "yt_dlp_cached_recovery",
+                            0,
+                            Some("len_mismatch_recovery".into()),
+                        );
+                    }
                     return Ok(cached);
                 }
                 self.clear_stream_urls_for_video(vid);
@@ -621,6 +659,9 @@ impl PlayerManager {
                 if !is_prefetch {
                     self.maybe_spawn_bg_upgrade_for_video(vid, url);
                 }
+            }
+            if !is_prefetch {
+                self.record_resolve_timing(vid_opt.clone(), "cache", 0, None);
             }
             return Ok(cached);
         }
@@ -709,18 +750,27 @@ impl PlayerManager {
                         {
                             fast_raw.loudness_db = Some(*db);
                         }
+                        let elapsed_ms = t0.elapsed().as_millis() as u64;
                         self.log_web_player(
                             "resolver",
                             "resolve_ok",
                             &format!(
                                 "tier=innertube_ios vid={} ms={} formats={} refresh={} prefetch={}",
                                 vid,
-                                t0.elapsed().as_millis(),
+                                elapsed_ms,
                                 fast_raw.formats.len(),
                                 force_refresh,
                                 is_prefetch
                             ),
                         );
+                        if !is_prefetch {
+                            self.record_resolve_timing(
+                                Some(vid.clone()),
+                                "innertube_ios",
+                                elapsed_ms,
+                                None,
+                            );
+                        }
                         self.put_cached_raw(cache_key.to_string(), fast_raw.clone());
                         return Ok(fast_raw);
                     }
@@ -771,18 +821,32 @@ impl PlayerManager {
                         if !is_prefetch {
                             self.spawn_bg_ytdlp_upgrade(vid.clone(), url.to_string());
                         }
+                        let worker_ms = t_worker.elapsed().as_millis() as u64;
                         self.log_web_player(
                             "resolver",
                             "resolve_ok",
                             &format!(
                                 "tier=yt_worker vid={} ms={} formats={} refresh={} prefetch={}",
                                 vid,
-                                t_worker.elapsed().as_millis(),
+                                worker_ms,
                                 worker_raw.formats.len(),
                                 force_refresh,
                                 is_prefetch
                             ),
                         );
+                        if !is_prefetch {
+                            let reason = if skip_ios_for_bot_check {
+                                Some("innertube_bot_check_cooldown".into())
+                            } else {
+                                Some("innertube_fallback_to_yt_worker".into())
+                            };
+                            self.record_resolve_timing(
+                                Some(vid.clone()),
+                                "yt_worker",
+                                t0.elapsed().as_millis() as u64,
+                                reason,
+                            );
+                        }
                         self.put_cached_raw(cache_key.to_string(), worker_raw.clone());
                         return Ok(worker_raw);
                     }
@@ -841,6 +905,7 @@ impl PlayerManager {
         if let Some(vid) = extract_video_id(url) {
             self.register_stream_urls(&vid, &cached.formats, true);
         }
+        let total_ms = t0.elapsed().as_millis() as u64;
         self.log_web_player(
             "resolver",
             "resolve_ok",
@@ -848,11 +913,21 @@ impl PlayerManager {
                 "tier=yt_dlp vid={} ms={} total_ms={} formats={} refresh={}",
                 vid_for_log,
                 t_ytdlp.elapsed().as_millis(),
-                t0.elapsed().as_millis(),
+                total_ms,
                 cached.formats.len(),
                 force_refresh
             ),
         );
+        if !is_prefetch {
+            let reason = if force_refresh {
+                Some("force_refresh_yt_dlp".into())
+            } else if is_youtube_url(url) {
+                Some("fallback_to_yt_dlp".into())
+            } else {
+                None
+            };
+            self.record_resolve_timing(extract_video_id(url), "yt_dlp", total_ms, reason);
+        }
         self.put_cached_raw(cache_key.to_string(), cached.clone());
         Ok(cached)
     }
@@ -1086,15 +1161,15 @@ impl PlayerManager {
         }
         let now = Instant::now();
         let mut map = self.stream_urls.lock().expect("stream_urls lock");
-        if map.len() >= 2048 {
+        if map.len() >= 1024 {
             map.retain(|_, v| !v.is_expired());
-            if map.len() >= 2048 {
+            if map.len() >= 1024 {
                 let mut entries: Vec<((String, String), Instant)> = map
                     .iter()
                     .map(|(k, v)| (k.clone(), v.last_accessed))
                     .collect();
                 entries.sort_by_key(|(_, ts)| *ts);
-                let remove_count = entries.len().saturating_sub(1536);
+                let remove_count = entries.len().saturating_sub(768);
                 for (k, _) in entries.into_iter().take(remove_count) {
                     map.remove(&k);
                 }
@@ -1321,8 +1396,18 @@ impl PlayerManager {
         force_refresh: bool,
         is_prefetch: bool,
     ) -> Result<Value> {
+        self.resolve_audio_for_language(url, force_refresh, is_prefetch, None).await
+    }
+
+    pub async fn resolve_audio_for_language(
+        &self,
+        url: &str,
+        force_refresh: bool,
+        is_prefetch: bool,
+        language: Option<&str>,
+    ) -> Result<Value> {
         let info = self
-            .resolve_stream_with_prefetch(url, Some("audio"), true, force_refresh, None, is_prefetch)
+            .resolve_stream_with_prefetch(url, Some("audio"), true, force_refresh, language, is_prefetch)
             .await?;
         let audio = info
             .audio
@@ -1332,6 +1417,7 @@ impl PlayerManager {
             "item": info.item,
             "duration": info.duration,
             "audio": audio,
+            "audioTracks": info.audio_tracks,
             "streamUrl": audio.url,
             "proxyUrl": audio.url,
             "loudnessDb": info.loudness_db,
@@ -1467,11 +1553,12 @@ impl PlayerManager {
 
     pub(super) fn put_cached_raw(&self, key: String, entry: CachedRawVideo) {
         let mut cache = self.raw_cache.lock().expect("raw_cache lock");
-        if cache.len() >= 128 {
+        // Keep the most recent queue items, including their format lists and headers.
+        if cache.len() >= 48 && !cache.contains_key(&key) {
             let mut entries: Vec<(String, Instant)> =
                 cache.iter().map(|(k, v)| (k.clone(), v.cached_at)).collect();
             entries.sort_by_key(|(_, ts)| *ts);
-            let remove_count = entries.len().saturating_sub(96);
+            let remove_count = entries.len().saturating_sub(36);
             for (k, _) in entries.into_iter().take(remove_count) {
                 cache.remove(&k);
             }

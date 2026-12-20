@@ -451,6 +451,41 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
     border-radius: 8px;
     cursor: pointer;
   }
+  .role-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .role-pill.controller { color: #38bdf8; border-color: rgba(56,189,248,.4); }
+  .role-pill.contributor { color: #fbbf24; border-color: rgba(251,191,36,.4); }
+  .role-pill.viewer { color: #94a3b8; }
+  .transfer-bar {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+    justify-content: center;
+  }
+  .transfer-sheet {
+    position: fixed; inset: 0; background: rgba(12,14,20,0.92);
+    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 25;
+  }
+  .transfer-sheet.show { display: flex; }
+  .transfer-box {
+    width: 100%; max-width: 440px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 16px; padding: 18px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .transfer-box iframe {
+    width: 100%; aspect-ratio: 16/9; border: none; border-radius: 10px; background: #000;
+  }
+  .ctrl-btn:disabled, .vol-btn:disabled, .react-btn:disabled, .add-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
   main {
     flex: 1;
     max-width: 560px;
@@ -580,7 +615,10 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
 <body>
   <header>
     <div class="brand"><span class="dot" id="connDot"></span>Playzi Remoto</div>
-    <button class="pin-btn" id="changePinBtn" type="button">Cambiar PIN</button>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="role-pill" id="roleBadge">Conectando</span>
+      <button class="pin-btn" id="changePinBtn" type="button">Vincular</button>
+    </div>
   </header>
 
   <main>
@@ -616,6 +654,10 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
         <button class="react-btn" data-react="🎧" type="button">🎧</button>
         <button class="react-btn" data-react="😴" type="button">😴</button>
       </div>
+
+      <div class="transfer-bar" id="transferBar" style="display:none">
+        <button class="add-btn" id="continueHereBtn" type="button">Continuar aquí</button>
+      </div>
     </section>
 
     <div class="tabs">
@@ -636,23 +678,58 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
 
   <div class="pin-gate" id="pinGate">
     <form class="pin-box" id="pinForm">
-      <h2 style="font-size:18px">PIN de Playzi</h2>
-      <p style="font-size:13px;color:var(--muted)">Introduce el PIN de 6 dígitos que aparece en Configuración → Control Remoto & OBS.</p>
+      <h2 style="font-size:18px">Conectar con Playzi</h2>
+      <p id="pinGateHint" style="font-size:13px;color:var(--muted)">Introduce el PIN de 6 dígitos que aparece en Configuración → Control Remoto & OBS.</p>
       <input class="pin-input" id="pinInput" inputmode="numeric" maxlength="6" placeholder="000000" required>
-      <button class="add-btn" style="min-height:46px" type="submit">Conectar</button>
+      <input class="search-input" id="deviceNameInput" type="text" maxlength="64" placeholder="Nombre de este dispositivo (opcional)">
+      <button class="add-btn" style="min-height:46px" type="submit">Solicitar vinculación</button>
+      <button class="pin-btn" id="directPinBtn" type="button">Usar PIN directo (legacy)</button>
+      <div id="pairWaitMsg" style="font-size:12px;color:var(--muted);display:none"></div>
     </form>
+  </div>
+
+  <div class="transfer-sheet" id="transferSheet">
+    <div class="transfer-box">
+      <div style="font-size:16px;font-weight:700" id="transferTitle">Continuar aquí</div>
+      <div style="font-size:12px;color:var(--muted)" id="transferSub">Prepara la fuente en este dispositivo antes de pausar el PC.</div>
+      <iframe id="transferFrame" allow="autoplay; encrypted-media" allowfullscreen></iframe>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button class="pin-btn" id="transferAbortBtn" type="button">Cancelar</button>
+        <button class="add-btn" id="transferConfirmBtn" type="button">Confirmar y pausar PC</button>
+      </div>
+    </div>
   </div>
 
   <div class="toast" id="toast"></div>
 
 <script>
 (() => {
+  const STORAGE_KEY = "playzi_connect_v2_device";
   const qs = new URLSearchParams(location.search);
-  let pin = (qs.get("token") || sessionStorage.getItem("playzi_remote_pin") || "").trim();
-  if (pin) sessionStorage.setItem("playzi_remote_pin", pin);
+  const urlPin = (qs.get("token") || "").trim();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"); } catch (_) {}
+  let deviceToken = (saved && saved.deviceToken) || "";
+  let deviceId = (saved && saved.deviceId) || ("dev-" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36));
+  let deviceName = (saved && saved.name) || (navigator.userAgent.includes("Mobile") ? "Móvil" : "Navegador remoto");
+  let pin = urlPin || sessionStorage.getItem("playzi_remote_pin") || "";
+  let role = (saved && saved.role) || "controller";
+  let queueRevision = 0;
+  let activeVideoId = "";
+  let activeTransferId = "";
+  let pairPollTimer = null;
+  let authToken = deviceToken || pin;
+
+  if (urlPin) {
+    sessionStorage.setItem("playzi_remote_pin", urlPin);
+    if (history.replaceState) {
+      history.replaceState({}, "", location.pathname);
+    }
+  }
 
   const $ = (id) => document.getElementById(id);
   const connDot = $("connDot");
+  const roleBadge = $("roleBadge");
   const art = $("art");
   const titleEl = $("title");
   const artistEl = $("artist");
@@ -661,14 +738,26 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
   const curTimeEl = $("curTime");
   const durTimeEl = $("durTime");
   const playBtn = $("playBtn");
+  const prevBtn = $("prevBtn");
+  const nextBtn = $("nextBtn");
   const muteBtn = $("muteBtn");
   const volRange = $("volRange");
   const panelQueue = $("panelQueue");
   const panelSearch = $("panelSearch");
   const searchResults = $("searchResults");
   const pinGate = $("pinGate");
+  const pinGateHint = $("pinGateHint");
   const pinInput = $("pinInput");
+  const deviceNameInput = $("deviceNameInput");
+  const pairWaitMsg = $("pairWaitMsg");
+  const transferBar = $("transferBar");
+  const transferSheet = $("transferSheet");
+  const transferTitle = $("transferTitle");
+  const transferSub = $("transferSub");
+  const transferFrame = $("transferFrame");
   const toastEl = $("toast");
+
+  deviceNameInput.value = deviceName;
 
   let ws = null;
   let seeking = false;
@@ -676,11 +765,16 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
   let lastQueueSig = "";
   let toastTimer = null;
 
+  function makeCmdId() {
+    if (crypto && crypto.randomUUID) return crypto.randomUUID();
+    return "cmd-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+  }
+
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2000);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
   }
 
   function fmt(sec) {
@@ -689,26 +783,88 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
     return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
   }
 
+  function applyRoleUi(nextRole) {
+    role = nextRole || "viewer";
+    const labels = {
+      controller: "Control total",
+      contributor: "Colaborador",
+      viewer: "Solo lectura",
+    };
+    roleBadge.textContent = labels[role] || "Solo lectura";
+    roleBadge.className = "role-pill " + role;
+    const isCtrl = role === "controller";
+    const canContrib = isCtrl || role === "contributor";
+    [playBtn, prevBtn, nextBtn, muteBtn, seekRange, volRange].forEach((el) => { el.disabled = !isCtrl; });
+    document.querySelectorAll("[data-react]").forEach((el) => { el.disabled = !canContrib; });
+    transferBar.style.display = isCtrl && activeVideoId ? "flex" : "none";
+  }
+
+  function clearRevokedState(msg) {
+    deviceToken = "";
+    authToken = "";
+    try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    pinGateHint.textContent = msg || "Este dispositivo fue revocado o la sesión expiró. Introduce el PIN para vincularlo de nuevo.";
+    openPinGate();
+  }
+
   function openPinGate() {
     pinInput.value = pin;
+    pairWaitMsg.style.display = "none";
     pinGate.classList.add("show");
   }
 
+  async function refreshWhoAmI() {
+    if (!authToken) return false;
+    try {
+      const res = await fetch("/api/connect/whoami", {
+        headers: { "Authorization": "Bearer " + authToken },
+      });
+      if (res.status === 401) {
+        clearRevokedState();
+        return false;
+      }
+      if (!res.ok) return false;
+      const d = await res.json();
+      if (Number.isFinite(Number(d.queueRevision))) queueRevision = Number(d.queueRevision);
+      applyRoleUi(d.role || "controller");
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function sendCmd(payload) {
-    if (!pin) { openPinGate(); return; }
+    if (!authToken) { openPinGate(); return; }
+    const enriched = Object.assign({ commandId: makeCmdId() }, payload);
+    if (payload.action === "queueAdd" || payload.action === "playIndex") {
+      if (queueRevision > 0) enriched.expectedRevision = queueRevision;
+    }
     try {
       const res = await fetch("/api/remote/command", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": "Bearer " + pin,
+          "Authorization": "Bearer " + authToken,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(enriched),
       });
       if (res.status === 401) {
-        showToast("PIN inválido");
-        openPinGate();
+        clearRevokedState();
+        return;
       }
+      if (res.status === 403) {
+        showToast("Tu rol no tiene permiso para esta acción");
+        return;
+      }
+      if (res.status === 409) {
+        const d = await res.json().catch(() => ({}));
+        if (Number.isFinite(Number(d.currentRevision))) queueRevision = Number(d.currentRevision);
+        showToast("La cola se actualizó; vuelve a intentarlo");
+        return;
+      }
+      const ack = await res.json().catch(() => ({}));
+      if (Number.isFinite(Number(ack.queueRevision))) queueRevision = Number(ack.queueRevision);
     } catch (_) {
       showToast("Sin conexión con Playzi");
     }
@@ -716,6 +872,25 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
 
   function renderState(d) {
     if (!d) return;
+    if (d.type === "revoked") {
+      clearRevokedState("Este dispositivo fue revocado desde el escritorio.");
+      return;
+    }
+    if (d.type === "session") {
+      applyRoleUi(d.role);
+      showToast("Permisos actualizados");
+      return;
+    }
+    if (d.type === "commandAck") {
+      if (Number.isFinite(Number(d.queueRevision))) queueRevision = Number(d.queueRevision);
+      if (!d.ok && d.error) showToast(d.error);
+      return;
+    }
+
+    if (Number.isFinite(Number(d.queueRevision))) queueRevision = Number(d.queueRevision);
+    activeVideoId = d.active && d.videoId ? String(d.videoId) : "";
+    applyRoleUi(role);
+
     titleEl.textContent = d.active && d.title ? d.title : "Sin reproducción activa";
     artistEl.textContent = d.active ? (d.artist || "") : "Abre una pista en Playzi";
     if (d.thumbUrl && art.dataset.src !== d.thumbUrl) {
@@ -768,7 +943,10 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
           sub.textContent = item.artist || "";
           meta.append(t, sub);
           row.append(img, meta);
-          row.addEventListener("click", () => sendCmd({ action: "playIndex", index: item.index }));
+          row.addEventListener("click", () => {
+            if (role !== "controller") { showToast("Solo el rol Control puede cambiar de pista"); return; }
+            sendCmd({ action: "playIndex", index: item.index });
+          });
           panelQueue.appendChild(row);
         });
       }
@@ -776,15 +954,21 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
   }
 
   function connectWs() {
-    if (!pin) { openPinGate(); return; }
+    authToken = deviceToken || pin;
+    if (!authToken) { openPinGate(); return; }
     if (ws) { try { ws.close(); } catch (_) {} }
+    refreshWhoAmI();
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
-    ws = new WebSocket(proto + location.host + "/ws?token=" + encodeURIComponent(pin));
+    ws = new WebSocket(proto + location.host + "/ws?token=" + encodeURIComponent(authToken));
     ws.onopen = () => { connDot.className = "dot ok"; };
     ws.onmessage = (ev) => { try { renderState(JSON.parse(ev.data)); } catch (_) {} };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       connDot.className = "dot err";
-      setTimeout(connectWs, 2500);
+      if (ev && ev.code === 4001) {
+        clearRevokedState("Este dispositivo fue revocado desde el escritorio.");
+        return;
+      }
+      if (authToken) setTimeout(connectWs, 2500);
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
   }
@@ -835,9 +1019,9 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
     searchResults.innerHTML = '<div class="empty">Buscando...</div>';
     try {
       const res = await fetch("/api/remote/search?q=" + encodeURIComponent(q), {
-        headers: { "Authorization": "Bearer " + pin },
+        headers: { "Authorization": "Bearer " + authToken },
       });
-      if (res.status === 401) { openPinGate(); return; }
+      if (res.status === 401) { clearRevokedState(); return; }
       const data = await res.json();
       const items = Array.isArray(data.items) ? data.items : [];
       searchResults.innerHTML = "";
@@ -864,6 +1048,7 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
         btn.className = "add-btn";
         btn.type = "button";
         btn.textContent = "+ Cola";
+        btn.disabled = role === "viewer";
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
           sendCmd({ action: "queueAdd", item });
@@ -877,18 +1062,157 @@ pub const REMOTE_HTML: &str = r##"<!doctype html>
     }
   });
 
+  // Two-phase transfer ("Continuar aquí"): prepare -> preview/confirm -> pause origin
+  $("continueHereBtn").addEventListener("click", async () => {
+    if (!authToken) { openPinGate(); return; }
+    try {
+      const res = await fetch("/api/connect/transfer/prepare", {
+        method: "POST",
+        headers: { "Authorization": "Bearer " + authToken },
+      });
+      if (res.status === 401) { clearRevokedState(); return; }
+      const d = await res.json();
+      if (!res.ok || !d.transferId || !d.session) {
+        showToast(d.error || "No se pudo preparar la transferencia");
+        return;
+      }
+      activeTransferId = d.transferId;
+      const s = d.session;
+      const start = Math.max(0, Math.floor(Number(s.positionSecs) || 0));
+      transferTitle.textContent = s.title || "Continuar aquí";
+      transferSub.textContent = "Fuente pública lista en este equipo (" + fmt(start) + "). El PC seguirá sonando hasta confirmar.";
+      transferFrame.src = "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(s.videoId) + "?start=" + start + "&rel=0";
+      transferSheet.classList.add("show");
+    } catch (_) {
+      showToast("Error al preparar transferencia");
+    }
+  });
+
+  $("transferAbortBtn").addEventListener("click", async () => {
+    const tid = activeTransferId;
+    activeTransferId = "";
+    transferFrame.src = "about:blank";
+    transferSheet.classList.remove("show");
+    if (tid && authToken) {
+      fetch("/api/connect/transfer/abort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + authToken },
+        body: JSON.stringify({ transferId: tid }),
+      }).catch(() => {});
+    }
+    showToast("Transferencia cancelada; el PC continúa");
+  });
+
+  $("transferConfirmBtn").addEventListener("click", async () => {
+    const tid = activeTransferId;
+    if (!tid) return;
+    try {
+      const res = await fetch("/api/connect/transfer/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + authToken },
+        body: JSON.stringify({ transferId: tid }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || "No se pudo confirmar la transferencia");
+        return;
+      }
+      activeTransferId = "";
+      showToast("Transferencia completada · PC pausado");
+      $("transferConfirmBtn").style.display = "none";
+      const closeBtn = $("transferAbortBtn");
+      closeBtn.textContent = "Cerrar";
+      closeBtn.onclick = () => {
+        transferFrame.src = "about:blank";
+        transferSheet.classList.remove("show");
+        $("transferConfirmBtn").style.display = "";
+        closeBtn.textContent = "Cancelar";
+        closeBtn.onclick = null;
+      };
+    } catch (_) {
+      showToast("Sin conexión para confirmar transferencia");
+    }
+  });
+
+  function stopPairPoll() {
+    if (pairPollTimer) { clearInterval(pairPollTimer); pairPollTimer = null; }
+  }
+
   $("changePinBtn").addEventListener("click", openPinGate);
-  $("pinForm").addEventListener("submit", (ev) => {
-    ev.preventDefault();
+  $("directPinBtn").addEventListener("click", () => {
     const nextPin = pinInput.value.trim();
     if (nextPin.length !== 6) { showToast("El PIN debe tener 6 dígitos"); return; }
+    stopPairPoll();
+    deviceToken = "";
     pin = nextPin;
+    authToken = pin;
     sessionStorage.setItem("playzi_remote_pin", pin);
     pinGate.classList.remove("show");
     connectWs();
   });
 
-  if (!pin) openPinGate();
+  $("pinForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const nextPin = pinInput.value.trim();
+    if (nextPin.length !== 6) { showToast("El PIN debe tener 6 dígitos"); return; }
+    deviceName = (deviceNameInput.value || "").trim() || deviceName;
+    pin = nextPin;
+    sessionStorage.setItem("playzi_remote_pin", pin);
+    stopPairPoll();
+    pairWaitMsg.style.display = "block";
+    pairWaitMsg.textContent = "Enviando solicitud al escritorio...";
+    try {
+      const res = await fetch("/api/connect/pair/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + nextPin },
+        body: JSON.stringify({ deviceId, name: deviceName }),
+      });
+      if (res.status === 401) {
+        pairWaitMsg.textContent = "PIN inválido.";
+        return;
+      }
+      const d = await res.json();
+      if (!res.ok || !d.requestId || !d.pollSecret) {
+        pairWaitMsg.textContent = d.error || "No se pudo solicitar vinculación.";
+        return;
+      }
+      pairWaitMsg.textContent = "Confirma «" + deviceName + "» en la pantalla de Playzi...";
+      pairPollTimer = setInterval(async () => {
+        try {
+          const sr = await fetch("/api/connect/pair/status?requestId=" + encodeURIComponent(d.requestId), {
+            headers: { "X-Pair-Secret": d.pollSecret },
+          });
+          const sd = await sr.json();
+          if (sd.status === "approved" && sd.deviceToken) {
+            stopPairPoll();
+            deviceToken = sd.deviceToken;
+            deviceId = sd.deviceId || deviceId;
+            role = sd.role || "controller";
+            authToken = deviceToken;
+            localStorage.setItem(STORAGE_KEY, JSON.stringify({
+              deviceId,
+              deviceToken,
+              name: sd.name || deviceName,
+              role,
+            }));
+            pinGate.classList.remove("show");
+            showToast("Dispositivo vinculado");
+            connectWs();
+          } else if (sd.status === "denied") {
+            stopPairPoll();
+            pairWaitMsg.textContent = "Solicitud rechazada desde el escritorio.";
+          } else if (sd.status === "expired" || sr.status === 404) {
+            stopPairPoll();
+            pairWaitMsg.textContent = "La solicitud expiró. Inténtalo de nuevo.";
+          }
+        } catch (_) {}
+      }, 1500);
+    } catch (_) {
+      pairWaitMsg.textContent = "Sin conexión con Playzi.";
+    }
+  });
+
+  if (!authToken) openPinGate();
   else connectWs();
 })();
 </script>

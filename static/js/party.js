@@ -1173,6 +1173,16 @@ document.addEventListener("click", async (ev) => {
       checkForAppUpdates();
       return;
     }
+    if (act === "toolbar-update") {
+      if (!IS_TAURI) return;
+      const st = state.updateStatus?.status || "idle";
+      if (st === "available" || st === "downloading" || st === "installing") {
+        openUpdateModal(state.updateStatus);
+      } else if (st !== "checking") {
+        checkForAppUpdates();
+      }
+      return;
+    }
     if (act === "open-update-modal") {
       openUpdateModal();
       return;

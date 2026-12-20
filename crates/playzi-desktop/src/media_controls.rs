@@ -5,7 +5,10 @@ use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
     SeekDirection,
 };
-use tauri::WebviewWindow;
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+use crate::libmpv_host::{LibmpvControlCommand, LibmpvHost};
+use crate::runtime::AppRuntime;
 
 /// Extracts the native window handle (`HWND` on Windows) as `isize` for SMTC and `mpv --wid`.
 pub fn window_hwnd_isize(window: &WebviewWindow) -> Option<isize> {
@@ -26,7 +29,11 @@ pub struct OsMediaControls {
 }
 
 impl OsMediaControls {
-    pub fn attach(hwnd: Option<isize>, player: PlayerManager) -> Result<Self, String> {
+    pub fn attach(
+        hwnd: Option<isize>,
+        app: AppHandle,
+        player: PlayerManager,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         let platform_hwnd = hwnd.map(|h| h as *mut std::ffi::c_void);
         #[cfg(not(target_os = "windows"))]
@@ -44,17 +51,44 @@ impl OsMediaControls {
         let mut controls = MediaControls::new(config).map_err(|e| format!("{e:?}"))?;
         controls
             .attach(move |event: MediaControlEvent| {
+                let mpv_active = app
+                    .try_state::<AppRuntime>()
+                    .zip(app.try_state::<LibmpvHost>())
+                    .is_some_and(|(rt, host)| host.status(&rt.config.snapshot().data_dir).active);
                 match event {
                     MediaControlEvent::Play => {
-                        let _ = player.control(PlayerControlCommand::Pause { paused: false });
+                        if mpv_active && let Some(host) = app.try_state::<LibmpvHost>() {
+                            let _ = host.control(LibmpvControlCommand::Pause { paused: false });
+                        } else {
+                            let _ = player.control(PlayerControlCommand::Pause { paused: false });
+                        }
                     }
                     MediaControlEvent::Pause => {
-                        let _ = player.control(PlayerControlCommand::Pause { paused: true });
+                        if mpv_active && let Some(host) = app.try_state::<LibmpvHost>() {
+                            let _ = host.control(LibmpvControlCommand::Pause { paused: true });
+                        } else {
+                            let _ = player.control(PlayerControlCommand::Pause { paused: true });
+                        }
                     }
                     MediaControlEvent::Toggle => {
-                        let _ = player.control(PlayerControlCommand::TogglePause);
+                        if mpv_active && let Some(host) = app.try_state::<LibmpvHost>() {
+                            let _ = host.control(LibmpvControlCommand::TogglePause);
+                        } else if player.playback_state().active {
+                            let _ = player.control(PlayerControlCommand::TogglePause);
+                        } else {
+                            crate::tray::emit_media_action(&app, "toggle");
+                        }
+                    }
+                    MediaControlEvent::Next => {
+                        crate::tray::emit_media_action(&app, "next");
+                    }
+                    MediaControlEvent::Previous => {
+                        crate::tray::emit_media_action(&app, "prev");
                     }
                     MediaControlEvent::Stop => {
+                        if mpv_active && let Some(host) = app.try_state::<LibmpvHost>() {
+                            host.stop();
+                        }
                         let _ = player.stop();
                     }
                     MediaControlEvent::SeekBy(direction, duration) => {
@@ -63,21 +97,40 @@ impl OsMediaControls {
                             SeekDirection::Forward => secs,
                             SeekDirection::Backward => -secs,
                         };
-                        let _ = player.control(PlayerControlCommand::Seek {
-                            seconds: signed,
-                            relative: true,
-                        });
+                        if mpv_active
+                            && let Some(rt) = app.try_state::<AppRuntime>()
+                            && let Some(host) = app.try_state::<LibmpvHost>()
+                        {
+                            let cur = rt.local_server.current_now_playing().progress;
+                            let _ = host.control(LibmpvControlCommand::Seek {
+                                seconds: (cur + signed).max(0.0),
+                            });
+                        } else {
+                            let _ = player.control(PlayerControlCommand::Seek {
+                                seconds: signed,
+                                relative: true,
+                            });
+                        }
                     }
                     MediaControlEvent::SetPosition(MediaPosition(duration)) => {
-                        let _ = player.control(PlayerControlCommand::Seek {
-                            seconds: duration.as_secs_f64(),
-                            relative: false,
-                        });
+                        if mpv_active && let Some(host) = app.try_state::<LibmpvHost>() {
+                            let _ = host.control(LibmpvControlCommand::Seek {
+                                seconds: duration.as_secs_f64().max(0.0),
+                            });
+                        } else {
+                            let _ = player.control(PlayerControlCommand::Seek {
+                                seconds: duration.as_secs_f64(),
+                                relative: false,
+                            });
+                        }
                     }
                     MediaControlEvent::SetVolume(vol) => {
-                        let _ = player.control(PlayerControlCommand::SetVolume {
-                            volume: (vol * 100.0).clamp(0.0, 150.0),
-                        });
+                        let pct = (vol * 100.0).clamp(0.0, 150.0);
+                        if mpv_active && let Some(host) = app.try_state::<LibmpvHost>() {
+                            let _ = host.control(LibmpvControlCommand::SetVolume { volume: pct });
+                        } else {
+                            let _ = player.control(PlayerControlCommand::SetVolume { volume: pct });
+                        }
                     }
                     _ => {}
                 }

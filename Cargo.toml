@@ -3,10 +3,11 @@ members = [
     "crates/playzi-core",
     "crates/playzi-desktop",
     "crates/playzi-discord-bot",
+    "crates/playzi-native",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 license = "MIT"

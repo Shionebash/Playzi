@@ -73,6 +73,36 @@ pub async fn api_request(
         let status = updater.install_update(app.clone()).await;
         return serde_json::to_value(status).map_err(|e| e.to_string());
     }
+    if method_upper == "GET" && (path == "/api/diagnostics/snapshot" || path.starts_with("/api/diagnostics/snapshot?")) {
+        let include_processes = path
+            .split_once('?')
+            .map(|(_, q)| {
+                q.split('&').any(|pair| {
+                    matches!(
+                        pair.split_once('='),
+                        Some(("includeProcesses", "1" | "true"))
+                    )
+                })
+            })
+            .unwrap_or(false);
+        let libmpv_host = app.try_state::<crate::libmpv_host::LibmpvHost>();
+        let snap = crate::diagnostics::build_diagnostics_snapshot(
+            runtime.inner(),
+            libmpv_host.as_deref(),
+            include_processes,
+        );
+        return Ok(snap);
+    }
+    if method_upper == "POST" && path == "/api/diagnostics/export" {
+        let libmpv_host = app.try_state::<crate::libmpv_host::LibmpvHost>();
+        let client_payload = body.and_then(|v| v.get("client").cloned().or(Some(v)));
+        let sanitized = crate::diagnostics::export_sanitized_diagnostics(
+            runtime.inner(),
+            libmpv_host.as_deref(),
+            client_payload,
+        );
+        return Ok(sanitized);
+    }
 
     let app_for_auth = app.clone();
     let open_auth = move || open_auth_window_inner(&app_for_auth);
@@ -148,11 +178,126 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn pick_folder(
+    initial_dir: Option<String>,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let dialog_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Seleccionar carpeta")
+        .to_string();
+    let initial = initial_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let picked = tokio::task::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&dialog_title);
+        if let Some(dir) = initial {
+            let path = std::path::PathBuf::from(dir);
+            if path.is_dir() {
+                dialog = dialog.set_directory(path);
+            }
+        }
+        dialog
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Folder picker task failed: {e}"))?;
+
+    Ok(picked)
+}
+
+#[cfg(target_os = "windows")]
+fn clean_windows_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+#[tauri::command]
+pub fn reveal_in_folder(path: String, runtime: State<'_, AppRuntime>) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Ruta vacía".into());
+    }
+    let cfg = runtime.config.snapshot();
+    let candidate = std::path::PathBuf::from(trimmed);
+
+    let mut allowed_roots = cfg.allowed_media_roots();
+    allowed_roots.push(cfg.data_dir.clone());
+
+    let is_configured_root = allowed_roots.iter().any(|root| root == &candidate);
+    if is_configured_root && !candidate.exists() {
+        std::fs::create_dir_all(&candidate)
+            .map_err(|e| format!("No se pudo crear la carpeta: {e}"))?;
+    }
+
+    if !candidate.exists() {
+        return Err("La ruta no existe en el disco".into());
+    }
+
+    let canonical_target = candidate
+        .canonicalize()
+        .map_err(|e| format!("No se pudo resolver la ruta: {e}"))?;
+    let in_allowed = allowed_roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|cr| canonical_target.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    if !in_allowed {
+        return Err("Ruta fuera de las carpetas permitidas de Playzi".into());
+    }
+
+    let is_file = canonical_target.is_file();
+    #[cfg(target_os = "windows")]
+    let status = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let clean = clean_windows_path(&canonical_target);
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if is_file {
+            cmd.arg(format!("/select,{clean}"));
+        } else {
+            cmd.arg(clean);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW).spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let status = {
+        let mut cmd = std::process::Command::new("open");
+        if is_file {
+            cmd.arg("-R").arg(&canonical_target);
+        } else {
+            cmd.arg(&canonical_target);
+        }
+        cmd.spawn()
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = {
+        let dir = if is_file {
+            canonical_target.parent().unwrap_or(&canonical_target)
+        } else {
+            &canonical_target
+        };
+        std::process::Command::new("xdg-open").arg(dir).spawn()
+    };
+
+    status
+        .map(|_| ())
+        .map_err(|e| format!("No se pudo abrir el explorador de archivos: {e}"))
+}
+
+#[tauri::command]
 pub fn player_status(runtime: State<'_, AppRuntime>) -> Result<Value, String> {
-    Ok(json!({
-        "state": runtime.player.playback_state(),
-        "capabilities": runtime.player.capabilities(),
-    }))
+    Ok(runtime.player_status())
 }
 
 #[tauri::command]
@@ -162,6 +307,47 @@ pub fn player_control(
 ) -> Result<Value, String> {
     let st = runtime.player.control(command).map_err(|e| e.to_string())?;
     serde_json::to_value(st).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn libmpv_status(
+    runtime: State<'_, AppRuntime>,
+    host: State<'_, crate::libmpv_host::LibmpvHost>,
+) -> Result<Value, String> {
+    let data_dir = runtime.config.snapshot().data_dir.clone();
+    serde_json::to_value(host.status(&data_dir)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn libmpv_load(
+    request: crate::libmpv_host::LibmpvLoadRequest,
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    host: State<'_, crate::libmpv_host::LibmpvHost>,
+) -> Result<Value, String> {
+    host.load(&app, runtime.inner(), request).await
+}
+
+#[tauri::command]
+pub fn libmpv_control(
+    command: crate::libmpv_host::LibmpvControlCommand,
+    host: State<'_, crate::libmpv_host::LibmpvHost>,
+) -> Result<Value, String> {
+    let st = host.control(command)?;
+    serde_json::to_value(st).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn libmpv_set_bounds(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    visible: bool,
+    app: AppHandle,
+    host: State<'_, crate::libmpv_host::LibmpvHost>,
+) -> Result<(), String> {
+    host.set_bounds(&app, x, y, width, height, visible)
 }
 
 #[tauri::command]
@@ -215,18 +401,128 @@ pub async fn install_update(
     serde_json::to_value(status).map_err(|e| e.to_string())
 }
 
+fn monitor_id_from_tauri(m: &tauri::Monitor) -> String {
+    if let Some(name) = m.name().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        name.to_string()
+    } else {
+        let pos = m.position();
+        let size = m.size();
+        format!("monitor-{},{}-{}x{}", pos.x, pos.y, size.width, size.height)
+    }
+}
+
+fn collect_tauri_monitors(app: &AppHandle) -> Vec<playzi_core::companion::MonitorRect> {
+    let primary_id = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| monitor_id_from_tauri(&m));
+    let Ok(list) = app.available_monitors() else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .map(|m| {
+            let id = monitor_id_from_tauri(&m);
+            let pos = m.position();
+            let size = m.size();
+            let is_primary = primary_id.as_deref() == Some(id.as_str());
+            playzi_core::companion::MonitorRect {
+                id,
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                scale_factor: m.scale_factor(),
+                is_primary,
+            }
+        })
+        .collect()
+}
+
+fn persist_companion_window_placement(win: &WebviewWindow, app: &AppHandle) {
+    let Ok(pos) = win.outer_position() else {
+        return;
+    };
+    let Ok(size) = win.inner_size() else {
+        return;
+    };
+    let scale_factor = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let logical_w = (size.width as f64) / scale_factor;
+    let logical_h = (size.height as f64) / scale_factor;
+    if logical_w < 120.0 || logical_h < 120.0 {
+        return;
+    }
+    let monitor_id = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .map(|m| monitor_id_from_tauri(&m))
+        .unwrap_or_else(|| "primary".to_string());
+    let derived_scale = playzi_core::companion::clamp_scale(
+        logical_w / playzi_core::companion::DEFAULT_COMPANION_WIDTH,
+    );
+    let runtime = app.state::<AppRuntime>();
+    if let Ok(db) = runtime.state.db() {
+        let mut settings = playzi_core::companion::load_companion_settings(
+            &db,
+            playzi_core::playback_session::DEFAULT_PROFILE_ID,
+        );
+        settings.last_monitor_id = Some(monitor_id.clone());
+        settings.monitor_placements.insert(
+            monitor_id.clone(),
+            playzi_core::companion::MonitorPlacement {
+                monitor_id,
+                x: pos.x,
+                y: pos.y,
+                width: logical_w,
+                height: logical_h,
+                scale: derived_scale,
+                updated_at: chrono::Local::now().to_rfc3339(),
+            },
+        );
+        let _ = playzi_core::companion::save_companion_settings(&db, &settings);
+    }
+}
+
 pub fn toggle_companion_window_inner(
     app: &AppHandle,
     show: Option<bool>,
 ) -> Result<bool, String> {
+    let runtime = app.state::<AppRuntime>();
+    let settings = runtime
+        .state
+        .db()
+        .map(|db| {
+            playzi_core::companion::load_companion_settings(
+                &db,
+                playzi_core::playback_session::DEFAULT_PROFILE_ID,
+            )
+        })
+        .unwrap_or_default();
+    let monitors = collect_tauri_monitors(app);
+    let resolved = playzi_core::companion::resolve_companion_placement(
+        &monitors,
+        &settings.monitor_placements,
+        settings.last_monitor_id.as_deref(),
+        (
+            playzi_core::companion::DEFAULT_COMPANION_WIDTH,
+            playzi_core::companion::DEFAULT_COMPANION_HEIGHT,
+        ),
+    );
+
     if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
         let should_open = match show {
             Some(v) => v,
             None => !win.is_visible().unwrap_or(true),
         };
         if !should_open {
+            persist_companion_window_placement(&win, app);
             let _ = win.close();
             return Ok(false);
+        }
+        if resolved.relocated {
+            let _ = win.set_position(tauri::PhysicalPosition::new(resolved.x, resolved.y));
         }
         let _ = win.show();
         let _ = win.unminimize();
@@ -245,8 +541,8 @@ pub fn toggle_companion_window_inner(
     } else {
         "Playzi Compañera"
     })
-    .inner_size(276.0, 344.0)
-    .min_inner_size(200.0, 240.0)
+    .inner_size(resolved.width, resolved.height)
+    .min_inner_size(190.0, 230.0)
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -254,15 +550,36 @@ pub fn toggle_companion_window_inner(
     .resizable(true)
     .shadow(false);
 
-    let root_dir = app.state::<AppRuntime>().root_dir.clone();
+    if !monitors.is_empty() {
+        builder = builder.position(resolved.x as f64, resolved.y as f64);
+    }
+
+    let root_dir = runtime.root_dir.clone();
     if let Some(dir) = crate::dev_webview_data_dir(&root_dir) {
         let _ = std::fs::create_dir_all(&dir);
         builder = builder.data_directory(dir);
     }
 
-    builder
+    let win = builder
         .build()
         .map_err(|e| format!("No se pudo abrir la ventana Compañera: {e}"))?;
+    if !monitors.is_empty() {
+        let _ = win.set_position(tauri::PhysicalPosition::new(resolved.x, resolved.y));
+    }
+
+    let app_for_ev = app.clone();
+    let win_for_ev = win.clone();
+    win.on_window_event(move |ev| {
+        if matches!(
+            ev,
+            tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::CloseRequested { .. }
+        ) {
+            persist_companion_window_placement(&win_for_ev, &app_for_ev);
+        }
+    });
+
     Ok(true)
 }
 
@@ -270,6 +587,55 @@ pub fn toggle_companion_window_inner(
 pub async fn toggle_companion_window(app: AppHandle, show: Option<bool>) -> Result<Value, String> {
     let active = toggle_companion_window_inner(&app, show)?;
     Ok(json!({ "active": active }))
+}
+
+#[tauri::command]
+pub fn set_companion_scale(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    scale: f64,
+) -> Result<Value, String> {
+    let clamped = playzi_core::companion::clamp_scale(scale);
+    let target_w = playzi_core::companion::DEFAULT_COMPANION_WIDTH * clamped;
+    let target_h = playzi_core::companion::DEFAULT_COMPANION_HEIGHT * clamped;
+    if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
+        let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
+        let monitors = collect_tauri_monitors(&app);
+        let db = runtime.state.db().map_err(|e| e.to_string())?;
+        let mut settings = playzi_core::companion::load_companion_settings(
+            &db,
+            playzi_core::playback_session::DEFAULT_PROFILE_ID,
+        );
+        let cur_mon = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| monitor_id_from_tauri(&m))
+            .or_else(|| settings.last_monitor_id.clone());
+        let resolved = playzi_core::companion::resolve_companion_placement(
+            &monitors,
+            &settings.monitor_placements,
+            cur_mon.as_deref(),
+            (target_w, target_h),
+        );
+        let _ = win.set_position(tauri::PhysicalPosition::new(resolved.x, resolved.y));
+        settings.last_monitor_id = Some(resolved.monitor_id.clone());
+        settings.monitor_placements.insert(
+            resolved.monitor_id.clone(),
+            playzi_core::companion::MonitorPlacement {
+                monitor_id: resolved.monitor_id,
+                x: resolved.x,
+                y: resolved.y,
+                width: target_w,
+                height: target_h,
+                scale: clamped,
+                updated_at: chrono::Local::now().to_rfc3339(),
+            },
+        );
+        playzi_core::companion::save_companion_settings(&db, &settings)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(json!({ "ok": true, "scale": clamped, "width": target_w, "height": target_h }))
 }
 
 #[tauri::command]
@@ -302,6 +668,7 @@ pub async fn save_browser_cookies(
 mod auth;
 mod router;
 mod routes_catalog;
+mod routes_companion;
 mod routes_music;
 mod routes_phase4;
 mod routes_realtime;

@@ -172,7 +172,7 @@ export function openEqualizerModal() {
   const curDb = state.player.currentLoudnessDb;
   const normLabel = !normOn
     ? "Desactivada"
-    : (Number.isFinite(Number(curDb)) ? `Activa (${Number(curDb) > 0 ? "-" : "+"}${Math.abs(Number(curDb)).toFixed(1)} dB ref.)` : "Activa (-14 LUFS)");
+    : (Number.isFinite(Number(curDb)) ? `Activa (-11 LUFS · pista ${Number(curDb) > 0 ? "+" : ""}${Number(curDb).toFixed(1)} dB)` : "Activa (-11 LUFS)");
 
   const renderInner = () => {
     const dsp = getDspState();

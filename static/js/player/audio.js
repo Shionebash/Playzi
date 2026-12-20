@@ -1,5 +1,6 @@
 import { _logWebPlayer, api, streamProxyUrl } from "../api.js";
 import { _onLocalMediaEvent, _partyCanPlayPause, _partyCanSeek } from "../party.js";
+import { notifyMascotSessionEvent } from "./mascot.js";
 import {
   _commitDualDeckTransition,
   _getAudioEl,
@@ -27,12 +28,15 @@ import {
 } from "../state.js";
 import { _volIconSvg } from "../theme.js";
 import { _extractVideoIdFromUrl, _formatTime, isUrl, toast } from "../utils.js";
+import { reportTrackTransition } from "../views/stats.js";
 
 const _VOL_KEY = "playzi-volume";
 
 const _MUTE_KEY = "playzi-muted";
 
-const _LOUDNESS_MIN_GAIN = 0.15;
+const _LOUDNESS_TARGET_OFFSET_DB = 3.0; // Target -11 LUFS (+3 dB over YouTube's -14 LUFS baseline)
+
+const _LOUDNESS_MIN_GAIN = 0.631; // -4.0 dB max attenuation floor so mastered songs stay loud at 100%
 
 const _LOUDNESS_MAX_BOOST_GAIN = 2.82; // +9 dB makeup gain cap for quiet tracks (protected by limiter)
 
@@ -66,9 +70,9 @@ function _linearToSliderVolume(linearVal) {
   return Math.round(Math.sqrt(g) * 100) / 100;
 }
 
-// Loudness normalization toward -14 LUFS reference.
-// loudnessDb > 0 attenuates loud tracks; loudnessDb < 0 applies capped makeup gain
-// (+9 dB max) when routed through Web Audio GainNode + anti-clipping limiter.
+// Loudness normalization toward -11 LUFS reference (+3 dB above YouTube's -14 LUFS).
+// Hot tracks are attenuated softly (capped at -4 dB) so songs keep full headroom at 100%,
+// while quiet tracks receive capped makeup gain (+9 dB max) protected by the limiter.
 function _isVolumeNormalizationEnabled() {
   return state.config?.volumeNormalization !== false;
 }
@@ -86,12 +90,14 @@ export function _getLoudnessGainFactor(loudnessDb = state.player.currentLoudness
   if (!_isVolumeNormalizationEnabled()) return 1;
   if (loudnessDb === null || loudnessDb === undefined || loudnessDb === "") return 1;
   const db = Number(loudnessDb);
-  if (!Number.isFinite(db) || db === 0) return 1;
-  if (db > 0) {
-    return Math.max(_LOUDNESS_MIN_GAIN, Math.min(1, Math.pow(10, -db / 20)));
+  if (!Number.isFinite(db)) return 1;
+  const effectiveDb = db - _LOUDNESS_TARGET_OFFSET_DB;
+  if (effectiveDb === 0) return 1;
+  if (effectiveDb > 0) {
+    return Math.max(_LOUDNESS_MIN_GAIN, Math.min(1, Math.pow(10, -effectiveDb / 20)));
   }
   if (!allowBoost) return 1;
-  return Math.max(1, Math.min(_LOUDNESS_MAX_BOOST_GAIN, Math.pow(10, -db / 20)));
+  return Math.max(1, Math.min(_LOUDNESS_MAX_BOOST_GAIN, Math.pow(10, -effectiveDb / 20)));
 }
 
 export function _getVideoMediaEl(player, fallbackEl = null) {
@@ -253,6 +259,21 @@ function _ensureMediaAudioGraph(mediaEl) {
 }
 
 export function getMascotAudioLevels() {
+  if (state.player?.libmpvActive) {
+    const s = state.player.libmpvState;
+    const lv = s?.audioLevels;
+    if (!s || s.paused || s.muted || !lv?.active) {
+      return { bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" };
+    }
+    return {
+      bass: Number(lv.bass) || 0,
+      mid: Number(lv.mid) || 0,
+      high: Number(lv.high) || 0,
+      energy: Number(lv.energy) || 0,
+      active: true,
+      mode: lv.mode || "bands",
+    };
+  }
   const candidates = [
     _getAudioEl(),
     _getVideoMediaEl(state.player?.vjs),
@@ -277,9 +298,9 @@ export function getMascotAudioLevels() {
     high = Math.min(1, high / (28 * 170));
 
     const energy = Math.min(1, bass * 0.45 + mid * 0.4 + high * 0.15);
-    return { bass, mid, high, energy, active: true };
+    return { bass, mid, high, energy, active: true, mode: "bands" };
   }
-  return { bass: 0, mid: 0, high: 0, energy: 0, active: false };
+  return { bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" };
 }
 
 export function _setGraphGain(graph, value) {
@@ -340,7 +361,7 @@ export function _closeMediaAudioGraph(mediaEl, closeMaster = true) {
   }
 }
 
-function _getSavedVolumeState() {
+export function _getSavedVolumeState() {
   const rawVol = localStorage.getItem(_VOL_KEY);
   const volume = rawVol !== null ? _clampVolume(parseFloat(rawVol), 1) : 1;
   const rawMuted = localStorage.getItem(_MUTE_KEY);
@@ -450,6 +471,7 @@ let _musicStallAnchorTime = null;
 let _musicStallWatchdogArgs = null;
 
 let _crossfadeTriggeredUrl = "";
+let _singleFadeTimer = null;
 
 let _crossfadeFadeInPending = false;
 
@@ -558,6 +580,8 @@ function _getOrCreateStandbyDeckEl(activeEl) {
 }
 
 export function cancelDualDeckTransition() {
+  clearTimeout(_singleFadeTimer);
+  _singleFadeTimer = null;
   if (_fadingOutTimer) {
     clearTimeout(_fadingOutTimer);
     _fadingOutTimer = null;
@@ -604,7 +628,7 @@ async function _prepareStandbyDeck(activeEl, curUrl) {
   const nextIndex = state.player.index + 1;
   const nextItem = state.player.queue[nextIndex];
   if (!nextItem?.url) return;
-  if (_standbyMeta && _standbyMeta.forUrl === curUrl && _standbyMeta.nextUrl === nextItem.url) {
+  if (_standbyMeta && standbyStillNext(_standbyMeta, state.player)) {
     return;
   }
   const standbyEl = _getOrCreateStandbyDeckEl(activeEl);
@@ -654,9 +678,18 @@ async function _prepareStandbyDeck(activeEl, curUrl) {
   }
 }
 
+export function standbyStillNext(meta, player) {
+  return meta.forUrl === player.current?.url && meta.nextIndex === player.index + 1
+    && player.queue[meta.nextIndex] === meta.nextItem && meta.nextItem.url === meta.nextUrl;
+}
+
 function _executeDualDeckTransition(activeEl, curUrl, cfSecs, remaining) {
   const meta = _standbyMeta;
   if (!meta || meta.forUrl !== curUrl || !meta.ready || !meta.info || !meta.el) {
+    return false;
+  }
+  if (!standbyStillNext(meta, state.player)) {
+    cancelDualDeckTransition();
     return false;
   }
   const standbyEl = meta.el;
@@ -786,9 +819,18 @@ export function _checkMusicCrossfadeOrGapless(audioEl) {
         graph.gain.gain.linearRampToValueAtTime(0.001, now + fadeDur);
       } catch (_) {}
     }
-    setTimeout(() => {
-      if (state.player.current?.url === curUrl && !audioEl.paused) {
-        loadWebPlayerItem(state.player.index + 1);
+    const nextIndex = state.player.index + 1;
+    const nextItem = state.player.queue[nextIndex];
+    const pending = {forUrl:curUrl, nextIndex, nextItem, nextUrl:nextItem.url};
+    _singleFadeTimer = setTimeout(() => {
+      _singleFadeTimer = null;
+      if (standbyStillNext(pending, state.player) && !audioEl.paused && !state.party?.active) {
+        reportTrackTransition("natural");
+        loadWebPlayerItem(nextIndex, { fromNaturalEnd: true });
+      } else {
+        _crossfadeFadeInPending = false;
+        if (graph?.ctx?.state === "running") graph.gain.gain.cancelScheduledValues(graph.ctx.currentTime);
+        _applySavedVolumeToMusic();
       }
     }, Math.round(fadeDur * 850));
   }
@@ -896,6 +938,7 @@ export function _setupMusicListeners(sig, targetAudioEl = null) {
     if (btn) btn.innerHTML = PLAYER_ICONS.pause(23);
     if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
     _onLocalMediaEvent("play");
+    notifyMascotSessionEvent("play");
   }, sig);
 
   audio.addEventListener("pause", () => {
@@ -904,6 +947,7 @@ export function _setupMusicListeners(sig, targetAudioEl = null) {
     if (btn) btn.innerHTML = PLAYER_ICONS.play(23);
     if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
     _onLocalMediaEvent("pause");
+    notifyMascotSessionEvent("pause");
   }, sig);
 
   audio.addEventListener("ended", () => {

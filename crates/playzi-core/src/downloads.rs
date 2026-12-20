@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::config::ConfigStore;
 use crate::cookies::CookieStore;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::state::StateStore;
 
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 3;
@@ -28,6 +28,8 @@ pub struct DownloadRequest {
     #[serde(default = "default_kind")]
     pub kind: String,
     pub quality: Option<String>,
+    #[serde(default)]
+    pub audio_format: Option<String>,
     pub collection: Option<String>,
     pub title: Option<String>,
     pub channel: Option<String>,
@@ -62,6 +64,8 @@ pub struct BatchDownloadRequest {
     #[serde(default = "default_audio_kind")]
     pub kind: String,
     pub quality: Option<String>,
+    #[serde(default)]
+    pub audio_format: Option<String>,
     pub collection: Option<String>,
     pub batch_title: Option<String>,
     #[serde(default = "default_true")]
@@ -220,12 +224,197 @@ impl DownloadManager {
 
     pub fn list_library(&self) -> Result<Vec<Value>> {
         let mut library = self.state.read()?.library;
+        for item in &mut library {
+            if let Some(map) = item.as_object_mut() {
+                let path_str = map
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let path_obj = Path::new(&path_str);
+                let exists = !path_str.is_empty() && path_obj.is_file();
+                let size_bytes = if exists {
+                    fs::metadata(path_obj).map(|m| m.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                map.insert("fileExists".into(), Value::Bool(exists));
+                map.insert("sizeBytes".into(), json!(size_bytes));
+                if exists {
+                    let needs_size = map
+                        .get("size")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().is_empty() || s.trim() == "--")
+                        .unwrap_or(true);
+                    if needs_size {
+                        map.insert("size".into(), Value::String(size_text(path_obj)));
+                    }
+                }
+            }
+        }
         library.sort_by(|a, b| {
             let ca = a.get("createdAt").and_then(Value::as_str).unwrap_or("");
             let cb = b.get("createdAt").and_then(Value::as_str).unwrap_or("");
             cb.cmp(ca)
         });
         Ok(library)
+    }
+
+    /// Removes a library item from state, optionally deleting the underlying media file
+    /// and matching yt-dlp sidecars after strictly verifying the path resides inside an
+    /// allowed media root.
+    pub fn delete_library_item(&self, item_id: &str, delete_file: bool) -> Result<Value> {
+        let target_id = item_id.trim();
+        if target_id.is_empty() {
+            return Err(CoreError::Validation("Library item ID is empty".into()));
+        }
+
+        let item = self
+            .state
+            .read()?
+            .library
+            .into_iter()
+            .find(|it| it.get("id").and_then(Value::as_str) == Some(target_id))
+            .ok_or_else(|| CoreError::NotFound(format!("Library item not found: {target_id}")))?;
+
+        let mut deleted_file = false;
+        if delete_file {
+            let path_str = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !path_str.is_empty() {
+                let candidate = Path::new(path_str);
+                if candidate.exists() {
+                    let cfg = self.config.snapshot();
+                    let allowed_roots: Vec<PathBuf> = cfg
+                        .allowed_media_roots()
+                        .into_iter()
+                        .filter_map(|r| r.canonicalize().ok())
+                        .collect();
+                    let canonical_target = candidate.canonicalize()?;
+                    if !allowed_roots
+                        .iter()
+                        .any(|root| canonical_target.starts_with(root))
+                    {
+                        return Err(CoreError::Validation(
+                            "Refusing to delete file outside allowed download folders".into(),
+                        ));
+                    }
+                    if canonical_target.is_file() {
+                        fs::remove_file(&canonical_target)?;
+                        deleted_file = true;
+                        remove_ytdlp_sidecars(&canonical_target);
+                        if let Some(parent) = canonical_target.parent() {
+                            let is_root = allowed_roots.iter().any(|root| root == parent);
+                            if !is_root && allowed_roots.iter().any(|root| parent.starts_with(root))
+                            {
+                                let _ = fs::remove_dir(parent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.state.update(|s| {
+            s.library
+                .retain(|it| it.get("id").and_then(Value::as_str) != Some(target_id));
+            Ok(())
+        })?;
+
+        Ok(json!({
+            "ok": true,
+            "id": target_id,
+            "deletedFile": deleted_file,
+        }))
+    }
+
+    /// Removes library entries whose backing files no longer exist on disk.
+    pub fn prune_missing_library_items(&self) -> Result<usize> {
+        let mut removed = 0usize;
+        self.state.update(|s| {
+            let before = s.library.len();
+            s.library.retain(|item| {
+                item.get("path")
+                    .and_then(Value::as_str)
+                    .map(|p| {
+                        let trimmed = p.trim();
+                        !trimmed.is_empty() && Path::new(trimmed).is_file()
+                    })
+                    .unwrap_or(false)
+            });
+            removed = before.saturating_sub(s.library.len());
+            Ok(())
+        })?;
+        Ok(removed)
+    }
+
+    /// Retries a failed or cancelled download job using its stored metadata.
+    pub fn retry_download(&self, job_id: &str) -> Result<Value> {
+        let target_id = job_id.trim();
+        let existing = self
+            .state
+            .read()?
+            .downloads
+            .into_iter()
+            .find(|j| j.get("id").and_then(Value::as_str) == Some(target_id))
+            .ok_or_else(|| CoreError::NotFound(format!("Download job not found: {target_id}")))?;
+
+        let status = existing
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(status, "error" | "cancelled") {
+            return Err(CoreError::Validation(
+                "Only failed or cancelled downloads can be retried".into(),
+            ));
+        }
+
+        let url = existing
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = existing
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("video")
+            .to_string();
+        let req = DownloadRequest {
+            url,
+            kind,
+            quality: existing
+                .get("quality")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            audio_format: existing
+                .get("audioFormat")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            collection: existing
+                .get("collection")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            title: existing
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            channel: existing
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            thumbnail: existing
+                .get("thumbnail")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        };
+
+        self.delete_download(target_id)?;
+        self.start_download(req)
     }
 
     /// Enqueues a download job, deduplicating any already active download for the same URL.
@@ -259,6 +448,15 @@ impl DownloadManager {
                     .unwrap_or_else(|| "1080p".into()),
             )
         };
+        let cfg_snap = self.config.snapshot();
+        let audio_format = if kind == "audio" {
+            Value::String(normalize_audio_format(
+                req.audio_format.as_deref(),
+                &cfg_snap.audio_format,
+            ))
+        } else {
+            Value::Null
+        };
         let collection = req.collection.unwrap_or_default();
         let title = req
             .title
@@ -281,6 +479,7 @@ impl DownloadManager {
             "kind": kind,
             "format": kind,
             "quality": quality,
+            "audioFormat": audio_format,
             "collection": collection,
             "progress": 0.0,
             "speed": "",
@@ -303,7 +502,7 @@ impl DownloadManager {
 
         self.state.update(|s| {
             s.downloads.insert(0, job.clone());
-            s.history.insert(0, history_entry);
+            let _ = crate::history::upsert_history_event_in_vec(&mut s.history, history_entry);
             Ok(())
         })?;
 
@@ -387,6 +586,15 @@ impl DownloadManager {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "1080p".into()),
             )
+        };
+        let cfg_snap = self.config.snapshot();
+        let batch_audio_format = if kind == "audio" {
+            Value::String(normalize_audio_format(
+                req.audio_format.as_deref(),
+                &cfg_snap.audio_format,
+            ))
+        } else {
+            Value::Null
         };
         let collection = req
             .collection
@@ -492,6 +700,7 @@ impl DownloadManager {
                 "kind": kind,
                 "format": kind,
                 "quality": quality,
+                "audioFormat": batch_audio_format,
                 "collection": collection,
                 "batchId": batch_id,
                 "batchTitle": batch_title,
@@ -525,7 +734,10 @@ impl DownloadManager {
                 // Insert in reverse so playlist track 1 appears at the top of the batch.
                 for (_, job, history_entry) in prepared.iter().rev() {
                     s.downloads.insert(0, job.clone());
-                    s.history.insert(0, history_entry.clone());
+                    let _ = crate::history::upsert_history_event_in_vec(
+                        &mut s.history,
+                        history_entry.clone(),
+                    );
                 }
                 Ok(())
             })?;
@@ -710,11 +922,15 @@ impl DownloadManager {
         }
 
         if kind == "audio" {
+            let effective_audio_fmt = normalize_audio_format(
+                job.get("audioFormat").and_then(Value::as_str),
+                &cfg.audio_format,
+            );
             args.push("-f".to_string());
             args.push("bestaudio/best".to_string());
             args.push("-x".to_string());
             args.push("--audio-format".to_string());
-            args.push(cfg.audio_format.clone());
+            args.push(effective_audio_fmt);
             args.push("--audio-quality".to_string());
             args.push("0".to_string());
         } else {
@@ -767,17 +983,20 @@ impl DownloadManager {
         let _ = self.patch_job(&job_id, "starting", Some(0.0), "", "", "", None);
 
         let cfg = self.config.snapshot();
+        let kind = job.get("kind").and_then(Value::as_str).unwrap_or("video");
+        let base_dir = cfg.download_dir_for_kind(kind);
         let collection = job.get("collection").and_then(Value::as_str).unwrap_or("");
         let channel = job
             .get("channel")
             .and_then(Value::as_str)
             .unwrap_or("YouTube");
-        let folder_name = safe_name(if collection.is_empty() {
-            channel
+        let out_dir = if !collection.trim().is_empty() {
+            base_dir.join(safe_name(collection))
+        } else if cfg.download_organize_by_folder {
+            base_dir.join(safe_name(channel))
         } else {
-            collection
-        });
-        let out_dir = cfg.media_root.join(folder_name);
+            base_dir.to_path_buf()
+        };
         if let Err(err) = fs::create_dir_all(&out_dir) {
             let _ = self.patch_job(&job_id, "error", None, "", "", &err.to_string(), None);
             self.cleanup_canceller(&job_id);
@@ -823,16 +1042,15 @@ impl DownloadManager {
                 let resolved_path = final_path.unwrap_or_else(|| out_dir.clone());
                 let kind = job.get("kind").and_then(Value::as_str).unwrap_or("video");
                 let format_label = if kind == "audio" {
-                    if cfg.audio_format.eq_ignore_ascii_case("mp3") {
-                        "MP3"
-                    } else if cfg.audio_format.eq_ignore_ascii_case("m4a") {
-                        "M4A"
-                    } else {
-                        "OPUS"
-                    }
+                    let effective_audio_fmt = normalize_audio_format(
+                        job.get("audioFormat").and_then(Value::as_str),
+                        &cfg.audio_format,
+                    );
+                    effective_audio_fmt.to_ascii_uppercase()
                 } else {
-                    "MP4"
+                    "MP4".to_string()
                 };
+                let size_bytes = fs::metadata(&resolved_path).map(|m| m.len()).unwrap_or(0);
 
                 let now = now_timestamp();
                 let library_item = json!({
@@ -849,6 +1067,8 @@ impl DownloadManager {
                     "path": resolved_path.to_string_lossy().to_string(),
                     "mediaUrl": media_url(&resolved_path, &cfg.media_root),
                     "size": size_text(&resolved_path),
+                    "sizeBytes": size_bytes,
+                    "fileExists": resolved_path.is_file(),
                     "createdAt": now,
                 });
 
@@ -1087,6 +1307,31 @@ impl DownloadManager {
     }
 }
 
+pub fn normalize_audio_format(raw: Option<&str>, fallback: &str) -> String {
+    for candidate in [raw, Some(fallback)].into_iter().flatten() {
+        let lower = candidate.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "mp3" | "m4a" | "opus") {
+            return lower;
+        }
+    }
+    "opus".to_string()
+}
+
+fn remove_ytdlp_sidecars(media_path: &Path) {
+    let Some(parent) = media_path.parent() else {
+        return;
+    };
+    let Some(stem) = media_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    for suffix in [".info.json", ".webp", ".jpg", ".jpeg", ".png"] {
+        let sidecar = parent.join(format!("{stem}{suffix}"));
+        if sidecar.is_file() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+}
+
 pub fn quality_to_height(quality: &str) -> u32 {
     match quality.trim() {
         "4K" | "2160p" => 2160,
@@ -1308,6 +1553,7 @@ mod tests {
                 ],
                 kind: "audio".into(),
                 quality: None,
+                audio_format: None,
                 collection: Some("YT Mix".into()),
                 batch_title: Some("YT Mix".into()),
                 skip_existing: true,
@@ -1327,6 +1573,109 @@ mod tests {
         let removed = manager.clear_finished_downloads().unwrap();
         assert_eq!(removed, 1);
         assert!(manager.list_downloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_library_item_and_prune_missing_enforce_roots() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let state = StateStore::new(dir.path().join("state.json"));
+        let cfg = ConfigStore::load_from_root(dir.path());
+        cfg.snapshot().ensure_dirs().unwrap();
+
+        let video_dir = cfg.snapshot().video_download_dir.join("Channel");
+        let audio_dir = cfg.snapshot().audio_download_dir.join("Artist");
+        fs::create_dir_all(&video_dir).unwrap();
+        fs::create_dir_all(&audio_dir).unwrap();
+
+        let vid_file = video_dir.join("clip.mp4");
+        let vid_info = video_dir.join("clip.info.json");
+        let vid_thumb = video_dir.join("clip.webp");
+        let aud_file = audio_dir.join("track.opus");
+        let outside_file = outside.path().join("secret.mp4");
+        fs::write(&vid_file, b"video-data").unwrap();
+        fs::write(&vid_info, b"{}").unwrap();
+        fs::write(&vid_thumb, b"img").unwrap();
+        fs::write(&aud_file, b"audio-data").unwrap();
+        fs::write(&outside_file, b"do-not-delete").unwrap();
+
+        state
+            .update(|s| {
+                s.library.push(json!({
+                    "id": "lib-vid",
+                    "title": "Clip",
+                    "kind": "video",
+                    "path": vid_file.to_string_lossy().to_string(),
+                    "createdAt": "2026-01-02 00:00:00",
+                }));
+                s.library.push(json!({
+                    "id": "lib-aud",
+                    "title": "Track",
+                    "kind": "audio",
+                    "path": aud_file.to_string_lossy().to_string(),
+                    "createdAt": "2026-01-01 00:00:00",
+                }));
+                s.library.push(json!({
+                    "id": "lib-missing",
+                    "title": "Ghost",
+                    "kind": "video",
+                    "path": video_dir.join("gone.mp4").to_string_lossy().to_string(),
+                    "createdAt": "2025-12-31 00:00:00",
+                }));
+                s.library.push(json!({
+                    "id": "lib-outside",
+                    "title": "Outside",
+                    "kind": "video",
+                    "path": outside_file.to_string_lossy().to_string(),
+                    "createdAt": "2025-12-30 00:00:00",
+                }));
+                Ok(())
+            })
+            .unwrap();
+
+        let manager = DownloadManager::new(state, cfg, 1);
+
+        let list = manager.list_library().unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0]["fileExists"], true);
+        assert_eq!(list[0]["sizeBytes"], 10);
+        assert_eq!(list[2]["fileExists"], false);
+
+        // Removing without deleting file preserves file on disk.
+        manager.delete_library_item("lib-aud", false).unwrap();
+        assert!(aud_file.exists());
+
+        // Removing with delete_file removes media + sidecars + empty parent folder.
+        manager.delete_library_item("lib-vid", true).unwrap();
+        assert!(!vid_file.exists());
+        assert!(!vid_info.exists());
+        assert!(!vid_thumb.exists());
+        assert!(!video_dir.exists());
+
+        // Deleting outside allowed roots is rejected and keeps file intact.
+        assert!(manager.delete_library_item("lib-outside", true).is_err());
+        assert!(outside_file.exists());
+
+        // Pruning missing removes the ghost entry.
+        let pruned = manager.prune_missing_library_items().unwrap();
+        assert_eq!(pruned, 1);
+    }
+
+    #[test]
+    fn build_ytdlp_args_uses_per_job_audio_format() {
+        let dir = TempDir::new().unwrap();
+        let state = StateStore::new(dir.path().join("state.json"));
+        let cfg = ConfigStore::load_from_root(dir.path());
+        let manager = DownloadManager::new(state, cfg, 1);
+
+        let job = json!({
+            "url": "https://music.youtube.com/watch?v=abc",
+            "kind": "audio",
+            "audioFormat": "mp3",
+        });
+        let args = manager.build_ytdlp_args_with_cookies(&job, "out.%(ext)s", None);
+        let idx = args.iter().position(|a| a == "--audio-format").unwrap();
+        assert_eq!(args[idx + 1], "mp3");
     }
 }
 

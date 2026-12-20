@@ -44,7 +44,7 @@ fn build_mpv_args_includes_hwdec_ipc_wid_and_ytdlp_hook() {
         .any(|a| a.starts_with("--ytdl-raw-options-append=cookies=")));
     assert!(args
         .iter()
-        .any(|a| a == "--ytdl-raw-options-append=extractor-args=youtube:player_client=web_safari"));
+        .any(|a| a == "--ytdl-raw-options-append=extractor-args=youtube:player_client=web_safari,default"));
 }
 
 #[test]
@@ -164,6 +164,22 @@ fn validate_play_target_enforces_media_root_boundary() {
     assert!(validate_play_target(&good_file.to_string_lossy(), &media).is_ok());
     assert!(validate_play_target(&bad_file.to_string_lossy(), &media).is_err());
     assert!(validate_play_target("https://www.youtube.com/watch?v=abc12345678", &media).is_ok());
+
+    let extra_videos = tmp.path().join("videos");
+    let extra_audio = tmp.path().join("audio");
+    fs::create_dir_all(&extra_videos).unwrap();
+    fs::create_dir_all(&extra_audio).unwrap();
+    let vid_file = extra_videos.join("movie.mp4");
+    let aud_file = extra_audio.join("song.opus");
+    fs::write(&vid_file, b"v").unwrap();
+    fs::write(&aud_file, b"a").unwrap();
+
+    let roots = vec![media.clone(), extra_videos.clone(), extra_audio.clone()];
+    assert!(validate_play_target_in_roots(&vid_file.to_string_lossy(), &roots).is_ok());
+    assert!(validate_play_target_in_roots(&aud_file.to_string_lossy(), &roots).is_ok());
+    assert!(validate_play_target_in_roots(&bad_file.to_string_lossy(), &roots).is_err());
+    let traversal = extra_videos.join("..").join("outside").join("secret.mp4");
+    assert!(validate_play_target_in_roots(&traversal.to_string_lossy(), &roots).is_err());
 }
 
 #[test]

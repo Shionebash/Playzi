@@ -11,6 +11,9 @@ use playzi_core::history::list_history;
 use playzi_core::local_server::LocalServerManager;
 use playzi_core::lyrics::LyricsClient;
 use playzi_core::party::{PartyManager, ensure_user_profile, list_friends};
+use playzi_core::playback_session::{
+    DEFAULT_PROFILE_ID, PersistedSessionSnapshot, PlaybackSessionManager,
+};
 use playzi_core::player::PlayerManager;
 use playzi_core::playlists::list_playlists;
 use playzi_core::scrobbler::ScrobblerManager;
@@ -32,6 +35,8 @@ pub struct AppRuntime {
     pub downloads: DownloadManager,
     pub autosync: AutoSyncManager,
     pub player: PlayerManager,
+    pub native_host: crate::libmpv_host::LibmpvHost,
+    pub session: PlaybackSessionManager,
     pub party: PartyManager,
     pub social: SocialManager,
     pub discord: DiscordManager,
@@ -49,8 +54,9 @@ impl AppRuntime {
 
         let state = StateStore::new(&snap.state_file);
         let youtube = YouTubeClient::new()?;
-        let thumbs = ThumbnailCache::new(snap.data_dir.join("thumbs"))?;
+        let thumbs = ThumbnailCache::new(snap.data_dir.join("thumbs"))?.with_config(config.clone());
         let player = PlayerManager::new(state.clone(), config.clone());
+        let session = PlaybackSessionManager::new();
         let downloads = DownloadManager::new(
             state.clone(),
             config.clone(),
@@ -63,7 +69,8 @@ impl AppRuntime {
         let discord = DiscordManager::new(config.clone());
         let lyrics = LyricsClient::new(snap.data_dir.join("lyrics_cache"));
         let sponsorblock = SponsorBlockClient::new();
-        let local_server = LocalServerManager::new(config.clone(), youtube.clone());
+        let local_server = LocalServerManager::new(config.clone(), youtube.clone())
+            .with_state_store(state.clone());
         let scrobbler = ScrobblerManager::new(state.clone(), config.clone());
 
         Ok(Self {
@@ -75,6 +82,8 @@ impl AppRuntime {
             downloads,
             autosync,
             player,
+            native_host: crate::libmpv_host::LibmpvHost::new(),
+            session,
             party,
             social,
             discord,
@@ -83,6 +92,19 @@ impl AppRuntime {
             local_server,
             scrobbler,
         })
+    }
+
+    pub fn player_status(&self) -> Value {
+        let state = self.player.playback_state();
+        let host = self.native_host.status(&self.config.snapshot().data_dir);
+        let engine = if host.active {
+            host.engine_capabilities
+        } else {
+            playzi_core::diagnostics::EngineCapabilities::for_session(
+                if state.active { &state.backend } else { "webview" }, state.active && state.audio_only,
+            )
+        };
+        json!({"state":state, "capabilities":self.player.capabilities(), "engineCapabilities":engine})
     }
 
     pub fn cookie_store(&self) -> CookieStore {
@@ -106,6 +128,28 @@ impl AppRuntime {
         Ok(YtMusicClient::new(jar)?.with_auth_user(auth_user))
     }
 
+    pub fn persist_session_snapshot(&self) {
+        if let Ok(db) = self.state.db() {
+            let _ = self.session.save_persisted(&db, DEFAULT_PROFILE_ID);
+        }
+    }
+
+    pub fn load_persisted_session(&self) -> Option<PersistedSessionSnapshot> {
+        // Reopening from tray uses the live in-memory session; only expose the
+        // persisted cold-start snapshot when no live session is active.
+        if self.session.snapshot().current.is_some() {
+            return None;
+        }
+        let db = self.state.db().ok()?;
+        PlaybackSessionManager::load_persisted(&db, DEFAULT_PROFILE_ID)
+    }
+
+    pub fn clear_persisted_session(&self) {
+        if let Ok(db) = self.state.db() {
+            let _ = PlaybackSessionManager::clear_persisted(&db, DEFAULT_PROFILE_ID);
+        }
+    }
+
     pub fn bootstrap_payload(&self) -> Result<Value> {
         let s = self.state.read()?;
         let cfg = self.config.public_config();
@@ -122,6 +166,7 @@ impl AppRuntime {
             "library": { "items": library },
             "history": { "items": history },
             "channels": { "items": s.channels },
+            "content": self.state.db()?.content(DEFAULT_PROFILE_ID, &Value::Null).map_err(playzi_core::error::CoreError::Validation)?,
             "feed": { "items": s.feed },
             "collections": { "items": collections },
             "playlists": { "items": playlists },
@@ -144,6 +189,12 @@ impl AppRuntime {
             "syncStatus": s.sync_status,
             "userProfile": user_profile.public_json(),
             "friends": friends,
+            "queueSession": self.session.snapshot(),
+            "persistedSession": self.load_persisted_session(),
+            "companion": {
+                "settings": playzi_core::companion::load_companion_settings(&self.state.db()?, DEFAULT_PROFILE_ID),
+                "packs": playzi_core::companion::list_packs(&self.config.snapshot().data_dir),
+            },
         }))
     }
 

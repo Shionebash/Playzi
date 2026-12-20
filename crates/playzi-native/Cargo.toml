@@ -1,0 +1,13 @@
+[package]
+name = "playzi-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs", "fira-sans"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+playzi-core = { path = "../playzi-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

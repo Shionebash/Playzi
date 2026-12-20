@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+mod mascot_assets;
+
 fn copy_dir_recursive(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).expect("failed to create dist directory");
     let Ok(entries) = fs::read_dir(src) else {
@@ -33,6 +35,7 @@ fn main() {
             fs::remove_dir_all(dist_dir).expect("failed to clean stale dist directory");
         }
         copy_dir_recursive(static_dir, dist_dir);
+        mascot_assets::pack(&dist_dir.join("assets/mascot-rig"));
     } else {
         fs::create_dir_all(dist_dir).expect("failed to create fallback dist dir");
     }

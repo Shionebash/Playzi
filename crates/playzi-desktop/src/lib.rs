@@ -1,7 +1,15 @@
 pub mod commands;
 pub mod deeplink;
+pub mod diagnostics;
+mod libmpv_bench;
+#[cfg(feature = "p7-audio")]
+mod rust_audio_bench;
+#[cfg(feature = "p7-audio")]
+mod p7;
+pub mod libmpv_host;
 pub mod media_controls;
 pub mod runtime;
+pub mod session_controller;
 pub mod tray;
 pub mod updater;
 
@@ -111,6 +119,7 @@ pub fn run() {
     let desktop_updater = DesktopUpdater::new();
     let thumbs_for_proto = app_runtime.thumbs.clone();
     let player_for_proto = app_runtime.player.clone();
+    let config_for_companion_proto = app_runtime.config.clone();
     let stream_client = playzi_core::player::build_stream_proxy_client()
         .expect("failed to initialize stream proxy HTTP client");
 
@@ -118,11 +127,74 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_runtime.clone())
         .manage(desktop_updater.clone())
+        .manage(app_runtime.native_host.clone())
         .manage(tray::PipWindowState::default())
         .manage(deeplink::PendingDeepLink::new(initial_deeplink))
+        .register_asynchronous_uri_scheme_protocol("playzi-companion", move |_ctx, request, responder| {
+            let cfg = config_for_companion_proto.clone();
+            let req_uri = request.uri().to_string();
+            let cors_origin = allowed_webview_origin_for(
+                request.headers().get("origin").and_then(|v| v.to_str().ok()),
+            );
+            tauri::async_runtime::spawn(async move {
+                let parsed = Url::parse(&req_uri).ok();
+                let raw_path = parsed
+                    .as_ref()
+                    .map(|u| u.path().trim_start_matches('/').to_string())
+                    .unwrap_or_default();
+                let Some((pack_id, rel_path)) = raw_path.split_once('/') else {
+                    let resp = tauri::http::Response::builder()
+                        .status(400)
+                        .body(b"invalid companion asset path".to_vec())
+                        .unwrap();
+                    responder.respond(resp);
+                    return;
+                };
+                let data_dir = cfg.snapshot().data_dir;
+                match playzi_core::companion::resolve_pack_asset_path(&data_dir, pack_id, rel_path) {
+                    Ok(asset_path) => match tokio::fs::read(&asset_path).await {
+                        Ok(bytes) => {
+                            let mime = playzi_core::companion::content_type_for_pack_file(rel_path);
+                            let resp = tauri::http::Response::builder()
+                                .status(200)
+                                .header("Content-Type", mime)
+                                .header("Cache-Control", "no-store")
+                                .header("Access-Control-Allow-Origin", &cors_origin)
+                                .body(bytes)
+                                .unwrap();
+                            responder.respond(resp);
+                        }
+                        Err(_) => {
+                            let resp = tauri::http::Response::builder()
+                                .status(404)
+                                .body(b"not found".to_vec())
+                                .unwrap();
+                            responder.respond(resp);
+                        }
+                    },
+                    Err(playzi_core::error::CoreError::NotFound(_)) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(404)
+                            .body(b"not found".to_vec())
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                    Err(_) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(403)
+                            .body(b"forbidden".to_vec())
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                }
+            });
+        })
         .register_asynchronous_uri_scheme_protocol("playzi-thumb", move |_ctx, request, responder| {
             let thumbs = thumbs_for_proto.clone();
             let req_uri = request.uri().to_string();
+            let cors_origin = allowed_webview_origin_for(
+                request.headers().get("origin").and_then(|v| v.to_str().ok()),
+            );
             tauri::async_runtime::spawn(async move {
                 let target_url = Url::parse(&req_uri)
                     .ok()
@@ -147,7 +219,7 @@ pub fn run() {
                             .status(200)
                             .header("Content-Type", cached.content_type)
                             .header("Cache-Control", "public, max-age=86400")
-                            .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                            .header("Access-Control-Allow-Origin", &cors_origin)
                             .body(cached.bytes)
                             .unwrap();
                         responder.respond(resp);
@@ -168,6 +240,9 @@ pub fn run() {
             let app_handle = ctx.app_handle().clone();
             let method = request.method().clone();
             let req_uri = request.uri().to_string();
+            let cors_origin = allowed_webview_origin_for(
+                request.headers().get("origin").and_then(|v| v.to_str().ok()),
+            );
             let range_header = request
                 .headers()
                 .get("range")
@@ -178,7 +253,7 @@ pub fn run() {
                 if method == tauri::http::Method::OPTIONS {
                     let resp = tauri::http::Response::builder()
                         .status(204)
-                        .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                        .header("Access-Control-Allow-Origin", &cors_origin)
                         .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
                         .header("Access-Control-Allow-Headers", "Range, Content-Type")
                         .body(Vec::new())
@@ -245,7 +320,7 @@ pub fn run() {
                                 .status(200)
                                 .header("Content-Type", "application/vnd.apple.mpegurl")
                                 .header("Content-Length", body_len)
-                                .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                                .header("Access-Control-Allow-Origin", &cors_origin)
                                 .header("Access-Control-Allow-Headers", "Range, Content-Type")
                                 .body(resp_body)
                                 .unwrap();
@@ -254,7 +329,7 @@ pub fn run() {
                         _ => {
                             let resp = tauri::http::Response::builder()
                                 .status(400)
-                                .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                                .header("Access-Control-Allow-Origin", &cors_origin)
                                 .body(b"missing v or a parameter".to_vec())
                                 .unwrap();
                             responder.respond(resp);
@@ -281,7 +356,7 @@ pub fn run() {
                     if target_url.is_empty() {
                         let resp = tauri::http::Response::builder()
                             .status(400)
-                            .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                            .header("Access-Control-Allow-Origin", &cors_origin)
                             .body(b"missing url parameter".to_vec())
                             .unwrap();
                         responder.respond(resp);
@@ -308,7 +383,7 @@ pub fn run() {
                                 .status(200)
                                 .header("Content-Type", "application/dash+xml")
                                 .header("Content-Length", body_len)
-                                .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                                .header("Access-Control-Allow-Origin", &cors_origin)
                                 .header("Access-Control-Allow-Headers", "Range, Content-Type")
                                 .body(resp_body)
                                 .unwrap();
@@ -328,7 +403,7 @@ pub fn run() {
                             );
                             let resp = tauri::http::Response::builder()
                                 .status(502)
-                                .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                                .header("Access-Control-Allow-Origin", &cors_origin)
                                 .body(err.to_string().into_bytes())
                                 .unwrap();
                             responder.respond(resp);
@@ -351,7 +426,7 @@ pub fn run() {
                     if vid.is_empty() || itag.is_empty() {
                         let resp = tauri::http::Response::builder()
                             .status(400)
-                            .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                            .header("Access-Control-Allow-Origin", &cors_origin)
                             .body(b"missing v or itag parameter".to_vec())
                             .unwrap();
                         responder.respond(resp);
@@ -392,7 +467,7 @@ pub fn run() {
                         );
                         let resp = tauri::http::Response::builder()
                             .status(404)
-                            .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                            .header("Access-Control-Allow-Origin", &cors_origin)
                             .body(b"stream entry not found".to_vec())
                             .unwrap();
                         responder.respond(resp);
@@ -563,7 +638,7 @@ pub fn run() {
                                 .status(proxied.status)
                                 .header("Content-Type", proxied.content_type)
                                 .header("Content-Length", proxied.bytes.len().to_string())
-                                .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                                .header("Access-Control-Allow-Origin", &cors_origin)
                                 .header("Access-Control-Allow-Headers", "Range, Content-Type")
                                 .header(
                                     "Access-Control-Expose-Headers",
@@ -598,7 +673,7 @@ pub fn run() {
                             );
                             let resp = tauri::http::Response::builder()
                                 .status(502)
-                                .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                                .header("Access-Control-Allow-Origin", &cors_origin)
                                 .body(err.to_string().into_bytes())
                                 .unwrap();
                             responder.respond(resp);
@@ -616,7 +691,7 @@ pub fn run() {
                 let Some(url) = target_url else {
                     let resp = tauri::http::Response::builder()
                         .status(400)
-                        .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                        .header("Access-Control-Allow-Origin", &cors_origin)
                         .body(b"missing url parameter".to_vec())
                         .unwrap();
                     responder.respond(resp);
@@ -656,7 +731,7 @@ pub fn run() {
                             .status(proxied.status)
                             .header("Content-Type", proxied.content_type)
                             .header("Content-Length", proxied.bytes.len().to_string())
-                            .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                            .header("Access-Control-Allow-Origin", &cors_origin)
                             .header("Access-Control-Allow-Headers", "Range, Content-Type")
                             .header(
                                 "Access-Control-Expose-Headers",
@@ -689,7 +764,7 @@ pub fn run() {
                         );
                         let resp = tauri::http::Response::builder()
                             .status(502)
-                            .header("Access-Control-Allow-Origin", allowed_webview_origin())
+                            .header("Access-Control-Allow-Origin", &cors_origin)
                             .body(err.to_string().into_bytes())
                             .unwrap();
                         responder.respond(resp);
@@ -703,20 +778,7 @@ pub fn run() {
 
             // Create the main window programmatically so dev builds use an isolated
             // WebView2 user-data directory and never clash with an installed Playzi instance.
-            let mut main_builder = WebviewWindowBuilder::new(
-                app,
-                "main",
-                WebviewUrl::App("index.html".into()),
-            )
-            .title(if dev_isolated { "Playzi (Dev)" } else { "Playzi" })
-            .inner_size(1280.0, 820.0)
-            .min_inner_size(900.0, 600.0)
-            .resizable(true);
-            if let Some(dir) = dev_webview_data_dir(&runtime.root_dir) {
-                let _ = std::fs::create_dir_all(&dir);
-                main_builder = main_builder.data_directory(dir);
-            }
-            main_builder.build()?;
+            ensure_main_window(&app.handle().clone()).map_err(std::io::Error::other)?;
 
             // Start periodic background auto-sync scheduler inside Tauri's Tokio runtime
             let autosync = runtime.autosync.clone();
@@ -758,8 +820,26 @@ pub fn run() {
             let main_hwnd = app
                 .get_webview_window("main")
                 .and_then(|w| media_controls::window_hwnd_isize(&w));
-            let mut os_media =
-                media_controls::OsMediaControls::attach(main_hwnd, runtime.player.clone()).ok();
+            let mut os_media = media_controls::OsMediaControls::attach(
+                main_hwnd,
+                app.handle().clone(),
+                runtime.player.clone(),
+            )
+            .ok();
+
+            // Bridge Rust PlaybackSessionManager updates -> Tauri event "queue-session-state"
+            let mut session_rx = runtime.session.subscribe();
+            let app_session = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let snap = match session_rx.recv().await {
+                        Ok(s) => s,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let _ = app_session.emit("queue-session-state", &snap);
+                }
+            });
 
             let mut player_rx = runtime.player.subscribe();
             let app_player = app.handle().clone();
@@ -821,7 +901,32 @@ pub fn run() {
                             );
                         }
                         playzi_core::local_server::LocalServerEvent::Command(cmd) => {
-                            let _ = app_ls.emit("local-server-command", &cmd);
+                            if !session_controller::handle_remote_command_in_background(&app_ls, &cmd) {
+                                let _ = app_ls.emit("local-server-command", &cmd);
+                            }
+                        }
+                        playzi_core::local_server::LocalServerEvent::PairingRequested(req) => {
+                            let _ = app_ls.emit("local-server-pairing-requested", &req);
+                        }
+                        playzi_core::local_server::LocalServerEvent::DevicesChanged => {
+                            let _ = app_ls.emit(
+                                "local-server-devices-changed",
+                                serde_json::json!({ "ok": true }),
+                            );
+                        }
+                        playzi_core::local_server::LocalServerEvent::TransferCompleted {
+                            transfer_id,
+                            device_id,
+                            target_name,
+                        } => {
+                            let _ = app_ls.emit(
+                                "local-server-transfer-completed",
+                                serde_json::json!({
+                                    "transferId": transfer_id,
+                                    "deviceId": device_id,
+                                    "targetName": target_name,
+                                }),
+                            );
                         }
                     }
                 }
@@ -921,10 +1026,7 @@ pub fn run() {
                             room_code,
                             invite_url,
                         } => {
-                            if let Some(win) = app_discord.get_webview_window("main") {
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
+                            let _ = ensure_main_window(&app_discord);
                             let req = playzi_core::party::JoinSessionRequest {
                                 invite: invite_url,
                                 room_code: Some(room_code.clone()),
@@ -1051,43 +1153,180 @@ pub fn run() {
                 });
             }
 
+            #[cfg(feature = "p7-audio")]
+            if std::env::var("PLAYZI_DEV").as_deref() == Ok("1")
+                && std::env::var_os("PLAYZI_EXPERIMENTAL_LIBMPV_BENCH").is_none()
+                && std::env::var("PLAYZI_EXPERIMENTAL_LIBMPV").as_deref() == Ok("0")
+            {
+                if let Some(file) = std::env::var_os("PLAYZI_P7_AUDIO_FILE") {
+                    std::thread::Builder::new().name("p7-audio".into()).spawn(move || {
+                        if let Err(err) = rust_audio_bench::run(std::path::Path::new(&file), false) {
+                            eprintln!("[P7] {err}");
+                        }
+                    })?;
+                }
+            }
+            #[cfg(feature = "p7-audio")]
+            if std::env::var("PLAYZI_DEV").as_deref() == Ok("1")
+                && std::env::var("PLAYZI_P7_COMPARE").as_deref() == Ok("1")
+                && root_for_deeplink.ends_with("data-dev-desktop/bench")
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.set_size(tauri::LogicalSize::new(1280.0, 820.0));
+                        let _ = win.eval(include_str!("p7_bench.js"));
+                    }
+                    tokio::time::sleep(Duration::from_secs(71)).await;
+                    handle.exit(0);
+                });
+            }
+            if std::env::var("PLAYZI_DEV").as_deref() == Ok("1")
+                && std::env::var("PLAYZI_P8_COMPARE").as_deref() == Ok("1")
+                && std::env::var_os("PLAYZI_P7_COMPARE").is_none()
+                && root_for_deeplink.ends_with("data-dev-desktop/bench")
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.set_size(tauri::LogicalSize::new(1280.0, 820.0));
+                        let _ = win.eval(include_str!("p8_bench.js"));
+                    }
+                    tokio::time::sleep(Duration::from_secs(61)).await;
+                    handle.exit(0);
+                });
+            }
+            libmpv_bench::maybe_start(app);
+
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main"
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
-            {
-                let app_handle = window.app_handle().clone();
-                let runtime = app_handle.state::<AppRuntime>().inner().clone();
-                if runtime.config.snapshot().minimize_to_tray && !tray::is_force_quitting() {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let app_handle = window.app_handle().clone();
+                    let runtime = app_handle.state::<AppRuntime>().inner().clone();
+                    if runtime.config.snapshot().minimize_to_tray && !tray::is_force_quitting() {
+                        api.prevent_close();
+                        tray::hide_or_hibernate_main_window(&app_handle);
+                        return;
+                    }
                     api.prevent_close();
-                    let _ = window.hide();
-                    return;
+                    tray::request_graceful_quit(app_handle);
                 }
-                api.prevent_close();
-                tray::request_graceful_quit(app_handle);
+                tauri::WindowEvent::Resized(phys_size) => {
+                    let pip = window.app_handle().state::<tray::PipWindowState>();
+                    if pip.is_active() {
+                        return;
+                    }
+                    if phys_size.width == 0
+                        || phys_size.height == 0
+                        || window.is_minimized().unwrap_or(false)
+                        || window.is_maximized().unwrap_or(false)
+                    {
+                        return;
+                    }
+                    let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    let lw = phys_size.width as f64 / sf;
+                    let lh = phys_size.height as f64 / sf;
+                    if lw < 899.0 || lh < 599.0 {
+                        let _ = window.set_min_size(Some(tauri::Size::Logical(
+                            tauri::LogicalSize::new(900.0, 600.0),
+                        )));
+                        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                            lw.max(900.0),
+                            lh.max(600.0),
+                        )));
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
+            tray::hibernate_idle_window,
             commands::api_request,
             commands::get_bootstrap,
             commands::get_state_summary,
             commands::open_auth_window,
             commands::open_external_url,
+            commands::pick_folder,
+            commands::reveal_in_folder,
             commands::save_browser_cookies,
             commands::player_status,
             commands::player_control,
+            commands::libmpv_status,
+            commands::libmpv_load,
+            commands::libmpv_control,
+            commands::libmpv_set_bounds,
             commands::get_main_window_hwnd,
             commands::set_pip_mode,
             commands::toggle_companion_window,
             commands::set_companion_click_through,
+            commands::set_companion_scale,
             commands::get_update_status,
             commands::check_for_updates,
             commands::install_update,
             commands::take_pending_deeplink,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Playzi desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Playzi desktop application")
+        .run(|_app_handle, event| {
+            // Keep the Rust background runtime alive when the main WebView2 window is
+            // intentionally destroyed while hibernating in the system tray (H2).
+            if let tauri::RunEvent::ExitRequested { api, .. } = event
+                && !tray::is_force_quitting()
+            {
+                api.prevent_exit();
+            }
+        });
+}
+
+/// Returns the existing main WebView2 window (showing & focusing it), or recreates it
+/// after tray hibernation (H2) using the same isolated data directory and sizing.
+pub fn ensure_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        tray::resume_main_webview(&win);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        tray::notify_tray_visibility(app, false);
+        return Ok(win);
+    }
+
+    let runtime = app.state::<AppRuntime>().inner().clone();
+    let cfg = runtime.config.snapshot();
+    let dev_isolated = is_dev_isolated();
+    let theme_json = serde_json::to_string(&cfg.ui_theme).unwrap_or_else(|_| "\"dark\"".to_string());
+    let color_json = serde_json::to_string(&cfg.ui_color).unwrap_or_else(|_| "\"pink\"".to_string());
+    let ambient_val = if cfg.ambient_light_enabled { "\"1\"" } else { "\"0\"" };
+    let mascot_val = if cfg.mascot_enabled { "\"1\"" } else { "\"0\"" };
+    let theme_init_script = format!(
+        "try{{if(!sessionStorage.getItem('playzi-rust-theme-seeded')){{sessionStorage.setItem('playzi-rust-theme-seeded','1');localStorage.setItem('playzi-theme',{theme_json});localStorage.setItem('playzi-color',{color_json});localStorage.setItem('playzi-ambient-light',{ambient_val});localStorage.setItem('playzi-mascot-enabled',{mascot_val});}}}}catch(_){{}}"
+    );
+    let mut main_builder = WebviewWindowBuilder::new(
+        app,
+        "main",
+        WebviewUrl::App("index.html".into()),
+    )
+    .title(if dev_isolated { "Playzi (Dev)" } else { "Playzi" })
+    .inner_size(1280.0, 820.0)
+    .min_inner_size(900.0, 600.0)
+    .resizable(true)
+    .initialization_script(&theme_init_script);
+    if let Some(dir) = dev_webview_data_dir(&runtime.root_dir) {
+        let _ = std::fs::create_dir_all(&dir);
+        main_builder = main_builder.data_directory(dir);
+    }
+    let win = main_builder
+        .build()
+        .map_err(|err| format!("Failed to create main window: {err}"))?;
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(win)
 }
 
 fn allowed_webview_origin() -> &'static str {
@@ -1099,6 +1338,21 @@ fn allowed_webview_origin() -> &'static str {
     {
         "tauri://localhost"
     }
+}
+
+fn allowed_webview_origin_for(origin: Option<&str>) -> String {
+    if cfg!(debug_assertions) || is_dev_isolated() {
+        if let Some(o) = origin {
+            if o.starts_with("http://127.0.0.1:")
+                || o == "http://127.0.0.1"
+                || o.starts_with("http://localhost:")
+                || o == "http://localhost"
+            {
+                return o.to_string();
+            }
+        }
+    }
+    allowed_webview_origin().to_string()
 }
 
 const WEBVIEW_GPU_ENABLE_FLAGS: &[&str] = &[
@@ -1114,17 +1368,24 @@ const WEBVIEW_GPU_DISABLE_FLAGS: &[&str] = &[
     "--disable-gpu-rasterization",
 ];
 
+// Bound WebView2 disk/media caches and disable unused Edge OOUI/SmartScreen overhead (H3).
+const WEBVIEW_MEMORY_HYGIENE_FLAGS: &[&str] = &[
+    "--disk-cache-size=67108864",
+    "--media-cache-size=33554432",
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+];
+
 fn merge_webview_gpu_args(existing: &str, enable_gpu: bool) -> String {
     let mut parts: Vec<String> = existing
         .split_whitespace()
         .map(ToString::to_string)
         .collect();
-    let flags = if enable_gpu {
+    let gpu_flags = if enable_gpu {
         WEBVIEW_GPU_ENABLE_FLAGS
     } else {
         WEBVIEW_GPU_DISABLE_FLAGS
     };
-    for &flag in flags {
+    for &flag in gpu_flags.iter().chain(WEBVIEW_MEMORY_HYGIENE_FLAGS.iter()) {
         let key = flag.split('=').next().unwrap_or(flag);
         let already_set = parts
             .iter()
@@ -1161,10 +1422,14 @@ mod gpu_args_tests {
         assert!(args.contains("--enable-zero-copy"));
         assert!(args.contains("--use-angle=d3d11"));
         assert!(args.contains("--enable-accelerated-video-decode"));
+        assert!(args.contains("--disk-cache-size=67108864"));
+        assert!(args.contains("--media-cache-size=33554432"));
 
-        let preserved = merge_webview_gpu_args("--use-angle=gl --custom-flag", true);
+        let preserved = merge_webview_gpu_args("--use-angle=gl --disk-cache-size=1048576 --custom-flag", true);
         assert!(preserved.contains("--use-angle=gl"));
         assert!(!preserved.contains("--use-angle=d3d11"));
+        assert!(preserved.contains("--disk-cache-size=1048576"));
+        assert!(!preserved.contains("--disk-cache-size=67108864"));
         assert!(preserved.contains("--custom-flag"));
     }
 

@@ -1,7 +1,9 @@
+import { api } from "./api.js";
 import { _autoTriggerMusicSync, _enrichMusicRecomDurationsIfNeeded, renderAuthStatus } from "./auth.js";
 import { _ensurePartyViewPolling, _syncPartyViewNow, _updatePartyBadge, renderParty } from "./party.js";
 import { _getVideoMediaEl } from "./player/audio.js";
 import { _destroyPlayer } from "./player/engine.js";
+import { scheduleLibmpvBoundsSync } from "./player/libmpv_bridge.js";
 import { _hideMiniPlayer, _showMiniPlayer, renderWatch } from "./player/watch_ui.js";
 import {
   $,
@@ -24,6 +26,15 @@ import {
 } from "./views/library.js";
 import { renderStats } from "./views/stats.js";
 
+export function applyVisualProfile() {
+  if (typeof document === "undefined" || !document.body) return;
+  const profile = state.config?.performanceProfile || "balanced";
+  document.body.dataset.perfProfile = profile;
+  document.body.classList.toggle("perf-lite", profile === "lite");
+  document.body.classList.toggle("no-animations", state.config?.uiAnimationsEnabled === false);
+  document.body.classList.toggle("no-ambient", state.config?.ambientLightEnabled === false || profile === "lite");
+}
+
 export function applyShortsVisibility() {
   const enabled = _shortsEnabled();
   const navBtn = $("#navShorts");
@@ -31,6 +42,7 @@ export function applyShortsVisibility() {
   if (!enabled && state.view === "shorts") {
     setView("home");
   }
+  applyVisualProfile();
 }
 
 export function setView(view) {
@@ -48,10 +60,18 @@ export function setView(view) {
   }
   if (view === "watch") _hideMiniPlayer();
   state.view = view;
-  $$(".view").forEach((el) => el.classList.add("hidden"));
-  $(`#view-${view}`).classList.remove("hidden");
+  const activeId = `view-${view}`;
+  $$(".view").forEach((el) => {
+    const isTarget = el.id === activeId;
+    el.classList.toggle("hidden", !isTarget);
+    // H3 anti-leak: clear hidden non-watch views so decoded thumbnail bitmaps are freed on navigation.
+    if (!isTarget && el.id !== "view-watch" && el.innerHTML) {
+      el.innerHTML = "";
+    }
+  });
   $$(".nav-item[data-view]").forEach((el) => el.classList.toggle("active", el.dataset.view === view));
   render();
+  scheduleLibmpvBoundsSync();
   _syncAmbientState();
   _ensurePartyViewPolling();
   if (view === "party") {
@@ -74,6 +94,7 @@ export function toggleSidebar() {
   state.sidebarCollapsed = !state.sidebarCollapsed;
   localStorage.setItem("playzi-sidebar-collapsed", state.sidebarCollapsed ? "1" : "0");
   applySidebarState();
+  scheduleLibmpvBoundsSync();
 }
 
 // ── Low-power Ambient Light Engine (32x18 video @ 5fps, 0-CPU static draw for music) ──
@@ -89,6 +110,8 @@ function _ambientPrefersReducedMotion() {
 }
 
 function _ambientIsEnabled() {
+  if (state.config?.performanceProfile === "lite") return false;
+  if (state.config?.ambientLightEnabled === false) return false;
   return Boolean(state.player.ambientLight) && !_ambientPrefersReducedMotion();
 }
 
@@ -281,7 +304,7 @@ export function _ambientTickVideo(immediate = false) {
     _ambientSetActive(false);
     return;
   }
-  if (document.hidden || document.fullscreenElement || state.player.native?.active) {
+  if (state.trayHidden || document.hidden || document.fullscreenElement || state.player.native?.active) {
     _ambientStop();
     return;
   }
@@ -326,7 +349,7 @@ export function _syncAmbientState() {
     if (!_isDynamicAlbumThemeEnabled()) _clearDynamicAlbumAccent();
     return;
   }
-  if (document.hidden || document.fullscreenElement || state.player.native?.active) {
+  if (state.trayHidden || document.hidden || document.fullscreenElement || state.player.native?.active) {
     _ambientStop();
     return;
   }
@@ -378,6 +401,9 @@ export function _syncAmbientState() {
 export function toggleAmbientLight() {
   state.player.ambientLight = !state.player.ambientLight;
   localStorage.setItem("playzi-ambient-light", state.player.ambientLight ? "1" : "0");
+  if (state.config) state.config.ambientLightEnabled = state.player.ambientLight;
+  applyVisualProfile();
+  api.post("/api/config", { ambientLightEnabled: state.player.ambientLight }).catch(() => {});
   document.querySelectorAll("#toggleAmbientLight").forEach((btn) => {
     btn.classList.toggle("btn-player-ctrl-on", state.player.ambientLight);
     btn.setAttribute("aria-pressed", state.player.ambientLight ? "true" : "false");
@@ -401,15 +427,41 @@ export function updateThemeBtn() {
   if (el) el.innerHTML = state.theme === "dark" ? MOON_SVG : SUN_SVG;
 }
 
-export function setTheme(t) {
+export function syncColorDots(color) {
+  const active = color || document.documentElement.dataset.color || "pink";
+  document.documentElement.dataset.color = active;
+  document.querySelectorAll(".color-dot").forEach((d) => {
+    d.classList.toggle("active", d.dataset.colorPreset === active);
+  });
+}
+
+export function setUiColor(color, { persist = true } = {}) {
+  if (!color) return;
+  localStorage.setItem("playzi-color", color);
+  syncColorDots(color);
+  if (state.config) state.config.uiColor = color;
+  if (persist) {
+    api.post("/api/config", { uiColor: color }).catch(() => {});
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.__playziPersistUiColor = (color) => setUiColor(color, { persist: true });
+}
+
+export function setTheme(t, { persist = true } = {}) {
   state.theme = t;
   document.documentElement.dataset.theme = t;
   localStorage.setItem("playzi-theme", t);
+  if (state.config) state.config.uiTheme = t;
   updateThemeBtn();
   if (_lastDynamicAccent && _isDynamicAlbumThemeEnabled()) {
     _applyDynamicAccentValues(_lastDynamicAccent);
   }
   if (state.view === "config") renderConfig();
+  if (persist) {
+    api.post("/api/config", { uiTheme: t }).catch(() => {});
+  }
 }
 
 export function render() {

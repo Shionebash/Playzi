@@ -17,10 +17,24 @@ pub(super) async fn dispatch_realtime_routes(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
-        ("GET", "/api/player/status") => Ok(json!({
-            "state": runtime.player.playback_state(),
-            "capabilities": runtime.player.capabilities(),
-        })),
+        ("GET", "/api/player/status") => Ok(runtime.player_status()),
+        ("GET", "/api/libmpv/status") => {
+            Ok(json!(runtime.native_host.status(&runtime.config.snapshot().data_dir)))
+        }
+        ("POST", "/api/libmpv/prepare") => runtime.native_host.prepare_audio(runtime,&body).await,
+        ("POST", "/api/libmpv/cancel") => {
+            runtime.native_host.invalidate_preload();
+            Ok(json!({"ok":true}))
+        }
+        ("GET", "/api/libmpv/controls") => runtime.native_host.panel(),
+        ("POST", "/api/libmpv/controls") => {
+            let generation = body["generation"].as_u64().ok_or("Falta la sesión")?;
+            let action = serde_json::from_value(body).map_err(|e|e.to_string())?;
+            let folder = runtime.config.snapshot().media_root.join("Capturas");
+            let host = runtime.native_host.clone();
+            tokio::task::spawn_blocking(move || host.adjust(generation, action, &folder))
+                .await.map_err(|e|e.to_string())?
+        }
         ("POST", "/api/player/control") => {
             let cmd: PlayerControlCommand =
                 serde_json::from_value(body).map_err(|e| e.to_string())?;
@@ -84,7 +98,12 @@ pub(super) async fn dispatch_realtime_routes(
             );
             runtime
                 .player
-                .resolve_audio_with_options(&url, force_refresh, is_prefetch)
+                .resolve_audio_for_language(
+                    &url,
+                    force_refresh,
+                    is_prefetch,
+                    query.get("audio_lang").map(String::as_str),
+                )
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -96,6 +115,14 @@ pub(super) async fn dispatch_realtime_routes(
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "tracks": tracks }))
+        }
+        ("POST", "/api/player/proxy-cancel") => {
+            let epoch = playzi_core::player::cancel_inflight_proxy_requests();
+            Ok(json!({ "ok": true, "epoch": epoch }))
+        }
+        ("GET", "/api/player/proxy-metrics") => {
+            let metrics = playzi_core::player::proxy_metrics_snapshot();
+            serde_json::to_value(metrics).map_err(|e| e.to_string())
         }
         ("POST", "/api/player/playlist") => {
             let url = body
@@ -479,12 +506,224 @@ pub(super) async fn dispatch_realtime_routes(
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
         ("POST", "/api/local-server/now-playing") => {
-            let snap: playzi_core::local_server::NowPlayingSnapshot = serde_json::from_value(body)
-                .map_err(|e| format!("Invalid now-playing payload: {e}"))?;
+            let mut snap: playzi_core::local_server::NowPlayingSnapshot =
+                serde_json::from_value(body)
+                    .map_err(|e| format!("Invalid now-playing payload: {e}"))?;
+            let sess = runtime.session.snapshot();
+            if snap.queue_revision == 0 && sess.revision > 0 {
+                snap.queue_revision = sess.revision;
+            }
+            if snap.playback_rate <= 0.0 || !snap.playback_rate.is_finite() {
+                snap.playback_rate = sess.playback_rate;
+            }
+            if snap.repeat.trim().is_empty() {
+                snap.repeat = sess.repeat.as_str().to_string();
+            }
             runtime.local_server.update_now_playing(snap);
             Ok(json!({
                 "ok": true,
                 "connectedClients": runtime.local_server.connected_clients(),
+                "queueRevision": runtime.local_server.current_queue_revision(),
+            }))
+        }
+        ("GET", "/api/local-server/devices") => {
+            let cfg = runtime.config.snapshot();
+            let devices = runtime.local_server.list_devices();
+            let pending = runtime.local_server.list_pending_pairings();
+            let discovery_active = runtime.local_server.is_discovery_active().await;
+            let peers = runtime.local_server.discovered_peers().await;
+            Ok(json!({
+                "devices": devices,
+                "pendingPairings": pending,
+                "discoveryEnabled": cfg.local_server_discovery_enabled,
+                "discoveryActive": discovery_active,
+                "discoveredPeers": peers,
+            }))
+        }
+        ("POST", "/api/local-server/pair/respond") => {
+            let request_id = body
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if request_id.is_empty() {
+                return Err("requestId requerido".into());
+            }
+            let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+            let role = body
+                .get("role")
+                .and_then(Value::as_str)
+                .and_then(playzi_core::connect::DeviceRole::parse);
+            let name_override = body
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let device = runtime
+                .local_server
+                .respond_pairing(request_id, accept, role, name_override)?;
+            Ok(json!({
+                "ok": true,
+                "device": device,
+                "devices": runtime.local_server.list_devices(),
+                "pendingPairings": runtime.local_server.list_pending_pairings(),
+            }))
+        }
+        ("POST", "/api/local-server/devices/role") => {
+            let device_id = body
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let role_str = body.get("role").and_then(Value::as_str).unwrap_or("");
+            let role = playzi_core::connect::DeviceRole::parse(role_str)
+                .ok_or_else(|| "Rol inválido (viewer, contributor o controller)".to_string())?;
+            if device_id.is_empty() {
+                return Err("deviceId requerido".into());
+            }
+            let device = runtime.local_server.update_device_role(device_id, role)?;
+            Ok(json!({
+                "ok": true,
+                "device": device,
+                "devices": runtime.local_server.list_devices(),
+            }))
+        }
+        ("POST", "/api/local-server/devices/revoke") => {
+            let device_id = body
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if device_id.is_empty() {
+                return Err("deviceId requerido".into());
+            }
+            let revoked = runtime.local_server.revoke_device(device_id)?;
+            Ok(json!({
+                "ok": true,
+                "revoked": revoked,
+                "devices": runtime.local_server.list_devices(),
+            }))
+        }
+        ("POST", "/api/local-server/devices/delete") => {
+            let device_id = body
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if device_id.is_empty() {
+                return Err("deviceId requerido".into());
+            }
+            let deleted = runtime.local_server.delete_device(device_id)?;
+            Ok(json!({
+                "ok": true,
+                "deleted": deleted,
+                "devices": runtime.local_server.list_devices(),
+            }))
+        }
+        ("POST", "/api/local-server/discovery/scan") => {
+            let cfg = runtime.config.snapshot();
+            let peers = runtime.local_server.scan_lan_peers().await;
+            let active = runtime.local_server.is_discovery_active().await;
+            Ok(json!({
+                "ok": true,
+                "enabled": cfg.local_server_discovery_enabled,
+                "active": active,
+                "peers": peers,
+            }))
+        }
+        ("POST", "/api/local-server/transfer/pull") => {
+            let raw_peer_url = body
+                .get("peerUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let token = body
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_peer_url.is_empty() || token.is_empty() {
+                return Err("URL del equipo origen y token/PIN requeridos".into());
+            }
+            let base = playzi_core::connect::validate_lan_peer_base_url(raw_peer_url)?;
+
+            // Phase 1: prepare sanitized transfer descriptor on origin (origin stays playing)
+            let (transfer_id, session) =
+                playzi_core::connect::prepare_remote_transfer(&base, token).await?;
+
+            // Resolve public media URL locally with this device's own session
+            let stream_res = runtime
+                .player
+                .resolve_stream(&session.public_url, None, session.audio_only)
+                .await;
+            let stream = match stream_res {
+                Ok(s) => s,
+                Err(err) => {
+                    playzi_core::connect::abort_remote_transfer(
+                        &base,
+                        token,
+                        &transfer_id,
+                        "local_resolve_failed",
+                    )
+                    .await;
+                    return Err(format!(
+                        "No se pudo preparar la fuente en este equipo (el origen sigue reproduciendo): {err}"
+                    ));
+                }
+            };
+
+            // Load sanitized queue into local session manager
+            let entries: Vec<playzi_core::playback_session::QueueEntry> = session
+                .queue
+                .iter()
+                .map(|q| playzi_core::playback_session::QueueEntry {
+                    url: q.public_url.clone(),
+                    title: q.title.clone(),
+                    thumbnail: q.thumb_url.clone(),
+                    channel: q.artist.clone(),
+                    channel_url: String::new(),
+                    duration: if q.duration_secs > 0.0 {
+                        Some(q.duration_secs)
+                    } else {
+                        None
+                    },
+                    duration_text: String::new(),
+                    source: "connect".to_string(),
+                    result_type: String::new(),
+                })
+                .collect();
+            let snap = runtime.session.set_queue(
+                entries,
+                session.queue_index,
+                if session.audio_only {
+                    "music".to_string()
+                } else {
+                    "watch".to_string()
+                },
+                session.audio_only,
+            );
+            let repeat_mode = match session.repeat.as_str() {
+                "one" => playzi_core::playback_session::RepeatMode::One,
+                "all" => playzi_core::playback_session::RepeatMode::All,
+                _ => playzi_core::playback_session::RepeatMode::None,
+            };
+            runtime.session.set_repeat(repeat_mode);
+            runtime.session.update_progress(
+                session.position_secs,
+                session.duration_secs,
+                session.playback_rate,
+            );
+            runtime.persist_session_snapshot();
+
+            // Phase 2: confirm handoff so origin pauses once
+            playzi_core::connect::confirm_remote_transfer(&base, token, &transfer_id).await?;
+
+            Ok(json!({
+                "ok": true,
+                "transferId": transfer_id,
+                "session": session,
+                "queueSnapshot": snap,
+                "stream": stream,
             }))
         }
 

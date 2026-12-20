@@ -1,6 +1,6 @@
-# Playzi Hub on Vercel (Host Relay + Friends / Social)
+# Playzi Hub on Vercel (Primary Production Hub — Watch Party, Social & Discord Activity)
 
-Lightweight, zero-dependency Serverless HTTP Hub for Playzi Watch Party and Friends, ready to deploy on **Vercel Free Tier**.
+Lightweight, zero-dependency Serverless HTTP Hub for Playzi Watch Party, Friends, and Discord Activity, ready to deploy on **Vercel Free Tier**. This is Playzi's **primary production hub** (see [docs/flows/party-social-discord.md](../docs/flows/party-social-discord.md)).
 
 ## What Gets Uploaded to Vercel
 Only the `vercel-hub/` directory is deployed to Vercel — **do NOT upload the Rust desktop app, `data/`, or `media/`**:
@@ -12,8 +12,9 @@ Only the `vercel-hub/` directory is deployed to Vercel — **do NOT upload the R
 - `vercel-hub/api/open.js`
 - `vercel-hub/api/activity.js`
 - `vercel-hub/api/activity-config.js`
+- `vercel-hub/api/activity-thumb.js`
 - `vercel-hub/api/activity-token.js`
-- `vercel-hub/public/activity/` (Discord Activity UI)
+- `vercel-hub/public/activity/` (Discord Activity UI — `app.js` version is synced by `scripts/bump-version.*`)
 - `vercel-hub/lib/store.js`
 
 ## Persistent Storage (Recommended for Production)
@@ -33,7 +34,7 @@ Vercel Serverless Functions are stateless across cold starts, so connect a free 
 1. Import your repository in [vercel.com/new](https://vercel.com/new).
 2. Set **Root Directory** to `vercel-hub`.
 3. Leave Framework Preset as **Other** and click **Deploy**.
-4. Connect **Upstash Redis** in the project's **Storage** tab and redeploy.
+4. Configure `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in **Settings -> Environment Variables** (or Upstash Redis as fallback) and redeploy.
 
 ### Option B: Vercel CLI
 ```bash

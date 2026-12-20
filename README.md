@@ -60,12 +60,17 @@ El instalador de Windows (`.exe` NSIS) verifica e instala automaticamente los re
 git clone https://github.com/Shionebash/Playzi.git
 cd Playzi
 
-# 2. Ejecutar tests del workspace en Rust
+# 2. Instalar dependencias de produccion del worker de streams (yt-worker)
+cd yt-worker && npm ci --omit=dev && cd ..
+
+# 3. Ejecutar tests del workspace en Rust
 cargo test --workspace
 
-# 3. Ejecutar la app de escritorio en modo desarrollo
+# 4. Ejecutar la app de escritorio en modo desarrollo
 cargo run -p playzi-desktop
 ```
+
+> Para desarrollo aislado en Windows (sin tocar tu perfil instalado), usa `powershell -ExecutionPolicy Bypass -File scripts/windows/dev.ps1 -Desktop`. Consulta [docs/runbooks/local-dev.md](docs/runbooks/local-dev.md) para levantar el bot de Discord, `vercel-hub` y el editor de la compañera 2D.
 
 ### Generar el instalador `.exe` (Windows NSIS)
 
@@ -117,42 +122,25 @@ COOKIES_FILE=             # Ruta a un cookies.txt en formato Netscape
 
 ## Arquitectura del proyecto
 
-El proyecto esta organizado como un **Cargo Workspace** en Rust:
+El proyecto esta organizado como un **Cargo Workspace** en Rust junto con servicios complementarios:
 
 ```text
 Playzi/
 ├── Cargo.toml                  # Workspace principal de Rust
 ├── crates/
-│   ├── playzi-core/            # Logica de negocio y persistencia en Rust
-│   │   └── src/
-│   │       ├── autosync.rs     # Sincronizacion automatica en segundo plano
-│   │       ├── collections.rs  # Colecciones locales
-│   │       ├── config.rs       # Lectura/escritura de configuracion (.env)
-│   │       ├── cookies.rs      # Gestion de cookies Netscape y SAPISIDHASH
-│   │       ├── downloads.rs    # Gestor de cola de descargas concurrentes
-│   │       ├── history.rs      # Historial de reproduccion
-│   │       ├── party.rs        # Salas Watch Party por WebSocket
-│   │       ├── player.rs       # Resolucion de streams, proxy y control MPV/VLC
-│   │       ├── playlists.rs    # Listas de reproduccion
-│   │       ├── state.rs        # Estado persistente de la aplicacion
-│   │       ├── thumbs.rs       # Cache de miniaturas
-│   │       ├── youtube.rs      # Integracion con YouTube
-│   │       └── ytmusic.rs      # Integracion con YouTube Music
-│   └── playzi-desktop/         # App de escritorio Tauri v2
-│       ├── tauri.conf.json     # Configuracion de ventana y bundle NSIS
-│       ├── nsis/               # Hooks NSIS e instalador de requisitos (yt-dlp, ffmpeg, MPV/VLC)
-│       ├── build.rs            # Empaquetado de assets de static/ en dist/
-│       └── src/
-│           ├── main.rs         # Punto de entrada Windows/Desktop
-│           ├── lib.rs          # Inicializacion de Tauri, eventos y protocolos
-│           ├── commands.rs     # Comandos IPC y ventana de login WebView
-│           ├── media_controls.rs # Controles multimedia del SO (souvlaki)
-│           └── runtime.rs      # Inicializacion del runtime de playzi-core
-├── static/                     # Frontend embebido (HTML/CSS/JS)
-├── backend/                    # Backend web legado en Python/FastAPI (referencia)
-├── scripts/                    # Scripts legados para el servidor Python
-└── RUST_MIGRATION_ROADMAP.md   # Hoja de ruta de la migracion a Rust
+│   ├── playzi-core/            # Logica de negocio, persistencia (SQLite + state.json), player, party, social, local_server
+│   ├── playzi-desktop/         # App de escritorio Tauri v2 (commands/router, URI schemes, tray, deeplink, souvlaki, NSIS)
+│   └── playzi-discord-bot/     # Bot de voz para Discord (Serenity + Poise + Songbird) y puente de Discord Activity
+├── static/                     # Frontend embebido modular (HTML/CSS/JS, DSP/EQ, compañera 2D y ventana flotante)
+├── yt-worker/                  # Worker persistente en Node.js (YouTube.js + BgUtils) para resolucion rapida de streams
+├── vercel-hub/                 # Hub principal en produccion (Vercel Serverless + Turso: Friends, Watch Party y Discord Activity)
+├── compañera assets/           # PSD, capas PNG y editor interactivo del rig 2D
+├── scripts/                    # Herramientas de versionado (bump-version), capas de mascota y dev aislado
+├── docs/                       # Documentacion tecnica interna (arquitectura, flujos y runbooks)
+└── cloudflare-hub/             # Hub alternativo en Cloudflare Workers (inactivo / sin uso en produccion)
 ```
+
+> Para documentacion tecnica interna detallada sobre todos los flujos (reproduccion, auth/almacenamiento, Watch Party/Discord, Desktop/OBS/Mascota y releases), consulta **[docs/README.md](docs/README.md)**.
 
 ---
 

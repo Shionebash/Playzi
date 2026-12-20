@@ -312,6 +312,56 @@ pub(super) async fn dispatch_music_routes(
             .refresh_section(SyncSection::MusicPlaylists)
             .await
             .map_err(|e| e.to_string()),
+        ("POST", "/api/music/playlist-covers") => {
+            let raw_id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let url_or_id = body.get("url").and_then(Value::as_str).unwrap_or("");
+            let playlist_id = raw_id.unwrap_or_else(|| extract_playlist_id(url_or_id));
+            if playlist_id.is_empty() {
+                return Err("Se requiere id o url de playlist".into());
+            }
+            let ytm = runtime.build_ytmusic_client().map_err(|e| e.to_string())?;
+            let songs = ytm
+                .fetch_playlist_songs_with_limit(&playlist_id, Some(8))
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut covers: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for song in songs {
+                if let Some(thumb) = song.thumbnail {
+                    let trimmed = thumb.trim().to_string();
+                    if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                        covers.push(trimmed);
+                        if covers.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !covers.is_empty() {
+                let pid_match = playlist_id.clone();
+                let covers_clone = covers.clone();
+                let _ = runtime.state.update(|s| {
+                    for pl in &mut s.music_playlists {
+                        if pl.get("id").and_then(Value::as_str) == Some(pid_match.as_str())
+                            && let Some(obj) = pl.as_object_mut()
+                        {
+                            obj.insert("collageThumbnails".into(), json!(covers_clone));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            Ok(json!({
+                "ok": true,
+                "id": playlist_id,
+                "collageThumbnails": covers,
+            }))
+        }
         ("POST", "/api/music/library/refresh") => {
             let playlists = runtime
                 .autosync

@@ -85,13 +85,15 @@ export function _markMembersOnlyByUrl(url) {
   }
 }
 
+function streamProxyBase() {
+  const isHttpLocal = location.protocol === "http:" && (location.hostname.endsWith("localhost") || location.hostname === "127.0.0.1");
+  return isHttpLocal ? "http://playzi-stream.localhost/" : "playzi-stream://localhost/";
+}
+
 export function streamProxyUrl(rawUrl) {
   if (!rawUrl) return "";
   if (IS_TAURI) {
-    const base = (location.protocol === "http:" && location.hostname.endsWith("localhost"))
-      ? "http://playzi-stream.localhost/"
-      : "playzi-stream://localhost/";
-    return `${base}?url=${encodeURIComponent(rawUrl)}`;
+    return `${streamProxyBase()}?url=${encodeURIComponent(rawUrl)}`;
   }
   return rawUrl;
 }
@@ -99,9 +101,7 @@ export function streamProxyUrl(rawUrl) {
 export function streamMasterProxyUrl(videoUrl, audioUrl, meta = null) {
   if (!videoUrl || !audioUrl) return streamProxyUrl(videoUrl || audioUrl || "");
   if (IS_TAURI) {
-    const base = (location.protocol === "http:" && location.hostname.endsWith("localhost"))
-      ? "http://playzi-stream.localhost/"
-      : "playzi-stream://localhost/";
+    const base = streamProxyBase();
     const params = new URLSearchParams();
     params.set("v", videoUrl);
     params.set("a", audioUrl);
@@ -120,9 +120,7 @@ export function streamMasterProxyUrl(videoUrl, audioUrl, meta = null) {
 export function streamDashProxyUrl(videoPageUrl, quality = "best", audioLang = null) {
   if (!videoPageUrl) return "";
   if (IS_TAURI) {
-    const base = (location.protocol === "http:" && location.hostname.endsWith("localhost"))
-      ? "http://playzi-stream.localhost/"
-      : "playzi-stream://localhost/";
+    const base = streamProxyBase();
     const params = new URLSearchParams();
     params.set("url", videoPageUrl);
     if (quality) params.set("quality", String(quality));

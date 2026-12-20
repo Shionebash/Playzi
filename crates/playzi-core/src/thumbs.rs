@@ -2,12 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
+use crate::config::ConfigStore;
+use crate::cookies::CookieStore;
 use crate::error::{CoreError, Result};
 
 const MAX_THUMB_BYTES: usize = 10 * 1024 * 1024;
@@ -53,13 +55,14 @@ pub struct CachedThumbnail {
     pub from_cache: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ThumbnailCache {
     cache_dir: PathBuf,
     client: reqwest::Client,
     ttl: Duration,
     max_entries: usize,
     allow_any_host: bool,
+    config: Option<ConfigStore>,
 }
 
 impl ThumbnailCache {
@@ -83,8 +86,7 @@ impl ThumbnailCache {
                 if attempt.previous().len() >= 5 {
                     return attempt.error("too many thumbnail redirects");
                 }
-                let host = attempt.url().host_str().unwrap_or("");
-                if attempt.url().scheme() != "https" || !is_allowed_thumbnail_host(host) {
+                if !is_allowed_thumbnail_url(attempt.url()) {
                     return attempt.error("redirect to disallowed thumbnail host");
                 }
                 attempt.follow()
@@ -97,6 +99,7 @@ impl ThumbnailCache {
             ttl: Duration::from_secs(DEFAULT_THUMB_TTL_SECS),
             max_entries: DEFAULT_THUMB_MAX_FILES,
             allow_any_host: false,
+            config: None,
         })
     }
 
@@ -107,7 +110,13 @@ impl ThumbnailCache {
             ttl: Duration::from_secs(DEFAULT_THUMB_TTL_SECS),
             max_entries: DEFAULT_THUMB_MAX_FILES,
             allow_any_host: false,
+            config: None,
         }
+    }
+
+    pub fn with_config(mut self, config: ConfigStore) -> Self {
+        self.config = Some(config);
+        self
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
@@ -152,13 +161,11 @@ impl ThumbnailCache {
             }
         }
 
-        if !self.allow_any_host {
-            let host = parsed.host_str().unwrap_or("");
-            if !is_allowed_thumbnail_host(host) {
-                return Err(CoreError::Validation(format!(
-                    "Thumbnail host not allowed: {host}"
-                )));
-            }
+        if !self.allow_any_host && !is_allowed_thumbnail_url(&parsed) {
+            return Err(CoreError::Validation(format!(
+                "Thumbnail URL not allowed: {}",
+                parsed.host_str().unwrap_or("")
+            )));
         }
 
         Ok(parsed.to_string())
@@ -224,14 +231,53 @@ impl ThumbnailCache {
             return Ok(hit);
         }
 
-        let mut response = self.client.get(&normalized).send().await?.error_for_status()?;
-        if !self.allow_any_host {
-            let final_host = response.url().host_str().unwrap_or("");
-            if response.url().scheme() != "https" || !is_allowed_thumbnail_host(final_host) {
-                return Err(CoreError::Validation(format!(
-                    "Thumbnail redirect host not allowed: {final_host}"
-                )));
+        let parsed_norm = Url::parse(&normalized)?;
+        let is_ytmusic_image = parsed_norm
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
+            && parsed_norm.path().starts_with("/image/");
+
+        let mut req = self.client.get(&normalized);
+        if is_ytmusic_image {
+            req = req.header(REFERER, "https://music.youtube.com/");
+        }
+        let mut response = req.send().await?;
+
+        // Personal YT Music generated covers (/image/mixart...) may require cookies.
+        // Only send cookies strictly to https://music.youtube.com/image/*.
+        if is_ytmusic_image
+            && matches!(response.status().as_u16(), 401 | 403)
+            && let Some(cfg_store) = &self.config
+        {
+            let cfg = cfg_store.snapshot();
+            let store = CookieStore::new(&cfg.root, &cfg.data_dir);
+            let configured = if cfg.cookies_file.trim().is_empty() {
+                None
+            } else {
+                Some(cfg.cookies_file.as_str())
+            };
+            if let Ok(jar) = store.load_jar(configured) {
+                let cookie_hdr = jar.cookie_header_for_host("music.youtube.com");
+                if !cookie_hdr.is_empty()
+                    && let Ok(val) = HeaderValue::from_str(&cookie_hdr)
+                {
+                    response = self
+                        .client
+                        .get(&normalized)
+                        .header(REFERER, "https://music.youtube.com/")
+                        .header(COOKIE, val)
+                        .send()
+                        .await?;
+                }
             }
+        }
+
+        let mut response = response.error_for_status()?;
+        if !self.allow_any_host && !is_allowed_thumbnail_url(response.url()) {
+            return Err(CoreError::Validation(format!(
+                "Thumbnail redirect URL not allowed: {}",
+                response.url().host_str().unwrap_or("")
+            )));
         }
         if let Some(cl) = response.content_length()
             && cl as usize > MAX_THUMB_BYTES
@@ -364,6 +410,17 @@ impl ThumbnailCache {
     }
 }
 
+pub fn is_allowed_thumbnail_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("");
+    if is_allowed_thumbnail_host(host) {
+        return true;
+    }
+    host.eq_ignore_ascii_case("music.youtube.com") && url.path().starts_with("/image/")
+}
+
 pub fn is_allowed_thumbnail_host(hostname: &str) -> bool {
     let host = hostname.trim().to_ascii_lowercase();
     if host.is_empty() {
@@ -380,4 +437,29 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_thumbnail_url;
+    use url::Url;
+
+    #[test]
+    fn allows_ytmusic_image_path_only() {
+        assert!(is_allowed_thumbnail_url(
+            &Url::parse("https://music.youtube.com/image/mixart?r=abc").unwrap()
+        ));
+        assert!(is_allowed_thumbnail_url(
+            &Url::parse("https://lh3.googleusercontent.com/abc=w544-h544").unwrap()
+        ));
+        assert!(!is_allowed_thumbnail_url(
+            &Url::parse("https://music.youtube.com/youtubei/v1/browse").unwrap()
+        ));
+        assert!(!is_allowed_thumbnail_url(
+            &Url::parse("http://music.youtube.com/image/mixart?r=abc").unwrap()
+        ));
+        assert!(!is_allowed_thumbnail_url(
+            &Url::parse("https://evil.example/image/foo.jpg").unwrap()
+        ));
+    }
 }
