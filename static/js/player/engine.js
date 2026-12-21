@@ -1884,7 +1884,19 @@ async function _loadVideoItem(item, loadId, opts, pref) {
         const targetTime = opts.resumeTime;
         player.one("canplay", () => {
           if (state.player._loadingId === loadId && !player.isDisposed()) {
-            player.currentTime(targetTime);
+            const dur = Number(player.duration() || 0);
+            if (Number.isFinite(dur) && dur > 5 && targetTime >= dur - 1.5) {
+              if (opts?.isAutoRecovery) {
+                const pill = $("#webPlayerBufferPill");
+                if (pill) pill.classList.add("hidden");
+                _ambientStop();
+                _onTrackEnded();
+                return;
+              }
+              player.currentTime(Math.max(0, dur - 2.0));
+            } else {
+              player.currentTime(targetTime);
+            }
             if (opts?.resumePaused) player.pause();
           }
         });
@@ -2117,6 +2129,21 @@ async function ensureVideoPlayer() {
         _videoStallNudged = false;
         return;
       }
+      const dur = Number(player.duration() || 0);
+      const bufAhead = _forwardBufferSecs();
+      if (Number.isFinite(dur) && dur > 5 && nowTime >= dur - 1.5 && bufAhead < 0.25) {
+        _logWebPlayer("video_stall_eof", {
+          url: state.player.current?.url || "",
+          t: nowTime.toFixed(2),
+          dur: dur.toFixed(2),
+          bufAhead: bufAhead.toFixed(2),
+        });
+        _videoStallNudged = false;
+        _hideBufferPill();
+        _ambientStop();
+        _onTrackEnded();
+        return;
+      }
       // Try one lightweight seek nudge before tearing down and reloading the whole player,
       // unless the proxy already reported a terminal len_mismatch 403 for this video.
       if (!_videoStallNudged && nowTime > 0.5 && !_isCurrentLenMismatch()) {
@@ -2155,6 +2182,12 @@ async function ensureVideoPlayer() {
           isAutoRecovery: true,
           resumeTime: Number.isFinite(nowTime) && nowTime > 1 ? nowTime : 0,
         });
+      } else {
+        _hideBufferPill();
+        reportTrackTransition("network_error");
+        const msg = "El video se detuvo por un corte de red. Pulsa 'Reintentar' o prueba con otra calidad.";
+        toast(msg);
+        _updateWatchMeta(msg);
       }
     }, delayMs);
   };

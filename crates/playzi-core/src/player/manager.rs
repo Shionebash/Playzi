@@ -1240,10 +1240,12 @@ impl PlayerManager {
         // For multi-audio videos, InnerTube/yt-worker register base itags (e.g. "140" or "140-es")
         // while yt-dlp names them "140-0", "140-1", "140-2", "140-3". Bridge any remaining
         // un-upgraded entry for this video to its yt-dlp counterpart.
-        if upgraded {
+        if upgraded && !formats.is_empty() {
             let pending_keys: Vec<(String, Option<u64>)> = map
                 .iter()
-                .filter(|((vid, _), e)| vid == video_id && !e.upgraded)
+                .filter(|((vid, _), e)| {
+                    vid == video_id && !e.upgraded && !e.len_mismatch && !e.is_expired()
+                })
                 .map(|((_, id), e)| (id.clone(), e.content_length))
                 .collect();
             for (existing_id, existing_len) in pending_keys {
@@ -1262,10 +1264,9 @@ impl PlayerManager {
                                 || f.format_id.starts_with(&format!("{base_itag}-")))
                     })
                     .collect();
-                if candidates.is_empty() {
-                    continue;
-                }
-                let matched = if let Some(hint) = lang_hint {
+                let matched = if candidates.is_empty() {
+                    None
+                } else if let Some(hint) = lang_hint {
                     // Prioritize language match over content_length so CBR tracks (e.g. itag 140)
                     // with identical byte lengths across languages do not all collapse to 140-0.
                     let lang_matches: Vec<&StreamFormat> = candidates
@@ -1316,6 +1317,14 @@ impl PlayerManager {
                         },
                     );
                     aliased_upgrades.push(format!("{existing_id}->{}", fmt.format_id));
+                } else if let Some(existing) =
+                    map.get_mut(&(video_id.to_string(), existing_id.clone()))
+                    && !existing.upgraded
+                {
+                    // Guard against repeated 403 yt-dlp refresh loops when yt-dlp does not
+                    // return a compatible non-HLS stream for this itag (e.g. IOS 4K itag 401).
+                    existing.len_mismatch = true;
+                    skipped_len_mismatch.push(format!("{existing_id}:missing_in_ytdlp"));
                 }
             }
         }

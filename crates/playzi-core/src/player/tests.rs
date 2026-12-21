@@ -1474,3 +1474,101 @@ fn has_unupgraded_stream_for_video_skips_upgraded_and_len_mismatch_entries() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn register_stream_urls_marks_missing_ytdlp_itag_unrefreshable_and_recovers_from_cache() {
+    let tmp = std::env::temp_dir().join(format!("playzi_missing_itag_test_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = ConfigStore::load_from_root(&tmp);
+    let st = StateStore::new(cfg.snapshot().state_file.clone());
+    let mgr = PlayerManager::new(st, cfg);
+
+    let vid = "Missing401X";
+    let url = format!("https://www.youtube.com/watch?v={vid}");
+    let mk_v = |id: &str, h: u32, len: u64, c: &str| StreamFormat {
+        format_id: id.into(),
+        url: format!("https://rr1.googlevideo.com/videoplayback?itag={id}&c={c}"),
+        ext: "mp4".into(),
+        vcodec: if id == "401" { "av01.0.12M.08" } else { "avc1.640028" }.into(),
+        acodec: "none".into(),
+        width: Some(if h == 2160 { 3840 } else { 1920 }),
+        height: Some(h),
+        fps: Some(30.0),
+        tbr: Some(if h == 2160 { 15000.0 } else { 4000.0 }),
+        abr: None,
+        language: None,
+        language_name: None,
+        mime_type: Some("video/mp4".into()),
+        init_range: Some("0-740".into()),
+        index_range: Some("741-1480".into()),
+        asr: None,
+        audio_channels: None,
+        content_length: Some(len),
+        http_headers: HashMap::new(),
+    };
+    let mk_a = |c: &str| StreamFormat {
+        format_id: "140".into(),
+        url: format!("https://rr1.googlevideo.com/videoplayback?itag=140&c={c}"),
+        ext: "m4a".into(),
+        vcodec: "none".into(),
+        acodec: "mp4a.40.2".into(),
+        width: None,
+        height: None,
+        fps: None,
+        tbr: Some(128.0),
+        abr: Some(128.0),
+        language: None,
+        language_name: None,
+        mime_type: Some("audio/mp4".into()),
+        init_range: Some("0-631".into()),
+        index_range: Some("632-1090".into()),
+        asr: Some(44100),
+        audio_channels: Some(2),
+        content_length: Some(3_000_000),
+        http_headers: HashMap::new(),
+    };
+
+    let ios_401 = mk_v("401", 2160, 200_000_000, "IOS");
+    let ios_137 = mk_v("137", 1080, 50_000_000, "IOS");
+    let ios_140 = mk_a("IOS");
+    mgr.register_stream_urls(vid, &[ios_401, ios_137, ios_140], false);
+
+    let ytdlp_137 = mk_v("137", 1080, 50_000_000, "WEB_SAFARI");
+    let ytdlp_140 = mk_a("WEB_SAFARI");
+    mgr.register_stream_urls(vid, &[ytdlp_137.clone(), ytdlp_140.clone()], true);
+
+    let e137 = mgr.resolve_yt_stream_entry(vid, "137").unwrap();
+    assert!(e137.upgraded);
+    assert!(!e137.len_mismatch);
+    let e140 = mgr.resolve_yt_stream_entry(vid, "140").unwrap();
+    assert!(e140.upgraded);
+    assert!(!e140.len_mismatch);
+
+    let e401 = mgr.resolve_yt_stream_entry(vid, "401").unwrap();
+    assert!(e401.len_mismatch);
+    assert!(!e401.can_refresh_on_403());
+    assert!(mgr.has_len_mismatch_for_video(vid));
+    assert!(!mgr.has_unupgraded_stream_for_video(vid));
+
+    mgr.put_cached_raw(
+        format!("yt:{vid}"),
+        CachedRawVideo {
+            item: json!({ "id": vid, "title": "Test 4K", "url": url }),
+            duration: 210.0,
+            formats: vec![ytdlp_137, ytdlp_140],
+            direct_url: None,
+            loudness_db: None,
+            expires_at: None,
+            cached_at: Instant::now(),
+            from_ytdlp: true,
+        },
+    );
+
+    let recovered = mgr.resolve_raw_video(&url, true, false).await.unwrap();
+    assert!(recovered.from_ytdlp);
+    assert!(mgr.resolve_yt_stream_entry(vid, "401").is_none());
+    assert!(!mgr.has_len_mismatch_for_video(vid));
+    assert!(mgr.resolve_yt_stream_entry(vid, "137").unwrap().upgraded);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

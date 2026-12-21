@@ -492,6 +492,7 @@ pub fn run() {
                     )
                     .await;
 
+                    let mut unrecoverable_403 = false;
                     if let Ok(ref proxied) = proxied_res
                         && matches!(proxied.status, 403 | 410)
                     {
@@ -542,6 +543,7 @@ pub fn run() {
                                     }
                                     Some(latest_entry) => {
                                         effective_entry = latest_entry;
+                                        unrecoverable_403 = true;
                                         player.log_web_player(
                                             "proxy",
                                             "yt_stream_403_no_new_url",
@@ -549,6 +551,7 @@ pub fn run() {
                                         );
                                     }
                                     None => {
+                                        unrecoverable_403 = true;
                                         player.log_web_player(
                                             "proxy",
                                             "yt_stream_403_no_new_url",
@@ -626,7 +629,7 @@ pub fn run() {
                                     ),
                                 );
                                 if matches!(proxied.status, 403 | 410)
-                                    && effective_entry.len_mismatch
+                                    && (effective_entry.len_mismatch || unrecoverable_403)
                                 {
                                     let _ = app_handle.emit(
                                         "playzi://stream-len-mismatch",
