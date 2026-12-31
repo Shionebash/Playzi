@@ -152,7 +152,9 @@ export function syncLyricsTime(currentTime) {
       next.classList.add("is-active");
       if (Date.now() > _lyrics.userScrolledUntil) {
         try {
-          next.scrollIntoView({ block: "center", behavior: "smooth" });
+          const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+            || document.body.matches(".no-animations, .perf-lite");
+          next.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
         } catch (_) {}
       }
     }

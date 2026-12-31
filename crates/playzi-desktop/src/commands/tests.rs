@@ -54,6 +54,10 @@ async fn desktop_api_router_handles_bootstrap_config_collections_and_playlists()
         Some(json!({"generation":1,"action":"frame","back":false})), None).await.is_err());
     assert!(boot.get("config").is_some());
     assert!(boot.get("downloads").is_some());
+    assert!(boot["companion"]["live2dRuntimeReady"].is_boolean());
+    assert!(boot["companion"]["activePack"].is_object());
+    assert_eq!(boot["companion"]["settings"]["assistant"]["llm"]["apiKey"], "");
+    assert!(boot["companion"]["settings"]["assistant"]["llm"]["hasApiKey"].is_boolean());
 
     let updated_cfg = dispatch_api_request(
         &runtime,
@@ -118,6 +122,19 @@ async fn desktop_api_router_handles_bootstrap_config_collections_and_playlists()
         .await
         .unwrap();
     assert_eq!(pls["items"][0]["items"].as_array().unwrap().len(), 1);
+
+    let batch = dispatch_api_request(
+        &runtime, "POST", "/api/playlists",
+        Some(json!({"name":"En cadena","items":[{"url":"a"},{"url":"b"},{"url":"a"}]})), None,
+    ).await.unwrap();
+    assert_eq!(batch["items"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["items"][1]["url"], "b");
+    assert!(dispatch_api_request(
+        &runtime, "POST", "/api/playlists",
+        Some(json!({"name":"Inválida","items":[{"url":"a"},{}]})), None,
+    ).await.is_err());
+    let after = dispatch_api_request(&runtime, "GET", "/api/playlists", None, None).await.unwrap();
+    assert_eq!(after["items"].as_array().unwrap().len(), pls["items"].as_array().unwrap().len() + 1);
 
     let summary = dispatch_api_request(&runtime, "GET", "/api/state/summary", None, None)
         .await
@@ -644,7 +661,9 @@ async fn companion_v2_packs_settings_and_placement_roundtrip() {
         Some(json!({
             "reducedMotion": true,
             "maxFps": 15,
-            "reactionCooldownMs": 2500
+            "dj": {"mode":"dj","noShorts":true,"aliases":{"Willyrex":"TheWillyrex"}},
+            "reactionCooldownMs": 2500,
+            "hubKeepAliveMinutes": 15
         })),
         None,
     )
@@ -674,6 +693,10 @@ async fn companion_v2_packs_settings_and_placement_roundtrip() {
     assert_eq!(state2["settings"]["reducedMotion"], true);
     assert_eq!(state2["settings"]["maxFps"], 15);
     assert_eq!(state2["settings"]["reactionCooldownMs"], 2500);
+    assert_eq!(state2["settings"]["hubKeepAliveMinutes"], 15);
+    assert_eq!(state2["settings"]["dj"]["mode"], "dj");
+    assert_eq!(state2["settings"]["dj"]["noShorts"], true);
+    assert_eq!(state2["settings"]["dj"]["aliases"]["willyrex"], "TheWillyrex");
     assert_eq!(state2["settings"]["lastMonitorId"], "DISPLAY-2");
     assert_eq!(state2["packs"].as_array().unwrap().len(), 2);
 
@@ -704,6 +727,92 @@ async fn companion_v2_packs_settings_and_placement_roundtrip() {
     assert_eq!(deleted["ok"], true);
     assert_eq!(deleted["state"]["settings"]["activePackId"], "default");
     assert_eq!(deleted["state"]["packs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn companion_assistant_settings_redacts_preserves_and_clears_api_keys() {
+    let dir = TempDir::new().unwrap();
+    let rt = AppRuntime::initialize(dir.path().to_path_buf()).unwrap();
+
+    // Save LLM & TTS config with secret API keys.
+    let saved = dispatch_api_request(
+        &rt,
+        "POST",
+        "/api/companion/settings",
+        Some(json!({
+            "assistant": {
+                "llm": {
+                    "enabled": true,
+                    "provider": "openai",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "apiKey": "sk-llm-secret",
+                    "model": "gpt-4o-mini"
+                },
+                "tts": {
+                    "mode": "openai_compatible",
+                    "baseUrl": "http://localhost:8880/v1",
+                    "apiKey": "sk-tts-secret",
+                    "model": "kokoro",
+                    "voice": "ef_dora",
+                    "speed": 1.1
+                }
+            }
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(saved["settings"]["assistant"]["llm"]["enabled"], true);
+    assert_eq!(saved["settings"]["assistant"]["llm"]["hasApiKey"], true);
+    assert_eq!(saved["settings"]["assistant"]["llm"]["apiKey"], "");
+    assert_eq!(saved["settings"]["assistant"]["tts"]["mode"], "openai_compatible");
+    assert_eq!(saved["settings"]["assistant"]["tts"]["hasApiKey"], true);
+    assert_eq!(saved["settings"]["assistant"]["tts"]["apiKey"], "");
+
+    // Partial update with empty apiKey must preserve existing keys.
+    let updated = dispatch_api_request(
+        &rt,
+        "POST",
+        "/api/companion/settings",
+        Some(json!({
+            "assistant": {
+                "llm": { "apiKey": "", "model": "gpt-4.1-mini" },
+                "tts": { "apiKey": "", "voice": "em_alex" }
+            }
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["settings"]["assistant"]["llm"]["hasApiKey"], true);
+    assert_eq!(updated["settings"]["assistant"]["llm"]["model"], "gpt-4.1-mini");
+    assert_eq!(updated["settings"]["assistant"]["tts"]["hasApiKey"], true);
+    assert_eq!(updated["settings"]["assistant"]["tts"]["voice"], "em_alex");
+
+    // Verify GET /api/companion/state also redacts keys.
+    let fetched = dispatch_api_request(&rt, "GET", "/api/companion/state", None, None)
+        .await
+        .unwrap();
+    assert_eq!(fetched["settings"]["assistant"]["llm"]["apiKey"], "");
+    assert_eq!(fetched["settings"]["assistant"]["llm"]["hasApiKey"], true);
+
+    // Clear LLM key explicitly.
+    let cleared = dispatch_api_request(
+        &rt,
+        "POST",
+        "/api/companion/settings",
+        Some(json!({
+            "assistant": {
+                "llm": { "clearApiKey": true }
+            }
+        })),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["settings"]["assistant"]["llm"]["hasApiKey"], false);
+    assert_eq!(cleared["settings"]["assistant"]["tts"]["hasApiKey"], true);
 }
 
 #[tokio::test]

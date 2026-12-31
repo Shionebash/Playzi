@@ -42,15 +42,22 @@ function _syncSleepTimerButtons() {
 }
 
 function _pauseActiveMedia() {
-  const audio = _getAudioEl();
-  if (audio && !audio.paused) {
-    try { audio.pause(); } catch (_) {}
+  if (state.player.libmpvActive) {
+    void import("./libmpv_bridge.js").then((m) => m.libmpvControl({ action: "setPause", paused: true })).catch(() => {});
   }
   if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
     try { state.player.audioVjs.pause(); } catch (_) {}
   }
+  const audio = _getAudioEl();
+  if (audio && !audio.paused) {
+    try { audio.pause(); } catch (_) {}
+  }
   if (state.player.vjs && !state.player.vjs.isDisposed()) {
     try { state.player.vjs.pause(); } catch (_) {}
+  }
+  const webVideo = typeof document !== "undefined" ? document.getElementById?.("webPlayerVideo") : null;
+  if (webVideo && !webVideo.paused) {
+    try { webVideo.pause?.(); } catch (_) {}
   }
 }
 
@@ -58,7 +65,7 @@ async function _fadeOutAndPause() {
   if (_sleep.fading) return;
   _sleep.fading = true;
   try {
-    const useMusic = state.player.sourceContext === "music" || state.player.audioOnly;
+    const useMusic = Boolean(state.player.audioOnly);
     const mediaEl = useMusic ? _getAudioEl() : _getVideoMediaEl(state.player.vjs);
     const graph = mediaEl ? _mediaAudioGraphs.get(mediaEl) : null;
     if (graph && graph.ctx.state === "running") {
@@ -131,12 +138,13 @@ export function consumeSleepTimerEndOfTrack() {
 export function openSleepTimerModal() {
   const root = $("#modalRoot");
   if (!root) return;
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const active = isSleepTimerActive();
   const badge = getSleepTimerBadgeText();
   root.innerHTML = `
     <div class="modal-backdrop" id="sleepTimerModal">
-      <div class="modal" style="max-width:420px">
-        <h3>Temporizador de apagado</h3>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="sleepTimerModalTitle" style="max-width:420px">
+        <h3 id="sleepTimerModalTitle">Temporizador de apagado</h3>
         <div class="meta" style="margin-bottom:14px">
           ${active ? `Activo: <strong>${badge}</strong>` : "Pausa automáticamente la reproducción tras el tiempo elegido."}
         </div>
@@ -149,7 +157,7 @@ export function openSleepTimerModal() {
           <button class="btn btn-ghost" type="button" data-sleep-eot="1">Fin de pista</button>
         </div>
         <form id="sleepCustomForm" style="display:flex;gap:8px;margin-top:12px">
-          <input class="form-input" name="minutes" type="number" min="1" max="480" placeholder="Minutos personalizados..." style="flex:1">
+          <input class="form-input" id="sleepCustomMinutes" name="minutes" type="number" min="1" max="480" placeholder="Minutos personalizados..." aria-label="Minutos personalizados" style="flex:1">
           <button class="btn btn-primary" type="submit">Activar</button>
         </form>
         <div class="modal-actions" style="margin-top:16px">
@@ -159,9 +167,57 @@ export function openSleepTimerModal() {
       </div>
     </div>`;
 
-  const close = () => { root.innerHTML = ""; };
+  const backdrop = $("#sleepTimerModal");
+  const dialog = backdrop?.querySelector(".modal");
+  let closing = false;
+  const getFocusable = () => Array.from(dialog?.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  ) || []).filter((el) => el.offsetParent !== null);
+
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      close();
+      return;
+    }
+    if (ev.key === "Tab" && dialog) {
+      const focusable = getFocusable();
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  };
+  document.addEventListener("keydown", onKeyDown, true);
+
+  const close = () => {
+    if (closing) return;
+    closing = true;
+    document.removeEventListener("keydown", onKeyDown, true);
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+      || document.body.classList.contains("no-animations");
+    const finish = () => {
+      if (root.querySelector("#sleepTimerModal") === backdrop) {
+        root.innerHTML = "";
+      }
+      prevFocus?.focus?.();
+    };
+    if (!backdrop || reduced) {
+      finish();
+    } else {
+      backdrop.classList.add("is-closing");
+      setTimeout(finish, 130);
+    }
+  };
   $("#sleepCloseBtn").onclick = close;
-  $("#sleepTimerModal").onclick = (ev) => { if (ev.target.id === "sleepTimerModal") close(); };
+  if (backdrop) backdrop.onclick = (ev) => { if (ev.target.id === "sleepTimerModal") close(); };
   if ($("#sleepCancelBtn")) {
     $("#sleepCancelBtn").onclick = () => { cancelSleepTimer(); close(); };
   }
@@ -182,4 +238,5 @@ export function openSleepTimerModal() {
     setSleepTimerMinutes(val);
     close();
   };
+  getFocusable()[0]?.focus?.();
 }

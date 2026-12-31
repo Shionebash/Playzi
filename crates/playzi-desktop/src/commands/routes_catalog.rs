@@ -37,7 +37,13 @@ pub(super) async fn dispatch_catalog_routes(
             let q = query.get("q").map(String::as_str).unwrap_or("");
             let scope = query.get("scope").map(String::as_str).unwrap_or("youtube");
             let filter = query.get("search_filter").map(String::as_str);
-            let default_limit = runtime.config.snapshot().ytdlp_search_limit;
+            let recency = query.get("recency").map(String::as_str);
+            let continuation = query
+                .get("continuation")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let cfg_snap = runtime.config.snapshot();
+            let default_limit = cfg_snap.ytdlp_search_limit;
             let limit = query
                 .get("limit")
                 .and_then(|v| v.parse::<usize>().ok())
@@ -46,25 +52,51 @@ pub(super) async fn dispatch_catalog_routes(
 
             let needs_more = |batch: &[playzi_core::youtube::MediaItem]| {
                 let result = apply(json!(batch));
-                result["hidden_count"] != 0 && result["items"].as_array().unwrap().len() < limit
+                result["hidden_count"].as_u64().unwrap_or(0) > 0
+                    && result["items"].as_array().is_some_and(|a| a.len() < limit)
             };
-            let items = if scope.eq_ignore_ascii_case("music")
+            let (items, next_continuation) = if scope.eq_ignore_ascii_case("music")
                 || scope.eq_ignore_ascii_case("ytmusic")
             {
                 let ytm = runtime.build_ytmusic_client().map_err(|e| e.to_string())?;
-                ytm.search_candidates(q, filter, limit, needs_more)
+                let items = ytm
+                    .search_candidates(q, filter, limit, needs_more)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (items, None)
             } else {
-                runtime
+                let configured = if cfg_snap.cookies_file.trim().is_empty() {
+                    None
+                } else {
+                    Some(cfg_snap.cookies_file.as_str())
+                };
+                let jar = runtime.cookie_store().load_jar(configured).ok();
+                let auth_user = runtime
+                    .state
+                    .read()
+                    .map(|s| s.music_auth_user)
+                    .unwrap_or(0);
+                let page = runtime
                     .youtube
-                    .search_candidates(q, limit, needs_more)
+                    .search_page_with_options(
+                        q,
+                        limit,
+                        recency,
+                        continuation,
+                        jar.as_ref(),
+                        auth_user,
+                        needs_more,
+                    )
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                (page.items, page.next_continuation)
             };
             let mut result = apply(json!(items));
             if query.get("include_candidates").is_some_and(|s| s == "true") {
                 result["candidates"] = json!(items);
+            }
+            if let Some(tok) = next_continuation {
+                result["nextContinuation"] = json!(tok);
             }
             Ok(result)
         }
@@ -385,6 +417,8 @@ pub(super) async fn dispatch_catalog_routes(
                         members_only: false,
                         result_type: Some("album".into()),
                         watched_percent: None,
+                        published_time_text: None,
+                        description_snippet: None,
                     });
                 }
                 let followed_id = runtime

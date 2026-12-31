@@ -233,7 +233,10 @@ pub(super) async fn dispatch_phase4_routes(
         }
         ("POST", "/api/music/local-radio/reset") => {
             let db = runtime.state.db().map_err(|e| e.to_string())?;
-            reset_inferred_preferences(
+            let reset = if body.get("keepFeedback").and_then(Value::as_bool) == Some(true) {
+                playzi_core::recommendations::reset_listening_signals
+            } else { reset_inferred_preferences };
+            reset(
                 &db,
                 DEFAULT_PROFILE_ID,
                 chrono::Local::now().naive_local(),

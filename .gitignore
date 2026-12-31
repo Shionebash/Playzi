@@ -21,3 +21,4 @@ __pycache__/
 *.pyo
 target/
 crates/playzi-desktop/dist/
+live2dcubismcore*.js

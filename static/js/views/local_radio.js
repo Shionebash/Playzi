@@ -1,8 +1,9 @@
 import { api } from "../api.js";
+import { PLAYER_ICONS } from "../icons.js";
 import { openWatchQueue } from "../player/engine.js";
-import { notifyMascotSessionEvent } from "../player/mascot.js";
+import { notifyMascotSessionEvent } from "../companion/mascot.js";
 import { state } from "../state.js";
-import { escapeHtml, thumbSrc, toast } from "../utils.js";
+import { _formatTime, escapeHtml, thumbSrc, toast } from "../utils.js";
 
 let _radioData = null;
 let _radioError = "";
@@ -12,6 +13,9 @@ let _expandedPanel = null; // null | "radio" | "rediscovery"
 
 function _toQueueEntry(item) {
   const videoId = String(item?.videoId || "").trim();
+  const durSecs = Number(item?.durationSecs || item?.duration || 0);
+  const hasDur = Number.isFinite(durSecs) && durSecs > 0;
+  const rawText = String(item?.durationText || "").trim();
   return {
     id: videoId || String(item?.itemKey || ""),
     videoId,
@@ -19,7 +23,9 @@ function _toQueueEntry(item) {
     channel: String(item?.channel || ""),
     url: String(item?.url || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : "")),
     thumbnail: String(item?.thumbUrl || ""),
-    durationSecs: Number(item?.durationSecs || 0),
+    duration: hasDur ? Math.round(durSecs) : null,
+    durationSecs: hasDur ? durSecs : 0,
+    durationText: (rawText && rawText !== "--:--") ? rawText : (hasDur ? _formatTime(durSecs) : ""),
     source: "music",
   };
 }
@@ -40,14 +46,14 @@ function _renderRadioRow(item, index) {
   const artistKey = escapeHtml(item.artistKey || "");
   return `
     <li class="local-radio-row" data-item-key="${itemKey}">
-      ${thumb ? `<img class="local-radio-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy" data-hide-on-error="1">` : `<div class="local-radio-thumb local-radio-thumb--fallback" aria-hidden="true">♪</div>`}
+      ${thumb ? `<img class="local-radio-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy" data-hide-on-error="1">` : `<div class="local-radio-thumb local-radio-thumb--fallback" aria-hidden="true">${PLAYER_ICONS.lyrics(16)}</div>`}
       <div class="local-radio-info">
         <div class="local-radio-title">${escapeHtml(item.title || "Sin título")}</div>
         <div class="local-radio-channel">${escapeHtml(item.channel || "Desconocido")}</div>
         ${item.reason ? `<div class="local-radio-reason">${escapeHtml(item.reason)}</div>` : ""}
       </div>
       <div class="local-radio-actions">
-        <button class="btn btn-primary btn-sm" type="button" data-radio="play" data-index="${index}">▶ Reproducir</button>
+        <button class="btn btn-primary btn-sm btn-with-ico" type="button" data-radio="play" data-index="${index}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
         <button class="btn btn-ghost btn-sm" type="button" data-radio="more" data-item-key="${itemKey}" data-artist-key="${artistKey}" aria-pressed="${feedback === "more"}">Más como esta</button>
         <button class="btn btn-ghost btn-sm" type="button" data-radio="less" data-item-key="${itemKey}" data-artist-key="${artistKey}" aria-pressed="${feedback === "less"}">Menos como esta</button>
         <button class="btn btn-ghost btn-sm" type="button" data-radio="exclude" data-item-key="${itemKey}" data-artist-key="${artistKey}">Excluir</button>
@@ -60,14 +66,14 @@ function _renderRediscoveryRow(item, index) {
   const thumb = item.thumbUrl ? thumbSrc(item.thumbUrl) : "";
   return `
     <li class="local-radio-row" data-item-key="${escapeHtml(item.itemKey || "")}">
-      ${thumb ? `<img class="local-radio-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy" data-hide-on-error="1">` : `<div class="local-radio-thumb local-radio-thumb--fallback" aria-hidden="true">♪</div>`}
+      ${thumb ? `<img class="local-radio-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy" data-hide-on-error="1">` : `<div class="local-radio-thumb local-radio-thumb--fallback" aria-hidden="true">${PLAYER_ICONS.lyrics(16)}</div>`}
       <div class="local-radio-info">
         <div class="local-radio-title">${escapeHtml(item.title || "Sin título")}</div>
         <div class="local-radio-channel">${escapeHtml(item.channel || "Desconocido")}</div>
         ${item.reason ? `<div class="local-radio-reason">${escapeHtml(item.reason)}</div>` : ""}
       </div>
       <div class="local-radio-actions">
-        <button class="btn btn-primary btn-sm" type="button" data-radio="play-rediscovery" data-index="${index}">▶ Reproducir</button>
+        <button class="btn btn-primary btn-sm btn-with-ico" type="button" data-radio="play-rediscovery" data-index="${index}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
       </div>
     </li>
   `;
@@ -84,7 +90,7 @@ function _collageHtml(items) {
     if (thumbs.length >= 4) break;
   }
   if (!thumbs.length) {
-    return `<div class="smart-playlist-collage smart-playlist-collage--empty" aria-hidden="true">♪</div>`;
+    return `<div class="smart-playlist-collage smart-playlist-collage--empty" aria-hidden="true">${PLAYER_ICONS.musicNote(26)}</div>`;
   }
   return `<div class="smart-playlist-collage" aria-hidden="true">${thumbs.map((src) => `<img src="${escapeHtml(src)}" alt="" loading="lazy" data-hide-on-error="1">`).join("")}</div>`;
 }
@@ -115,7 +121,7 @@ export function localRadioSectionHtml() {
           <h2 class="smart-playlist-title">${escapeHtml(title)}</h2>
           <p class="smart-playlist-sub">${escapeHtml(radioSubtitle)}</p>
           <div class="smart-playlist-actions">
-            <button class="btn btn-primary btn-sm" type="button" data-radio="play-all"${items.length ? "" : " disabled"}>▶ Reproducir</button>
+            <button class="btn btn-primary btn-sm btn-with-ico" type="button" data-radio="play-all"${items.length ? "" : " disabled"}>${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
             <button class="btn btn-subtle btn-sm" type="button" data-radio="open-radio" aria-expanded="${radioOpen}">${radioOpen ? "Ocultar" : "Ver pistas"}</button>
           </div>
         </div>
@@ -128,7 +134,7 @@ export function localRadioSectionHtml() {
             <h2 class="smart-playlist-title">Redescubrimiento semanal</h2>
             <p class="smart-playlist-sub">${escapeHtml(`${rediscoveryItems.length} pistas para redescubrir`)}</p>
             <div class="smart-playlist-actions">
-              <button class="btn btn-primary btn-sm" type="button" data-radio="play-rediscovery-all"${rediscoveryItems.length ? "" : " disabled"}>▶ Reproducir</button>
+              <button class="btn btn-primary btn-sm btn-with-ico" type="button" data-radio="play-rediscovery-all"${rediscoveryItems.length ? "" : " disabled"}>${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
               <button class="btn btn-subtle btn-sm" type="button" data-radio="open-rediscovery" aria-expanded="${rediscoveryOpen}">${rediscoveryOpen ? "Ocultar" : "Ver pistas"}</button>
             </div>
           </div>
@@ -177,6 +183,14 @@ export function localRadioSectionHtml() {
   `;
 }
 
+export function acceptDjRadioUpdate(payload) {
+  _radioRevision++;
+  _radioLoading = false;
+  _radioError = "";
+  _radioData = payload;
+  _paintRoot();
+}
+
 export async function refreshLocalRadio() {
   const rev = ++_radioRevision;
   _radioLoading = true;
@@ -197,6 +211,30 @@ export async function refreshLocalRadio() {
       _paintRoot();
     }
   }
+}
+
+export async function playLocalRadioNow() {
+  if (!_radioData || !Array.isArray(_radioData.items) || !_radioData.items.length) {
+    await refreshLocalRadio();
+  }
+  const entries = (_radioData?.items || []).map(_toQueueEntry);
+  if (!entries.length) {
+    return { ok: false, count: 0, firstTrack: null };
+  }
+  await openWatchQueue(entries, 0, "music");
+  return { ok: true, count: entries.length, firstTrack: entries[0] };
+}
+
+export async function playRediscoveryNow() {
+  if (!_radioData || !Array.isArray(_radioData.rediscovery?.items)) {
+    await refreshLocalRadio();
+  }
+  const entries = (_radioData?.rediscovery?.items || []).map(_toQueueEntry);
+  if (!entries.length) {
+    return { ok: false, count: 0, firstTrack: null };
+  }
+  await openWatchQueue(entries, 0, "music");
+  return { ok: true, count: entries.length, firstTrack: entries[0] };
 }
 
 async function _handleRadioAction(button) {

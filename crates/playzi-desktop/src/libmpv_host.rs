@@ -934,7 +934,7 @@ fn run_event_pump(
                     let autonomous = !crate::session_controller::is_main_webview_alive(&app);
                     let mut event = json!(payload);
                     event["autonomous"] = json!(autonomous);
-                    let _ = app.emit("libmpv-state", &event);
+                    let _ = app.emit_to("main", "libmpv-state", &event);
                     if autonomous {
                         crate::session_controller::handle_background_state(&app, &payload);
                     }
@@ -943,14 +943,14 @@ fn run_event_pump(
             }
             LibmpvEvent::FileLoaded | LibmpvEvent::PlaybackRestart => {
                 let payload = build_state_payload(&engine, audio_only, false, None);
-                let _ = app.emit("libmpv-state", &payload);
+                let _ = app.emit_to("main", "libmpv-state", &payload);
                 crate::session_controller::handle_libmpv_state_side_effects(&app, &payload);
                 last_emit = Instant::now();
             }
             LibmpvEvent::StartFile | LibmpvEvent::None | LibmpvEvent::Other(_) => {
                 if last_emit.elapsed() >= Duration::from_millis(250) {
                     let payload = build_state_payload(&engine, audio_only, false, None);
-                    let _ = app.emit("libmpv-state", &payload);
+                    let _ = app.emit_to("main", "libmpv-state", &payload);
                     crate::session_controller::handle_libmpv_state_side_effects(&app, &payload);
                     last_emit = Instant::now();
                 }

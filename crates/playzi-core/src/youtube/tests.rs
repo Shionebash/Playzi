@@ -539,4 +539,128 @@ mod subscription_tests {
         assert_eq!(guide_parsed[0].name, "Dot CSV");
         assert_eq!(guide_parsed[0].handle, "@dotcsv");
     }
+
+    #[test]
+    fn parses_vtt_cues_selects_track_and_slices_window() {
+        let vtt = "WEBVTT\n\n\
+00:00:10.000 --> 00:00:14.000\n<c>Hola</c> &amp; bienvenidos\n\n\
+00:00:14.000 --> 00:00:18.000\nHola &amp; bienvenidos\n\n\
+00:01:00.000 --> 00:01:05.000\nMomento principal del video\n\n\
+00:03:00.000 --> 00:03:05.000\nFinal lejano\n";
+        let cues = parse_vtt_cues(vtt);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "Hola & bienvenidos");
+        assert_eq!(cues[1].text, "Momento principal del video");
+
+        let window = slice_caption_window(&cues, 55.0, 45.0, 600);
+        assert!(window.contains("Hola & bienvenidos"));
+        assert!(window.contains("Momento principal del video"));
+        assert!(!window.contains("Final lejano"));
+
+        let capped = slice_caption_window(&cues, 55.0, 45.0, 28);
+        assert!(capped.chars().count() <= 28);
+
+        let tracks = vec![
+            CaptionTrack {
+                base_url: "https://www.youtube.com/api/timedtext?v=1&lang=en".into(),
+                language_code: "en".into(),
+                name: "English".into(),
+                is_auto: false,
+                is_translatable: true,
+            },
+            CaptionTrack {
+                base_url: "https://www.youtube.com/api/timedtext?v=1&lang=es".into(),
+                language_code: "es".into(),
+                name: "Spanish (auto)".into(),
+                is_auto: true,
+                is_translatable: true,
+            },
+            CaptionTrack {
+                base_url: "https://www.youtube.com/api/timedtext?v=1&lang=es-419".into(),
+                language_code: "es-419".into(),
+                name: "Spanish".into(),
+                is_auto: false,
+                is_translatable: true,
+            },
+        ];
+        let best = select_best_caption_track(&tracks, Some("es")).expect("track");
+        assert_eq!(best.language_code, "es-419");
+        assert!(!best.is_auto);
+
+        let fallback = select_best_caption_track(&tracks, Some("fr")).expect("fallback");
+        assert_eq!(fallback.language_code, "es-419");
+    }
+
+    #[test]
+    fn extracts_search_recency_metadata_and_maps_params() {
+        assert_eq!(search_recency_params(Some("today")), Some("EgIIAg=="));
+        assert_eq!(search_recency_params(Some("week")), Some("EgIIAw=="));
+        assert_eq!(search_recency_params(Some("month")), Some("EgIIBA=="));
+        assert_eq!(search_recency_params(Some("recent")), Some("CAI="));
+        assert_eq!(search_recency_params(Some("invalid")), None);
+        assert_eq!(search_recency_params(None), None);
+
+        let feed = json!({
+            "contents": [
+                {
+                    "videoRenderer": {
+                        "videoId": "NEWSvid0001",
+                        "title": { "simpleText": "Resumen del directo de hoy" },
+                        "lengthText": { "simpleText": "28:10" },
+                        "publishedTimeText": { "simpleText": "hace 3 horas" },
+                        "detailedMetadataSnippets": [
+                            { "snippetText": { "runs": [{ "text": "Todas las noticias " }, { "text": "del stream." }] } }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let items = parse_search_items(&feed, 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].published_time_text.as_deref(), Some("hace 3 horas"));
+        assert_eq!(
+            items[0].description_snippet.as_deref(),
+            Some("Todas las noticias del stream.")
+        );
+    }
+
+    #[test]
+    fn extracts_published_time_from_lockup_view_model() {
+        let data = json!({
+            "contents": [{
+                "lockupViewModel": {
+                    "contentId": "LCKPvid0001",
+                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                    "metadata": {
+                        "lockupMetadataViewModel": {
+                            "title": { "content": "Nikke Special Stream Recap" },
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        {
+                                            "metadataParts": [
+                                                { "text": { "content": "CommanderYT" } }
+                                            ]
+                                        },
+                                        {
+                                            "metadataParts": [
+                                                { "text": { "content": "45K vistas" } },
+                                                { "text": { "content": "hace 2 días" } }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+
+        let items = parse_lockup_videos(&data);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].channel, "CommanderYT");
+        assert_eq!(items[0].published_time_text.as_deref(), Some("hace 2 días"));
+    }
 }

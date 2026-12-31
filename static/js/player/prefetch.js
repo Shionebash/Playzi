@@ -124,7 +124,7 @@ function _prefetchUpcomingItems({ allowMaturedAdded = true, playbackReady = fals
   if (count <= 0) return;
   _pruneQueueAddedTracking();
   const now = Date.now();
-  const isAudio = state.player.sourceContext === "music" || state.player.audioOnly;
+  const isAudio = Boolean(state.player.audioOnly);
   const rawQuality = windowQuality(state.config?.playbackQuality);
   const upcoming = state.player.queue.slice(state.player.index + 1, state.player.index + 1 + count);
 
@@ -219,6 +219,8 @@ const _PREFETCH_MAX_INFLIGHT = 3;
 const _PREFETCH_TTL_MS = 4 * 60 * 60 * 1000;
 
 const _PREFETCH_MAX_ENTRIES = 120;
+
+const _prefetchedUrls = new Set();
 
 const _prefetchTimestamps = new Map();
 

@@ -29,10 +29,15 @@ export async function doSearch() {
   const q = state.query.trim();
   if (!q) {
     state.results = [];
+    state.searchNextContinuation = null;
+    state.searchLoadingMore = false;
     if (state.view === "search") renderSearch();
     return;
   }
   if (state.view !== "search") setView("search");
+  state.searchNextContinuation = null;
+  state.searchLoadingMore = false;
+  state.searchPageLimit = searchLimitForScope(state.searchScope);
   const isLocalScope = state.searchScope === "local" || state.searchScope === "playlists";
   if (!isLocalScope) renderSearch(true);
   try {
@@ -49,19 +54,52 @@ export async function doSearch() {
     const scope = state.searchScope === "all" ? "" : `&scope=${encodeURIComponent(state.searchScope)}`;
     const filter = (state.searchScope === "music" && state.musicSearchFilter)
       ? `&search_filter=${encodeURIComponent(state.musicSearchFilter)}` : "";
-    const limit = `&limit=${encodeURIComponent(searchLimitForScope(state.searchScope))}`;
+    const limit = `&limit=${encodeURIComponent(state.searchPageLimit)}`;
     const data = await api.get(`/api/search?q=${encodeURIComponent(q)}${scope}${filter}${limit}&include_candidates=true`);
     state.results = data.candidates || data.items || [];
+    state.searchNextContinuation = data.nextContinuation || null;
   } catch (err) {
     toast(err.message);
     state.results = [];
+    state.searchNextContinuation = null;
   }
   renderSearch();
 }
 
+export async function loadMoreSearchResults() {
+  const tok = state.searchNextContinuation;
+  if (!tok || state.searchLoadingMore || state.offlineMode) return;
+  if (state.searchScope === "local" || state.searchScope === "playlists" || state.searchScope === "music") return;
+  const pageSize = searchLimitForScope(state.searchScope);
+  state.searchLoadingMore = true;
+  renderSearch();
+  try {
+    const q = state.query.trim();
+    const scope = state.searchScope === "all" ? "" : `&scope=${encodeURIComponent(state.searchScope)}`;
+    const data = await api.get(
+      `/api/search?q=${encodeURIComponent(q)}${scope}&limit=${encodeURIComponent(pageSize)}&continuation=${encodeURIComponent(tok)}&include_candidates=true`
+    );
+    const incoming = data.candidates || data.items || [];
+    const seen = new Set(state.results.map((it) => it?.id || it?.url).filter(Boolean));
+    for (const item of incoming) {
+      const key = item?.id || item?.url;
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      state.results.push(item);
+    }
+    state.searchPageLimit = Math.max(state.searchPageLimit || pageSize, state.results.length);
+    state.searchNextContinuation = data.nextContinuation || null;
+  } catch (err) {
+    toast(err.message || "No se pudieron cargar más resultados.");
+  } finally {
+    state.searchLoadingMore = false;
+    renderSearch();
+  }
+}
+
 function searchLimitForScope(scope) {
   const configured = Number(state.config?.searchLimit || 0);
-  if (scope === "youtube") return configured || 12;
+  if (scope === "youtube") return configured || 24;
   if (scope === "music") return Math.max(DEFAULT_MUSIC_SEARCH_LIMIT, configured || 0);
   return Math.max(DEFAULT_MUSIC_SEARCH_LIMIT, configured || 0);
 }
@@ -106,12 +144,12 @@ function _resumeSessionCardHtml(saved) {
   const queueBadge = pendingCount > 0
     ? `<span class="home-resume-badge">+${pendingCount} en cola</span>`
     : "";
-  const modeBadge = saved.audioOnly || saved.sourceContext === "music"
+  const modeBadge = (typeof saved.audioOnly === "boolean" ? saved.audioOnly : saved.sourceContext === "music")
     ? `<span class="home-resume-badge">Audio</span>`
     : `<span class="home-resume-badge">Video</span>`;
   const thumb = cur.thumbnail
     ? `<img class="home-resume-thumb" src="${escapeHtml(thumbSrc(cur.thumbnail))}" alt="" loading="lazy" referrerpolicy="no-referrer">`
-    : `<div class="home-resume-thumb home-resume-thumb--empty">▶</div>`;
+    : `<div class="home-resume-thumb home-resume-thumb--empty">${PLAYER_ICONS.play(18)}</div>`;
   return `
     <section class="home-resume-card" aria-label="Continuar donde lo dejaste">
       ${thumb}
@@ -161,45 +199,38 @@ export function continueCard(item) {
 }
 
 export async function renderHome() {
-  const recent = dedupeHistoryItems(state.history.filter(isPlayableHistoryItem)).slice(0, 4);
-  const musicItems = _uniqueByUrl([...(state.musicLibrary?.liked || []), ...state.musicRecommendations]);
-  const videoItems = _uniqueByUrl([...state.recommendations, ...state.feed]);
-  const page = await visibleItems("home", [...musicItems, ...videoItems]);
-  if (!page) return;
-  const visible = new Set(page.items);
-  const allMusic = musicItems.filter(item => visible.has(item));
-  const allVideos = videoItems.filter(item => visible.has(item));
-  const musicLimit = state.homeExpanded.music ? allMusic.length : 8;
-  const videosLimit = state.homeExpanded.videos ? allVideos.length : 8;
-  const music = allMusic.slice(0, musicLimit);
-  const videos = allVideos.slice(0, videosLimit);
+  const recentRaw = dedupeHistoryItems(state.history.filter(isPlayableHistoryItem)).slice(0, 6);
+  let recent = recentRaw;
+  if (recentRaw.length > 0) {
+    const filtered = await visibleItems("home", recentRaw);
+    if (!filtered) return;
+    recent = filtered.items;
+  }
   const imported = state.playlists.filter((pl) => pl.externalUrl || pl.importMode !== "local").slice(0, 6);
-  const musicMoreBtn = allMusic.length > 8
-    ? `<button class="btn btn-ghost btn-sm" type="button" data-home-expand="music">${state.homeExpanded.music ? "Mostrar menos" : `Mostrar más (${allMusic.length})`}</button>`
-    : "";
-  const videosMoreBtn = allVideos.length > 8
-    ? `<button class="btn btn-ghost btn-sm" type="button" data-home-expand="videos">${state.homeExpanded.videos ? "Mostrar menos" : `Mostrar más (${allVideos.length})`}</button>`
-    : "";
+  const localRecent = state.library.slice(0, 8);
+  const hasAnyContent = Boolean(state.persistedSession?.current || recent.length || imported.length || localRecent.length);
   $("#view-home").innerHTML = `
-    <div class="home-hero">
-      <div>
-        <span class="section-title">Playzi</span>
-        <h1>YouTube + YouTube Music</h1>
-        <p>Un inicio para seguir viendo, escuchar música, importar playlists y manejar tu biblioteca local.</p>
-      </div>
+    <div class="home-header">
+      <h1 class="section-title">Inicio</h1>
       <div class="home-actions">
-        <button class="btn btn-primary" type="button" data-view-go="search">Buscar</button>
-        <button class="btn btn-ghost" type="button" data-open-import-playlist>Importar playlist</button>
-        <button class="btn btn-ghost" type="button" id="refreshMusicLibrary">Sincronizar Music</button>
+        <button class="btn btn-subtle btn-sm" type="button" data-open-import-playlist>Importar lista</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="refreshMusicLibrary">Sincronizar</button>
       </div>
     </div>
 
     ${_resumeSessionCardHtml(state.persistedSession)}
-    ${recent.length ? homeSection("Continuar", `<div class="home-continue-grid">${recent.map(continueCard).join("")}</div>`, `<button class="btn btn-ghost btn-sm" type="button" data-view-go="history">Ver historial</button>`) : ""}
-    ${music.length ? homeSection("Música para ti", `<div class="grid">${music.map(videoCard).join("")}</div>`, musicMoreBtn) : ""}
-    ${videos.length ? homeSection("Videos y canales", `<div class="grid">${videos.map(videoCard).join("")}</div>`, videosMoreBtn) : ""}
-    ${imported.length ? homeSection("Playlists importadas", playlistGrid(imported)) : ""}
-    ${state.library.length ? homeSection("Biblioteca local", `<div class="grid">${state.library.slice(0, 8).map(libraryCard).join("")}</div>`) : ""}
+    ${recent.length ? homeSection("Seguir viendo", `<div class="home-continue-grid">${recent.map(continueCard).join("")}</div>`, `<button class="btn btn-ghost btn-sm" type="button" data-view-go="history">Ver historial</button>`) : ""}
+    ${imported.length ? homeSection("Playlists guardadas", playlistGrid(imported), `<button class="btn btn-ghost btn-sm" type="button" data-view-go="collections">Ver todas</button>`) : ""}
+    ${localRecent.length ? homeSection("Biblioteca local", `<div class="grid">${localRecent.map(libraryCard).join("")}</div>`, `<button class="btn btn-ghost btn-sm" type="button" data-view-go="library">Ver biblioteca</button>`) : ""}
+    ${!hasAnyContent ? `
+      <div class="empty">
+        <strong>Tu espacio está listo</strong>
+        <span>Explora recomendaciones en Para ti o escucha mixes y radio en Música.</span>
+        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;justify-content:center">
+          <button class="btn btn-primary btn-sm" type="button" data-view-go="recom">Ir a Para ti</button>
+          <button class="btn btn-subtle btn-sm" type="button" data-view-go="music">Ir a Música</button>
+        </div>
+      </div>` : ""}
   `;
 }
 
@@ -219,7 +250,8 @@ export async function renderSearch(loading = false) {
   const page = await visibleItems("search", loading ? [] : state.results);
   if (!page) return;
   const local = state.offlineMode || ["local","playlists"].includes(state.searchScope);
-  const visibleResults = local ? page.items : page.items.slice(0, searchLimitForScope(state.searchScope));
+  const displayLimit = Math.max(searchLimitForScope(state.searchScope), Number(state.searchPageLimit) || 0);
+  const visibleResults = local ? page.items : page.items.slice(0, displayLimit);
   root.innerHTML = `
     ${direct ? `
       <div class="url-banner">
@@ -228,12 +260,12 @@ export async function renderSearch(loading = false) {
           <div class="url-banner-title">URL de YouTube detectada</div>
           <div class="url-banner-sub">${escapeHtml(q)}</div>
         </div>
-        <button class="btn btn-primary" type="button" data-url-play>▶ Reproducir</button>
+        <button class="btn btn-primary btn-with-ico" type="button" data-url-play>${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
         <button class="btn btn-ghost" type="button" data-url-download="video">Descargar</button>
         <button class="btn btn-ghost" type="button" data-url-download="audio">Audio</button>
       </div>` : ""}
     <div class="section-hdr">
-      <span class="section-title">${q ? `Resultados para "${escapeHtml(q)}"` : "Buscar"}</span>
+      <h1 class="section-title">${q ? `Resultados para "${escapeHtml(q)}"` : "Buscar"}</h1>
       <span class="meta">${loading ? "Buscando..." : `${visibleResults.length} resultados`}</span>
     </div>
     <div class="search-scopes">
@@ -257,9 +289,22 @@ export async function renderSearch(loading = false) {
       ].map(([v, l]) => `<button class="pill ${state.musicSearchFilter === v ? "active" : ""}" type="button" data-music-filter="${v}">${l}</button>`).join("")}
     </div>` : ""}
     ${!q ? empty("Busca por texto o pega una URL", "También puedes agregar canales para mejorar tus recomendaciones locales.") : ""}
-    ${q && loading ? empty("Consultando YouTube", "yt-dlp está obteniendo metadata.") : ""}
+    ${q && loading ? `<div class="grid" aria-busy="true" aria-label="Cargando resultados">${Array.from({ length: 8 }, () => `
+      <article class="card card--skeleton">
+        <div class="thumb skeleton-box"></div>
+        <div class="card-body">
+          <div class="skeleton-line" style="width:90%"></div>
+          <div class="skeleton-line" style="width:55%"></div>
+        </div>
+      </article>`).join("")}</div>` : ""}
     ${q && !loading && visibleResults.length === 0 ? empty("Sin resultados", "Prueba otra búsqueda o revisa la URL.") : ""}
     ${visibleResults.length ? searchResultsHtml(visibleResults, direct) : ""}
+    ${!local && !loading && state.searchNextContinuation ? `
+      <div style="display:flex;justify-content:center;margin:20px 0 8px">
+        <button class="btn btn-subtle" type="button" data-search-load-more ${state.searchLoadingMore ? "disabled" : ""}>
+          ${state.searchLoadingMore ? "Cargando más..." : "Cargar más resultados"}
+        </button>
+      </div>` : ""}
   `;
 }
 
@@ -358,35 +403,34 @@ export async function renderRecom() {
 
   $("#view-recom").innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">Para ti ${state.recommendationsLastSync ? `<span class="meta" style="font-size:10px;margin-left:8px">· ${escapeHtml(state.recommendationsLastSync)}</span>` : ""}</span>
+      <h1 class="section-title">Para ti ${state.recommendationsLastSync ? `<span class="meta" style="font-size:10px;margin-left:8px">· ${escapeHtml(state.recommendationsLastSync)}</span>` : ""}</h1>
       <div style="display:flex;gap:8px;align-items:center">
-        <button class="btn btn-ghost" type="button" id="refreshAllChannels">Canales</button>
-        <button class="btn btn-primary" type="button" id="refreshRecom">Actualizar</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-view-go="channels">Ver canales</button>
       </div>
     </div>
     ${!hasCookies ? `
       <div class="url-banner" style="margin-bottom:20px">
         <strong>⚙</strong>
         <div style="min-width:0;flex:1">
-          <div class="url-banner-title">Cookies requeridas</div>
-          <div class="url-banner-sub">Ve a Configuración → selecciona tu navegador con sesión de YouTube iniciada.</div>
+          <div class="url-banner-title">Conecta tu cuenta de YouTube</div>
+          <div class="url-banner-sub">Inicia sesión con Google o elige tu navegador en Configuración para recibir recomendaciones personalizadas.</div>
         </div>
         <button class="btn btn-ghost" type="button" data-view-go="config">Configurar</button>
       </div>` : ""}
     ${hasCookies ? syncNotice("recommendations") : ""}
-    ${songsAll.length ? `
-      <div class="section-hdr" style="margin-top:4px;margin-bottom:12px">
-        <span class="section-title">Canciones para ti <span class="meta" style="font-size:11px;margin-left:6px">${songsAll.length}</span></span>
-        <button class="btn btn-ghost btn-sm" type="button" data-recom-expand="songs" ${state.recomLoadingMore.songs ? "disabled" : ""}>${songsMoreLabel}</button>
-      </div>
-      <div class="grid" style="margin-bottom:28px">${songsVisible.map(videoCard).join("")}</div>
-    ` : ""}
     ${videosAll.length ? `
       <div class="section-hdr" style="margin-top:4px;margin-bottom:12px">
         <span class="section-title">Videos para ti <span class="meta" style="font-size:11px;margin-left:6px">${videosAll.length}</span></span>
         <button class="btn btn-ghost btn-sm" type="button" data-recom-expand="videos" ${state.recomLoadingMore.videos ? "disabled" : ""}>${videosMoreLabel}</button>
       </div>
       <div class="grid" style="margin-bottom:28px">${videosVisible.map(videoCard).join("")}</div>
+    ` : ""}
+    ${songsAll.length ? `
+      <div class="section-hdr" style="margin-top:4px;margin-bottom:12px">
+        <span class="section-title">Canciones para ti <span class="meta" style="font-size:11px;margin-left:6px">${songsAll.length}</span></span>
+        <button class="btn btn-ghost btn-sm" type="button" data-recom-expand="songs" ${state.recomLoadingMore.songs ? "disabled" : ""}>${songsMoreLabel}</button>
+      </div>
+      <div class="grid" style="margin-bottom:28px">${songsVisible.map(videoCard).join("")}</div>
     ` : ""}
     ${mixesAll.length ? `
       <div class="section-hdr" style="margin-top:4px;margin-bottom:12px">
@@ -397,8 +441,8 @@ export async function renderRecom() {
     ` : ""}
     ${(!songsAll.length && !videosAll.length && !mixesAll.length)
       ? (hasCookies
-        ? empty("Sin feed cargado", "Actualiza recomendaciones o canales para llenar Para ti.")
-        : empty("Configura cookies primero", "Necesitas seleccionar el navegador con tu sesión de YouTube."))
+        ? empty("Sin feed cargado", "Pulsa Sincronizar en la barra superior para llenar Para ti.")
+        : empty("Inicia sesión para empezar", "Conecta tu cuenta de Google o navegador en Configuración."))
       : ""}
   `;
 }
@@ -419,15 +463,14 @@ export async function renderShorts() {
   const shortsAll = page.items;
   root.innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">YouTube Shorts <span class="meta" style="font-size:11px;margin-left:6px">${shortsAll.length}</span></span>
+      <h1 class="section-title">YouTube Shorts <span class="meta" style="font-size:11px;margin-left:6px">${shortsAll.length}</span></h1>
       <div style="display:flex;gap:8px;align-items:center">
-        <button class="btn btn-ghost" type="button" id="refreshAllChannels">Canales</button>
-        <button class="btn btn-primary" type="button" id="refreshRecom">Actualizar</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-view-go="channels">Ver canales</button>
       </div>
     </div>
     ${hasCookies ? syncNotice("recommendations") : ""}
     ${shortsAll.length
       ? `<div class="grid grid-shorts">${shortsAll.map(videoCard).join("")}</div>`
-      : empty("Sin Shorts cargados", "Actualiza tus recomendaciones o canales para ver YouTube Shorts aquí.")}
+      : empty("Sin Shorts cargados", "Pulsa Sincronizar en la barra superior para ver YouTube Shorts aquí.")}
   `;
 }

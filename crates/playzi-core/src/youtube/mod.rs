@@ -41,8 +41,9 @@ use self::types::*;
 
 pub use self::client::YouTubeClient;
 pub use self::details::{
-    build_timedtext_vtt_url, parse_caption_tracks, parse_chapters_from_description,
-    parse_comments_response, parse_storyboard_spec,
+    CaptionCue, build_timedtext_vtt_url, parse_caption_tracks, parse_chapters_from_description,
+    parse_comments_response, parse_storyboard_spec, parse_vtt_cues, select_best_caption_track,
+    slice_caption_window,
 };
 pub use self::parsers::{
     channel_videos_url, extract_playlist_id_from_url, extract_seed_video_from_playlist_id,
@@ -52,7 +53,7 @@ pub(crate) use self::parsers::{last_thumbnail_url, text_from_node, walk_renderer
 pub use self::types::{
     CaptionTrack, ChannelBrowseResult, CommentSortOption, CommentsPage, MediaItem,
     StoryboardSpec, SubscribedChannel, SubscriptionSyncResult, TranslationLanguage,
-    VideoChapter, VideoComment, VideoDetails,
+    VideoChapter, VideoComment, VideoDetails, YouTubeSearchPage,
 };
 
 pub fn list_channels(store: &StateStore) -> Result<Vec<Value>> {

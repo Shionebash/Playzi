@@ -37,6 +37,7 @@ png = "0.18"
 tempfile = "3"
 
 [features]
+ui-bench = []
 p7-audio = ["dep:rodio", "dep:reqwest"]
 
 [[example]]

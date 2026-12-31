@@ -37,7 +37,7 @@ if [ "$ARG" = "--check" ]; then
   fi
   if [ -f "$CARGO_LOCK" ]; then
     LOCK_BAD=$(awk -v ver="$CURRENT_VERSION" '
-      /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ || /^name = "playzi-discord-bot"$/ { pkg = $0; target = 1; next }
+      /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ || /^name = "playzi-native"$/ || /^name = "playzi-discord-bot"$/ { pkg = $0; target = 1; next }
       target && /^version = "/ {
         v = $0; gsub(/.*"|".*/, "", v)
         if (v != ver) print pkg " -> " v
@@ -117,10 +117,10 @@ if [ -f "$TAURI_CONF" ]; then
   ' "$TAURI_CONF" > "$TAURI_CONF.tmp" && mv "$TAURI_CONF.tmp" "$TAURI_CONF"
 fi
 
-# Update Cargo.lock for playzi-core, playzi-desktop, and playzi-discord-bot
+# Update Cargo.lock for playzi-core, playzi-desktop, playzi-native, and playzi-discord-bot
 if [ -f "$CARGO_LOCK" ]; then
   awk -v new_ver="$NEW_VERSION" '
-    /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ || /^name = "playzi-discord-bot"$/ { target = 1; print; next }
+    /^name = "playzi-core"$/ || /^name = "playzi-desktop"$/ || /^name = "playzi-native"$/ || /^name = "playzi-discord-bot"$/ { target = 1; print; next }
     target && /^version = "/ {
       sub(/"[0-9]+\.[0-9]+\.[0-9]+"/, "\"" new_ver "\"")
       target = 0

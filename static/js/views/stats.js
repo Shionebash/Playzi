@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { PLAYER_ICONS } from "../icons.js";
 import { $, state } from "../state.js";
 import { escapeHtml, thumbSrc, toast } from "../utils.js";
 
@@ -32,9 +33,19 @@ export async function renderStats(forceReload = false) {
   _loading = true;
   root.innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">Playzi Wrapped</span>
+      <h1 class="section-title">Playzi Wrapped</h1>
     </div>
-    <p class="meta">Calculando estadísticas locales desde SQLite...</p>
+    <div class="stats-kpi-grid" aria-busy="true" aria-label="Cargando estadísticas">
+      ${Array.from({ length: 4 }, () => `
+        <div class="stats-kpi-card">
+          <div class="skeleton-line" style="width:55%;margin-bottom:8px"></div>
+          <div class="skeleton-line" style="width:40%;height:26px"></div>
+        </div>
+      `).join("")}
+    </div>
+    <div class="config-panel" style="padding:16px;margin-bottom:18px">
+      <div class="skeleton-box" style="height:120px;border-radius:10px"></div>
+    </div>
   `;
 
   try {
@@ -48,7 +59,7 @@ export async function renderStats(forceReload = false) {
     if (state.view === "stats") {
       root.innerHTML = `
         <div class="section-hdr">
-          <span class="section-title">Playzi Wrapped</span>
+          <h1 class="section-title">Playzi Wrapped</h1>
         </div>
         <p class="meta">No se pudieron cargar las estadísticas: ${escapeHtml(err.message || String(err))}</p>
       `;
@@ -110,31 +121,31 @@ function _paintStats(root, stats) {
 
   root.innerHTML = `
     <div class="section-hdr" style="flex-wrap:wrap;gap:10px">
-      <span class="section-title">Playzi Wrapped</span>
+      <h1 class="section-title">Playzi Wrapped</h1>
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
         ${RANGES.map((r) => `
           <button type="button" class="btn ${r.id === _currentRange ? "btn-primary" : "btn-ghost"} btn-sm" data-stats-range="${r.id}">${r.label}</button>
         `).join("")}
-        <button type="button" class="btn btn-ghost btn-sm" data-stats-refresh title="Actualizar">↺</button>
+        <button type="button" class="btn btn-ghost btn-sm icon-btn" data-stats-refresh title="Actualizar estadísticas" aria-label="Actualizar estadísticas">${PLAYER_ICONS.replay(15)}</button>
       </div>
     </div>
 
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px">
-      <div class="config-panel" style="padding:14px">
+    <div class="stats-kpi-grid">
+      <div class="stats-kpi-card">
         <div class="meta">Tiempo escuchado</div>
-        <div style="font-size:24px;font-weight:800;margin-top:4px">${escapeHtml(_formatHoursMinutes(stats.totalMinutes))}</div>
+        <div class="stats-kpi-val">${escapeHtml(_formatHoursMinutes(stats.totalMinutes))}</div>
       </div>
-      <div class="config-panel" style="padding:14px">
+      <div class="stats-kpi-card">
         <div class="meta">Reproducciones</div>
-        <div style="font-size:24px;font-weight:800;margin-top:4px">${Number(stats.totalPlays || 0).toLocaleString()}</div>
+        <div class="stats-kpi-val">${Number(stats.totalPlays || 0).toLocaleString()}</div>
       </div>
-      <div class="config-panel" style="padding:14px">
+      <div class="stats-kpi-card">
         <div class="meta">Racha actual</div>
-        <div style="font-size:24px;font-weight:800;margin-top:4px">${Number(stats.streakDays || 0)} ${Number(stats.streakDays) === 1 ? "día" : "días"}</div>
+        <div class="stats-kpi-val">${Number(stats.streakDays || 0)} ${Number(stats.streakDays) === 1 ? "día" : "días"}</div>
       </div>
-      <div class="config-panel" style="padding:14px">
+      <div class="stats-kpi-card">
         <div class="meta">Artistas / Canciones</div>
-        <div style="font-size:24px;font-weight:800;margin-top:4px">${Number(stats.uniqueArtists || 0)} · ${Number(stats.uniqueTracks || 0)}</div>
+        <div class="stats-kpi-val">${Number(stats.uniqueArtists || 0)} · ${Number(stats.uniqueTracks || 0)}</div>
       </div>
     </div>
 
@@ -147,7 +158,7 @@ function _paintStats(root, stats) {
       <div class="config-panel" style="padding:16px">
         <div class="section-title" style="font-size:14px;margin-bottom:10px">Top 10 Canciones</div>
         ${topTracks.length ? topTracks.map((t, idx) => `
-          <div class="queue-item" style="cursor:${t.url ? "pointer" : "default"}" ${t.url ? `data-wrapped-play="${idx}"` : ""}>
+          <div class="queue-item" style="cursor:${t.url ? "pointer" : "default"}" ${t.url ? `data-wrapped-play="${idx}" tabindex="0" role="button" aria-label="Reproducir ${escapeHtml(t.title)}"` : ""}>
             <span class="queue-idx">${idx + 1}</span>
             ${t.thumbUrl ? `<img class="queue-thumb" src="${escapeHtml(thumbSrc(t.thumbUrl))}" alt="" loading="lazy">` : `<div class="queue-thumb"></div>`}
             <div class="queue-info">
@@ -161,7 +172,7 @@ function _paintStats(root, stats) {
       <div class="config-panel" style="padding:16px">
         <div class="section-title" style="font-size:14px;margin-bottom:10px">Top 10 Artistas</div>
         ${topArtists.length ? topArtists.map((a, idx) => `
-          <div class="queue-item">
+          <div class="queue-item stats-row--static">
             <span class="queue-idx">${idx + 1}</span>
             ${a.thumbUrl ? `<img class="queue-thumb" src="${escapeHtml(thumbSrc(a.thumbUrl))}" alt="" loading="lazy">` : `<div class="queue-thumb"></div>`}
             <div class="queue-info">
@@ -184,7 +195,7 @@ function _paintStats(root, stats) {
     renderStats(true);
   });
   root.querySelectorAll("[data-wrapped-play]").forEach((row) => {
-    row.addEventListener("click", () => {
+    const triggerPlay = () => {
       const idx = Number(row.dataset.wrappedPlay);
       const t = topTracks[idx];
       if (!t || !t.url || !_playCallback) return;
@@ -196,6 +207,13 @@ function _paintStats(root, stats) {
         thumbnail: t.thumbUrl,
         source: String(t.url).includes("music.youtube.com") ? "music" : "youtube",
       });
+    };
+    row.addEventListener("click", triggerPlay);
+    row.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        triggerPlay();
+      }
     });
   });
 }
@@ -291,7 +309,7 @@ function _sendEvent(track, listenedSecs, durationSecs, completed, endReason) {
     listenedSecs: Math.round(listenedSecs),
     durationSecs: Number.isFinite(durationSecs) ? durationSecs : 0,
     completed: Boolean(completed),
-    sourceContext: String(track.source || state.view || ""),
+    sourceContext: String(track._playlistLabel || track.source || state.view || ""),
     endReason: String(endReason || "skip"),
   };
   api.post("/api/stats/play-event", payload).catch(() => {});
@@ -307,7 +325,7 @@ function _resetActiveTrack(cur) {
     _sendEvent(_activeTrack, listened, dur, dur > 0 && listened / dur >= 0.80, _effectiveReason("skip"));
   }
   _activeKey = _trackKey(cur);
-  _activeTrack = cur ? { ...cur } : null;
+  _activeTrack = cur ? { ...cur, _playlistLabel: String(state.player?.playlistLabel || "") } : null;
   _listenedSecs = 0;
   _reported = false;
 }
@@ -321,7 +339,7 @@ export function reportTrackTransition(reason = "skip") {
   const curKey = _trackKey(cur);
   if (curKey !== _activeKey && (!_activeTrack || _reported)) {
     _activeKey = curKey;
-    _activeTrack = cur ? { ...cur } : null;
+    _activeTrack = cur ? { ...cur, _playlistLabel: String(state.player?.playlistLabel || "") } : null;
     _listenedSecs = 0;
     _reported = false;
   }

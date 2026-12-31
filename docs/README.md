@@ -7,6 +7,20 @@ Internal engineering reference for **Playzi** (`v1.5.x`, Rust + Tauri v2 desktop
 
 ## Documentation Map
 
+**[Release 1.5.3](release-1.5.3.md)** — Regresiones, instalador de Windows y actualización.
+
+**[Estabilidad y rendimiento del reproductor](estabilidad-reproductor.md)** — Motores, recuperación, mini y pruebas.
+
+**[Fase 2 · Consumo real en Windows](benchmarks/fase2-consumo.md)** — CPU, memoria privada y GPU de Playzi con libmpv y comparación de caché.
+
+**[Live2D y WebView2](benchmarks/live2d-webview2.md)** — CPU, RAM, GPU y fotogramas con la ventana visible, minimizada y restaurada.
+
+**[Uso combinado y memoria](benchmarks/uso-combinado.md)** — Música, vídeo 1080p y 4K con Live2D, mascota flotante y ciclos de apertura y cierre.
+
+**[4K a pantalla completa y VRAM](benchmarks/4k-pantalla-completa.md)** — Decodificación D3D11VA, mascota flotante y evolución de la memoria durante la reproducción.
+
+**[Asistente de Playzi](asistente.md)** — Contrato, resolución de canales, filtros y pruebas.
+
 **[Recomendaciones de producto](recomendaciones.md)** — Ejemplos de uso, prioridades y pruebas para el reproductor, la biblioteca, Connect, la compañera y el diagnóstico.
 
 **[Hoja de ruta técnica de recomendaciones](roadmap-recomendaciones.md)** — Plan incremental (Fases 1A–6), contraste contra código real, invariantes de flujos protegidos, contratos base y puertas de verificación.

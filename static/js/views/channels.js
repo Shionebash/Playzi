@@ -1,5 +1,6 @@
 import { api } from "../api.js";
 import { _hasCookiesConfigured } from "../auth.js";
+import { PLAYER_ICONS, UI_ICONS } from "../icons.js";
 import { _updateWatchMeta } from "../player/watch_ui.js";
 import { $, state } from "../state.js";
 import { render, setView, syncNotice } from "../theme.js";
@@ -54,11 +55,10 @@ export function renderChannels() {
   }
   $("#view-channels").innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">Canales seguidos ${lastSync ? `<span class="meta" style="font-size:10px;margin-left:8px">· sync: ${escapeHtml(lastSync)}</span>` : ""}</span>
+      <h1 class="section-title">Canales seguidos ${lastSync ? `<span class="meta" style="font-size:10px;margin-left:8px">· sync: ${escapeHtml(lastSync)}</span>` : ""}</h1>
       <div style="display:flex;gap:8px;align-items:center">
         <span class="meta">${state.channels.length} canales</span>
-        <button class="btn btn-primary" type="button" id="syncSubscriptionsBtn" ${state.syncingSubscriptions ? "disabled" : ""}>${state.syncingSubscriptions ? "Sincronizando..." : "Sincronizar suscripciones"}</button>
-        <button class="btn btn-ghost" type="button" id="refreshAllChannels">Actualizar videos</button>
+        <button class="btn btn-primary btn-sm" type="button" id="syncSubscriptionsBtn" ${state.syncingSubscriptions ? "disabled" : ""}>${state.syncingSubscriptions ? "Sincronizando..." : "Sincronizar suscripciones"}</button>
       </div>
     </div>
     ${!hasCookies ? `
@@ -81,13 +81,13 @@ export function renderChannels() {
         const count = state.feed.filter((f) => f.sourceChannelId === c.id).length;
         const subtitle = c.handle || c.url;
         const avatarHtml = c.thumbnail
-          ? `<img class="channel-row-avatar" src="${escapeHtml(c.thumbnail)}" alt="" loading="lazy" data-view-channel="${escapeHtml(c.id)}">`
+          ? `<img class="channel-row-avatar" ${thumbAttrs(c.thumbnail)} data-view-channel="${escapeHtml(c.id)}">`
           : `<div class="channel-row-avatar channel-row-avatar-fallback" data-view-channel="${escapeHtml(c.id)}">${escapeHtml((c.name || "?").slice(0, 1).toUpperCase())}</div>`;
         const subBadge = c.syncedFromYoutube ? `<span class="channel-sub-badge">Suscripción YT</span>` : "";
         return `
         <div class="row-card">
           ${avatarHtml}
-          <div class="row-main" data-view-channel="${escapeHtml(c.id)}" style="cursor:pointer" title="Ver videos del canal">
+          <div class="row-main" data-view-channel="${escapeHtml(c.id)}" tabindex="0" role="button" aria-label="Ver videos de ${escapeHtml(c.name)}" style="cursor:pointer" title="Ver videos del canal">
             <div class="channel-row-title"><strong>${escapeHtml(c.name)}</strong>${subBadge}</div>
             <span>${escapeHtml(subtitle)}${c.subscriberCount ? ` · ${escapeHtml(c.subscriberCount)}` : ""}</span>
             ${c.error ? `<span class="error-text">${escapeHtml(c.error)}</span>` : `<span>Última sync: ${escapeHtml(c.lastSync || "nunca")}${count ? ` · ${count} videos recientes` : ""}</span>`}
@@ -194,8 +194,8 @@ export function renderChannelView() {
   const avatar = meta?.avatar ? `<img class="channel-avatar" ${thumbAttrs(meta.avatar)}>` : `<div class="channel-avatar channel-avatar--empty"></div>`;
   const subs = meta?.subscriberCount ? `${Number(meta.subscriberCount).toLocaleString()} suscriptores` : "";
   const followBtn = meta ? (meta.alreadyFollowed
-    ? `<button class="btn btn-ghost" type="button" data-unfollow-channel="${escapeHtml(meta.followedChannelId || "")}">Siguiendo ✓</button>`
-    : `<button class="btn btn-primary" type="button" data-add-channel="${escapeHtml(meta.url || cv.url)}" data-add-channel-name="${escapeHtml(cv.name)}">＋ Seguir canal</button>`) : "";
+    ? `<button class="btn btn-ghost btn-with-ico" type="button" data-unfollow-channel="${escapeHtml(meta.followedChannelId || "")}"><span>Siguiendo</span>${UI_ICONS.check(14)}</button>`
+    : `<button class="btn btn-primary btn-with-ico" type="button" data-add-channel="${escapeHtml(meta.url || cv.url)}" data-add-channel-name="${escapeHtml(cv.name)}">${UI_ICONS.plus(14)}<span>Seguir canal</span></button>`) : "";
   const visibleTabs = CHANNEL_TABS.filter(([key]) => key !== "shorts" || _shortsEnabled());
   const visibleItems = cv.tab === "videos"
     ? cv.items.filter((item) => !_isShort(item))
@@ -330,7 +330,7 @@ export function renderArtistView() {
     return;
   }
   const songRows = (d.songs || []).map((song, i) => `
-    <div class="queue-item" data-artist-play="${i}">
+    <div class="queue-item" data-artist-play="${i}" tabindex="0" role="button" aria-label="Reproducir ${escapeHtml(song.title)}">
       <span class="queue-idx">${i + 1}</span>
       ${song.thumbnail ? `<img class="queue-thumb" ${thumbAttrs(song.thumbnail)}>` : `<div class="queue-thumb"></div>`}
       <div class="queue-info">
@@ -346,7 +346,7 @@ export function renderArtistView() {
         <div class="meta">${escapeHtml(rel.channel || "")}</div>
       </div>
       <div class="card-actions">
-        <button class="btn btn-primary" type="button" data-album-play="${escapeHtml(rel.url)}">▶ Reproducir</button>
+        <button class="btn btn-primary btn-with-ico" type="button" data-album-play="${escapeHtml(rel.url)}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
       </div>
     </article>`;
   const relatedCard = (a) => `
@@ -368,7 +368,7 @@ export function renderArtistView() {
         <div class="meta">${escapeHtml(d.subscriberCount ? `${d.subscriberCount} suscriptores` : "Artista · YT Music")}</div>
       </div>
       <div style="display:flex;gap:8px;margin-left:auto">
-        ${d.songs?.length ? `<button class="btn btn-primary" type="button" data-artist-play="0">▶ Reproducir top</button>` : ""}
+        ${d.songs?.length ? `<button class="btn btn-primary btn-with-ico" type="button" data-artist-play="0">${PLAYER_ICONS.play(14)}<span>Reproducir top</span></button>` : ""}
         <button class="btn btn-ghost" type="button" id="backFromArtist">← Volver</button>
       </div>
     </div>

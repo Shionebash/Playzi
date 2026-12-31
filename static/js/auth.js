@@ -3,7 +3,7 @@ import { $, runtime, state } from "./state.js";
 import { applyShortsVisibility, render, setTheme, setUiColor, updateThemeBtn } from "./theme.js";
 import { _isRecommendedMix, escapeHtml, toast } from "./utils.js";
 import { applyRustQueueSession } from "./player/engine.js";
-import { applyCompanionState, setMascotEnabled } from "./player/mascot.js";
+import { applyCompanionState, setMascotEnabled } from "./companion/mascot.js";
 import { renderDownloads, renderMusic } from "./views/library.js";
 
 export async function loadAll() {
@@ -57,6 +57,10 @@ function applyBootstrap(data) {
   }
   if (data.companion) {
     applyCompanionState(data.companion);
+    const cs = data.companion.settings;
+    if (cs?.djVoiceEnabled && (cs?.assistant?.tts?.mode || "system") === "system") {
+      try { window.speechSynthesis?.getVoices?.(); } catch (_) {}
+    }
   }
   state.downloads = data.downloads?.items || [];
   state.library = data.library?.items || [];

@@ -450,6 +450,8 @@ impl YtMusicClient {
                     members_only: false,
                     result_type: Some(if is_mix { "mix".into() } else { "playlist".into() }),
                     watched_percent: None,
+                    published_time_text: None,
+                    description_snippet: None,
                 });
             }
         }
@@ -949,6 +951,8 @@ pub fn parse_music_next_items(data: &Value, limit: usize) -> Vec<MediaItem> {
             members_only: false,
             result_type: Some("song".into()),
             watched_percent: None,
+            published_time_text: None,
+            description_snippet: None,
         });
         if items.len() >= limit.max(1) {
             break;
@@ -1005,6 +1009,8 @@ pub fn parse_music_items(data: &Value, limit: usize) -> Vec<MediaItem> {
             members_only: false,
             result_type: Some("song".into()),
             watched_percent: None,
+            published_time_text: None,
+            description_snippet: None,
         });
 
         if items.len() >= limit {

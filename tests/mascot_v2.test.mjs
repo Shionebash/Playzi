@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import {
   MascotReactionScheduler,
   normalizeMascotAudioInput,
-} from "../static/js/player/mascot_reactions.js";
+} from "../static/js/companion/rig/mascot_reactions.js";
 
 test("reaction scheduler enforces cooldown, custom expressions and disabled mode", () => {
   let clock = 1000;
@@ -95,7 +95,7 @@ test("rig supports accessibility caps, pack fallback and 10x open/close P1 clean
     setActiveMascotPack,
     setMascotAccessibility,
     getMascotAccessibility,
-  } = await import("../static/js/player/mascot_rig.js");
+  } = await import("../static/js/companion/rig/mascot_rig.js");
   hooks.deregister();
 
   const frames = new Map();

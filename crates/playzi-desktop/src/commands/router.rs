@@ -170,6 +170,15 @@ pub async fn dispatch_api_request(
             runtime.persist_session_snapshot();
             return serde_json::to_value(snap).map_err(|e| e.to_string());
         }
+        ("POST", "/api/queue/audio-only") => {
+            let audio_only = body
+                .get("audioOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let snap = runtime.session.set_audio_only(audio_only);
+            runtime.persist_session_snapshot();
+            return serde_json::to_value(snap).map_err(|e| e.to_string());
+        }
 
         _ => {}
     }
@@ -190,7 +199,7 @@ pub async fn dispatch_api_request(
         RouteDispatch::Matched(val) => return Ok(val),
         RouteDispatch::Unmatched(b) => b,
     };
-    let body = match routes_companion::dispatch_companion_routes(runtime, &method, &path, body)? {
+    let body = match routes_companion::dispatch_companion_routes(runtime, &method, &path, &query, body).await? {
         RouteDispatch::Matched(val) => return Ok(val),
         RouteDispatch::Unmatched(b) => b,
     };

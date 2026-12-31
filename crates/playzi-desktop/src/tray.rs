@@ -47,6 +47,45 @@ pub fn notify_tray_visibility(app: &AppHandle, hidden_in_tray: bool) {
     );
 }
 
+// Minimizing the HWND does not reliably hide the child WebView2. Keep its
+// event loop alive for playback, IPC and the floating companion.
+#[cfg(windows)]
+pub fn track_main_minimization(win: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    let app = win.app_handle().clone();
+    let was_minimized = AtomicBool::new(false);
+    win.on_window_event(move |event| {
+        if !matches!(event, tauri::WindowEvent::Resized(_)) {
+            return;
+        }
+        let Some(main) = app.get_webview_window("main") else { return };
+        let Ok(minimized) = main.is_minimized() else { return };
+        if was_minimized.swap(minimized, Ordering::Relaxed) == minimized {
+            return;
+        }
+        let visible = !minimized && main.is_visible().unwrap_or(true);
+        let _ = main.with_webview(move |wv| unsafe {
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(visible);
+            if let Ok(core) = controller.CoreWebView2()
+                && let Ok(memory) = core.cast::<ICoreWebView2_19>()
+            {
+                let target = if minimized {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = memory.SetMemoryUsageTargetLevel(target);
+            }
+        });
+    });
+}
+
 #[cfg(windows)]
 pub fn suspend_main_webview(win: &tauri::WebviewWindow) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
@@ -173,6 +212,13 @@ pub fn emit_media_action(app: &AppHandle, action: &str) {
 pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     let show_item = MenuItem::with_id(app, "tray_show", "Mostrar / Ocultar Playzi", true, None::<&str>)?;
     let companion_item = MenuItem::with_id(app, "tray_companion", "Compañera flotante", true, None::<&str>)?;
+    let companion_ct_item = MenuItem::with_id(
+        app,
+        "tray_companion_click_through",
+        "Compañera: click-through",
+        true,
+        None::<&str>,
+    )?;
     let play_item = MenuItem::with_id(app, "tray_play_pause", "Play / Pausa", true, None::<&str>)?;
     let next_item = MenuItem::with_id(app, "tray_next", "Siguiente pista", true, None::<&str>)?;
     let prev_item = MenuItem::with_id(app, "tray_prev", "Pista anterior", true, None::<&str>)?;
@@ -181,7 +227,16 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &companion_item, &play_item, &next_item, &prev_item, &sep, &quit_item],
+        &[
+            &show_item,
+            &companion_item,
+            &companion_ct_item,
+            &play_item,
+            &next_item,
+            &prev_item,
+            &sep,
+            &quit_item,
+        ],
     )?;
 
     let dev = crate::is_dev_isolated();
@@ -200,6 +255,14 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                 tauri::async_runtime::spawn(async move {
                     if let Err(err) = crate::commands::toggle_companion_window_inner(&app_clone, None) {
                         eprintln!("[playzi-companion] toggle failed: {err}");
+                    }
+                });
+            }
+            "tray_companion_click_through" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = crate::commands::set_companion_click_through_inner(&app_clone, None) {
+                        eprintln!("[playzi-companion] click-through toggle failed: {err}");
                     }
                 });
             }
@@ -257,6 +320,18 @@ pub fn setup_global_shortcuts(app: &App) {
             emit_media_action(app_handle, action);
         });
     }
+
+    let assistant_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyD);
+    let _ = gs.on_shortcut(assistant_shortcut, move |app_handle, _sc, ev| {
+        if ev.state != ShortcutState::Pressed {
+            return;
+        }
+        let runtime = app_handle.state::<AppRuntime>();
+        if !runtime.config.snapshot().global_shortcuts_enabled {
+            return;
+        }
+        let _ = crate::commands::focus_companion_assistant_inner(app_handle);
+    });
 }
 
 #[derive(Debug, Clone)]

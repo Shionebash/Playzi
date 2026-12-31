@@ -67,7 +67,7 @@ export function syncToolbarUpdateButton(status = state.updateStatus) {
     btn.classList.add("btn-primary", "is-available");
     btn.disabled = false;
     btn.title = `Playzi v${status?.latestVersion || ""} disponible · Ver actualización`;
-    if (labelEl) labelEl.textContent = status?.latestVersion ? `v${status.latestVersion}` : "Actualizar";
+    if (labelEl) labelEl.textContent = status?.latestVersion ? `Actualización v${status.latestVersion}` : "Actualización";
   } else if (st === "downloading") {
     btn.classList.add("btn-ghost", "is-downloading");
     btn.disabled = false;
@@ -89,7 +89,7 @@ export function syncToolbarUpdateButton(status = state.updateStatus) {
     btn.title = st === "up-to-date" && status?.currentVersion
       ? `Playzi v${status.currentVersion} está al día · Buscar actualizaciones`
       : "Buscar actualizaciones";
-    if (labelEl) labelEl.textContent = "Actualizar";
+    if (labelEl) labelEl.textContent = "Actualización";
   }
 }
 

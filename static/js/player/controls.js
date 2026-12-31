@@ -471,18 +471,24 @@ export function _registerChapterButton(player) {
   player.controlBar.addChild("ChapterDisplayButton", {}, idx);
 }
 
+let _chaptersPopoverCleanup = null;
+
 function _toggleChaptersPopover(player) {
   const existing = player.el()?.querySelector(".vjs-chapters-popover");
   if (existing) {
-    existing.remove();
+    if (_chaptersPopoverCleanup) _chaptersPopoverCleanup(false);
+    else existing.remove();
     return;
   }
   const chapters = state.player.details?.chapters || [];
   if (!chapters.length) return;
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const curTime = Number(player.currentTime() || 0);
   const activeCh = _findChapterAtTime(chapters, curTime);
   const pop = document.createElement("div");
   pop.className = "vjs-chapters-popover";
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "Capítulos");
   pop.innerHTML = `
     <div class="vjs-chapters-popover-hdr">
       <span>Capítulos (${chapters.length})</span>
@@ -497,17 +503,37 @@ function _toggleChaptersPopover(player) {
       `).join("")}
     </div>
   `;
+  const closePopover = (restoreFocus = false) => {
+    document.removeEventListener("keydown", onKeyDown, true);
+    document.removeEventListener("pointerdown", onOutsidePointer, true);
+    _chaptersPopoverCleanup = null;
+    pop.remove();
+    if (restoreFocus) prevFocus?.focus?.();
+  };
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closePopover(true);
+    }
+  };
+  const onOutsidePointer = (ev) => {
+    if (pop.contains(ev.target)) return;
+    if (ev.target.closest?.(".vjs-chapter-display-btn")) return;
+    closePopover(false);
+  };
+  _chaptersPopoverCleanup = closePopover;
   pop.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (ev.target.closest(".vjs-chapters-popover-close")) {
-      pop.remove();
+      closePopover(true);
       return;
     }
     const row = ev.target.closest("[data-seek-sec]");
     if (row) {
       if (_partyIsGuest()) {
         toast("Solo el host puede cambiar la posición en Watch Party.");
-        pop.remove();
+        closePopover(true);
         return;
       }
       const sec = Number(row.dataset.seekSec);
@@ -515,10 +541,15 @@ function _toggleChaptersPopover(player) {
         player.currentTime(sec);
         player.play().catch(() => {});
       }
-      pop.remove();
+      closePopover(true);
     }
   });
   player.el().appendChild(pop);
+  document.addEventListener("keydown", onKeyDown, true);
+  document.addEventListener("pointerdown", onOutsidePointer, true);
+  const focusTarget = pop.querySelector(".vjs-chapters-popover-item.is-active")
+    || pop.querySelector(".vjs-chapters-popover-close");
+  focusTarget?.focus?.();
 }
 
 export function _renderPlayerChapters(player, chapters) {

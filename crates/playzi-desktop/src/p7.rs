@@ -335,7 +335,7 @@ impl Worker {
                     + sink.get_pos().as_secs_f64())
                 .clamp(0., queued);
                 *self.state.lock().unwrap() = st.clone();
-                let _ = self.app.emit("libmpv-state", &st);
+                let _ = self.app.emit_to("main", "libmpv-state", &st);
                 crate::session_controller::handle_libmpv_state_side_effects(&self.app, &st);
                 if st.eof {
                     return Ok(());

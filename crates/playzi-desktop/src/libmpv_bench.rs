@@ -104,6 +104,14 @@ mod win_embed {
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from);
         let audio_only = mode == "audio";
+        #[cfg(feature = "ui-bench")]
+        let combined = {
+            let root = app.state::<crate::runtime::AppRuntime>().root_dir.clone();
+            (root.ends_with("target/benchmarks/ui-profile")
+                && std::env::var("PLAYZI_DEV").as_deref() == Ok("1")
+                && std::env::var("PLAYZI_UI_BENCH").as_deref() == Ok("combined"))
+                .then(|| (app.handle().clone(), root.join("floating.flag")))
+        };
 
         let wid = if audio_only {
             None
@@ -113,6 +121,11 @@ mod win_embed {
                 .and_then(create_child_host_hwnd)
                 .map(|h| h as i64)
         };
+        #[cfg(feature = "ui-bench")]
+        if combined.is_some() && let Some(hwnd) = wid {
+            // Leave the embedded model unobstructed on the left.
+            unsafe { SetWindowPos(hwnd as isize, 0, 760, 180, 480, 270, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        }
 
         std::thread::Builder::new()
             .name("playzi-libmpv-bench".into())
@@ -144,14 +157,37 @@ mod win_embed {
                     if audio_only { "null" } else { &vo }
                 );
                 let mut last_log = Instant::now() - Duration::from_secs(15);
+                #[cfg(feature = "ui-bench")]
+                let mut last_ui = Instant::now();
                 loop {
                     match engine.poll_event(0.5) {
                         LibmpvEvent::Shutdown => break,
                         _ => {}
                     }
+                    #[cfg(feature = "ui-bench")]
+                    if let Some((handle, flag)) = &combined
+                        && last_ui.elapsed() >= Duration::from_millis(500)
+                    {
+                        use tauri::Emitter;
+                        last_ui = Instant::now();
+                        let s = engine.snapshot();
+                        let _ = handle.emit_to("main", "ui-bench-media", (
+                            audio_only, s.position_secs, s.duration_secs, s.paused || s.idle_active,
+                            s.width, s.height, flag.is_file(), s.hwdec_current,
+                        ));
+                    }
                     if last_log.elapsed() >= Duration::from_secs(10) {
                         last_log = Instant::now();
                         let s = engine.snapshot();
+                        #[cfg(feature = "ui-bench")]
+                        if combined.is_some() && !audio_only && s.vo_configured {
+                            eprintln!(
+                                "[video-quality] decoder={:?} output={:?} late={:?}",
+                                engine.get_property_i64("decoder-frame-drop-count"),
+                                engine.get_property_i64("frame-drop-count"),
+                                engine.get_property_i64("mistimed-frame-count"),
+                            );
+                        }
                         eprintln!(
                             "[libmpv-bench] t={:.1}/{:.1}s hwdec={} vo={} vcodec={} acodec={} res={}x{}",
                             s.position_secs,

@@ -8,10 +8,24 @@ function setupDom() {
     innerHTML: "",
     querySelector: () => null,
   };
+  const _mkEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    className: "",
+    firstElementChild: pillEl,
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    addEventListener() {},
+    appendChild() {},
+    remove() {},
+  });
   const toastEl = {
     classList: { add() {}, remove() {} },
     style: {},
     textContent: "",
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    appendChild() {},
     insertAdjacentHTML() {},
   };
 
@@ -20,7 +34,7 @@ function setupDom() {
   globalThis.getComputedStyle = () => ({ getPropertyValue: () => "#ff4d8d" });
   globalThis.document = Object.assign(new EventTarget(), {
     documentElement: {},
-    createElement: () => ({ innerHTML: "", firstElementChild: pillEl }),
+    createElement: _mkEl,
     querySelector: (s) => {
       if (s === "#toast") return toastEl;
       return null;

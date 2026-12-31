@@ -12,7 +12,7 @@ const hooks = registerHooks({
     return next(specifier, context);
   },
 });
-const { drawRigLayerWithTransform, MascotRigController } = await import("../static/js/player/mascot_rig.js");
+const { drawRigLayerWithTransform, MascotRigController } = await import("../static/js/companion/rig/mascot_rig.js");
 hooks.deregister();
 
 test("crop offsets stay in the original coordinate system, including split transforms", () => {
@@ -86,4 +86,20 @@ test("visible rigs share a cache, suspend offscreen and reload after idle evicti
   timer();
   b.stop();
   assert.equal(frames.size, 0);
+});
+
+test("MascotRigController adjustView clamps zoom and pan and resets cleanly", () => {
+  const ctx = new Proxy({}, { get: (obj, k) => obj[k] || (() => {}) });
+  const canvas = { isConnected: true, getContext: () => ctx };
+  const rig = new MascotRigController(canvas, () => ({ mood: "dj", isPlaying: false }), {
+    cropMode: "full",
+    viewScope: "hub",
+  });
+  assert.deepEqual(rig.getView(), { zoom: 1, x: 0, y: 0, cropMode: "full", defaultZoom: 1 });
+  rig.adjustView({ zoom: 9, dx: 5, dy: -5 });
+  assert.deepEqual(rig.getView(), { zoom: 3.5, x: 0.9, y: -0.9, cropMode: "full", defaultZoom: 1 });
+  rig.adjustView({ zoomDelta: -4 });
+  assert.equal(rig.getView().zoom, 0.5);
+  rig.adjustView({ reset: true });
+  assert.deepEqual(rig.getView(), { zoom: 1, x: 0, y: 0, cropMode: "full", defaultZoom: 1 });
 });

@@ -1,6 +1,7 @@
+import { createAudioRecoveryTracker } from "./playback_state.js";
 import { _logWebPlayer, api, streamProxyUrl } from "../api.js";
 import { _onLocalMediaEvent, _partyCanPlayPause, _partyCanSeek } from "../party.js";
-import { notifyMascotSessionEvent } from "./mascot.js";
+import { notifyMascotSessionEvent } from "../companion/mascot.js";
 import {
   _commitDualDeckTransition,
   _getAudioEl,
@@ -41,6 +42,26 @@ const _LOUDNESS_MIN_GAIN = 0.631; // -4.0 dB max attenuation floor so mastered s
 const _LOUDNESS_MAX_BOOST_GAIN = 2.82; // +9 dB makeup gain cap for quiet tracks (protected by limiter)
 
 export const _mediaAudioGraphs = new WeakMap();
+
+let _companionDuckFactor = 1;
+
+export function getCompanionDuckFactor() {
+  return _companionDuckFactor;
+}
+
+export function setCompanionDuckFactor(factor) {
+  const next = Number.isFinite(factor) ? Math.max(0.15, Math.min(1, Number(factor))) : 1;
+  _companionDuckFactor = next;
+  if (state.player.libmpvActive) {
+    const saved = _getSavedVolumeState();
+    const volPct = Math.round(Math.max(0, Math.min(1, saved.volume * next)) * 100);
+    void import("./libmpv_bridge.js").then((m) => m.libmpvControl({ action: "setVolume", volume: volPct })).catch(() => {});
+  } else if (Boolean(state.player.audioOnly)) {
+    _applySavedVolumeToMusic();
+  } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+    _applySavedVolumeToVideo(state.player.vjs);
+  }
+}
 
 function _markProgrammaticVolumeApply(ms = 150) {
   runtime._suppressVolumeSaveUntil = Math.max(runtime._suppressVolumeSaveUntil, performance.now() + ms);
@@ -258,21 +279,33 @@ function _ensureMediaAudioGraph(mediaEl) {
   }
 }
 
+let _cachedMascotAudio = null;
+let _cachedMascotAudioAt = 0;
+
 export function getMascotAudioLevels() {
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  if (_cachedMascotAudio && now - _cachedMascotAudioAt < 16) {
+    return _cachedMascotAudio;
+  }
+  const cacheAndReturn = (value) => {
+    _cachedMascotAudio = value;
+    _cachedMascotAudioAt = now;
+    return value;
+  };
   if (state.player?.libmpvActive) {
     const s = state.player.libmpvState;
     const lv = s?.audioLevels;
     if (!s || s.paused || s.muted || !lv?.active) {
-      return { bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" };
+      return cacheAndReturn({ bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" });
     }
-    return {
+    return cacheAndReturn({
       bass: Number(lv.bass) || 0,
       mid: Number(lv.mid) || 0,
       high: Number(lv.high) || 0,
       energy: Number(lv.energy) || 0,
       active: true,
       mode: lv.mode || "bands",
-    };
+    });
   }
   const candidates = [
     _getAudioEl(),
@@ -298,9 +331,9 @@ export function getMascotAudioLevels() {
     high = Math.min(1, high / (28 * 170));
 
     const energy = Math.min(1, bass * 0.45 + mid * 0.4 + high * 0.15);
-    return { bass, mid, high, energy, active: true, mode: "bands" };
+    return cacheAndReturn({ bass, mid, high, energy, active: true, mode: "bands" });
   }
-  return { bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" };
+  return cacheAndReturn({ bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" });
 }
 
 export function _setGraphGain(graph, value) {
@@ -381,16 +414,30 @@ export function _saveVolumeState(volume, muted) {
 }
 
 function _syncMusicVolumeUi(volume, muted) {
-  const sliderVal = muted ? 0 : _linearToSliderVolume(volume);
+  const isMuted = Boolean(muted || volume === 0);
+  const sliderVal = isMuted ? 0 : _linearToSliderVolume(volume);
+  const pct = Math.round(sliderVal * 100);
+  const label = isMuted ? "Activar sonido" : "Silenciar";
   const volSlider = $("#musicVolume");
   const volIcon = $("#musicVolIcon");
+  const pipMute = $("#pipMuteBtn");
   if (volSlider) {
     volSlider.value = String(sliderVal);
-    volSlider.title = `Volumen: ${Math.round(sliderVal * 100)}%`;
+    volSlider.title = `Volumen: ${pct}%`;
+    volSlider.setAttribute("aria-label", "Volumen");
+    volSlider.setAttribute("aria-valuetext", `${pct}%`);
   }
   if (volIcon) {
-    volIcon.innerHTML = _volIconSvg(sliderVal, muted || volume === 0, 18);
-    volIcon.title = (muted || volume === 0) ? "Activar sonido" : "Silenciar";
+    volIcon.innerHTML = _volIconSvg(sliderVal, isMuted, 18);
+    volIcon.title = label;
+    volIcon.setAttribute("aria-label", label);
+    volIcon.setAttribute("aria-pressed", isMuted ? "true" : "false");
+  }
+  if (pipMute) {
+    pipMute.innerHTML = _volIconSvg(sliderVal, isMuted, 14);
+    pipMute.title = label;
+    pipMute.setAttribute("aria-label", label);
+    pipMute.setAttribute("aria-pressed", isMuted ? "true" : "false");
   }
 }
 
@@ -400,9 +447,9 @@ export function _applySavedVolumeToMusic() {
   const audio = _getAudioEl();
   const graph = _ensureMediaAudioGraph(audio);
   const normGain = _getLoudnessGainFactor(undefined, Boolean(graph));
-  _markProgrammaticVolumeApply();
+  _markProgrammaticVolumeApply(250);
   if (graph) {
-    _setGraphGain(graph, muted ? 0 : sliderVal * normGain);
+    _setGraphGain(graph, muted ? 0 : sliderVal * normGain * _companionDuckFactor);
     if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
       state.player.audioVjs.muted(muted);
       state.player.audioVjs.volume(sliderVal);
@@ -412,7 +459,7 @@ export function _applySavedVolumeToMusic() {
       audio.volume = sliderVal;
     }
   } else {
-    const effectiveVol = muted ? 0 : _clampVolume(volume * normGain, 0);
+    const effectiveVol = muted ? 0 : _clampVolume(volume * normGain * _companionDuckFactor, 0);
     if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
       state.player.audioVjs.muted(muted);
       state.player.audioVjs.volume(effectiveVol);
@@ -434,12 +481,13 @@ export function _applySavedVolumeToVideo(player, videoEl = null) {
   const mediaEl = _getVideoMediaEl(player, videoEl);
   const graph = _ensureMediaAudioGraph(mediaEl);
   const normGain = _getLoudnessGainFactor(undefined, Boolean(graph));
-  _markProgrammaticVolumeApply();
+  _markProgrammaticVolumeApply(250);
   if (graph) {
     // Keep Video.js slider at the perceptual position s while the GainNode applies
-    // (s * normGain) + DynamicsCompressorNode limiter, giving total amplitude s^2 * normGain
-    // — identical to music mode without moving the Video.js volume bar per track.
-    _setGraphGain(graph, muted ? 0 : sliderVal * normGain);
+    // (s * normGain * _companionDuckFactor) + DynamicsCompressorNode limiter, giving
+    // total amplitude s^2 * normGain * duck — identical to music mode without moving
+    // the Video.js volume bar per track or during companion speech ducking.
+    _setGraphGain(graph, muted ? 0 : sliderVal * normGain * _companionDuckFactor);
     if (mediaEl) {
       mediaEl.muted = muted;
       mediaEl.volume = sliderVal;
@@ -449,7 +497,7 @@ export function _applySavedVolumeToVideo(player, videoEl = null) {
       player.volume(sliderVal);
     }
   } else {
-    const effectiveVol = muted ? 0 : _clampVolume(volume * normGain, 0);
+    const effectiveVol = muted ? 0 : _clampVolume(volume * normGain * _companionDuckFactor, 0);
     if (mediaEl) {
       mediaEl.muted = muted;
       mediaEl.volume = effectiveVol;
@@ -500,7 +548,14 @@ export function notifyAudioStreamLenMismatch(vid) {
   _armMusicStallWatchdog(getCurrentTime, isPaused, 1500);
 }
 
+const trackAudioRecovery = createAudioRecoveryTracker();
+
+export function resetAudioRecoveryProgress() {
+  trackAudioRecovery(state.player, null);
+}
+
 export function _onMusicTimeProgress(currentTime) {
+  trackAudioRecovery(state.player, currentTime);
   if (_musicStallWatchdog && _musicStallAnchorTime !== null && Math.abs(currentTime - _musicStallAnchorTime) > 0.2) {
     _setMusicBuffering(false);
   }
@@ -868,11 +923,24 @@ export function _setupMusicListeners(sig, targetAudioEl = null) {
     }, sig);
   }
 
+  const _syncScrubAria = (wrapEl, curTime, dur) => {
+    if (!wrapEl) return;
+    const safeDur = Number.isFinite(dur) && dur > 0 ? dur : 0;
+    const safeCur = Number.isFinite(curTime) && curTime >= 0 ? curTime : 0;
+    const pct = safeDur > 0 ? Math.max(0, Math.min(100, (safeCur / safeDur) * 100)) : 0;
+    wrapEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+    wrapEl.setAttribute("aria-valuetext", `${_formatTime(safeCur)} de ${_formatTime(safeDur)}`);
+  };
+
+  audio.addEventListener("seeking", resetAudioRecoveryProgress, sig);
+  audio.addEventListener("pause", resetAudioRecoveryProgress, sig);
   audio.addEventListener("timeupdate", () => {
     const fill = $("#musicProgressFill");
     const cur = $("#musicCurrent");
-    if (fill && audio.duration) fill.style.width = `${(audio.currentTime / audio.duration) * 100}%`;
+    const wrapEl = $("#musicProgressWrap");
+    if (fill && Number.isFinite(audio.duration) && audio.duration > 0) fill.style.width = `${Math.max(0, Math.min(100, (audio.currentTime / audio.duration) * 100))}%`;
     if (cur) cur.textContent = _formatTime(audio.currentTime);
+    _syncScrubAria(wrapEl, audio.currentTime, audio.duration);
     _onMusicTimeProgress(audio.currentTime);
     _maybePrefetchNextItem(audio.currentTime);
     syncLyricsTime(audio.currentTime);
@@ -889,6 +957,7 @@ export function _setupMusicListeners(sig, targetAudioEl = null) {
     _applySavedVolumeToMusic();
     const dur = $("#musicDuration");
     if (dur) dur.textContent = _formatTime(audio.duration);
+    _syncScrubAria($("#musicProgressWrap"), audio.currentTime, audio.duration);
     renderSponsorBlockMarkers(audio.duration);
   }, sig);
 
@@ -935,19 +1004,36 @@ export function _setupMusicListeners(sig, targetAudioEl = null) {
   audio.addEventListener("play", () => {
     _resumeMusicAudioGraph();
     const btn = $("#musicPlayPause");
-    if (btn) btn.innerHTML = PLAYER_ICONS.pause(23);
+    if (btn) {
+      btn.innerHTML = PLAYER_ICONS.pause(23);
+      btn.title = "Pausar";
+      btn.setAttribute("aria-label", "Pausar");
+      btn.setAttribute("aria-pressed", "true");
+    }
     if (navigator.mediaSession) navigator.mediaSession.playbackState = "playing";
     _onLocalMediaEvent("play");
     notifyMascotSessionEvent("play");
+    window.dispatchEvent(new CustomEvent("playzi-mini-sync"));
+  }, sig);
+
+  audio.addEventListener("playing", () => {
+    _setMusicBuffering(false);
+    window.dispatchEvent(new CustomEvent("playzi-mini-sync"));
   }, sig);
 
   audio.addEventListener("pause", () => {
     _setMusicBuffering(false);
     const btn = $("#musicPlayPause");
-    if (btn) btn.innerHTML = PLAYER_ICONS.play(23);
+    if (btn) {
+      btn.innerHTML = PLAYER_ICONS.play(23);
+      btn.title = "Reproducir";
+      btn.setAttribute("aria-label", "Reproducir");
+      btn.setAttribute("aria-pressed", "false");
+    }
     if (navigator.mediaSession) navigator.mediaSession.playbackState = "paused";
     _onLocalMediaEvent("pause");
     notifyMascotSessionEvent("pause");
+    window.dispatchEvent(new CustomEvent("playzi-mini-sync"));
   }, sig);
 
   audio.addEventListener("ended", () => {
@@ -960,11 +1046,57 @@ export function _setupMusicListeners(sig, targetAudioEl = null) {
 
   const wrap = $("#musicProgressWrap");
   if (wrap) {
-    wrap.addEventListener("click", (ev) => {
-      if (!_partyCanSeek()) return;
-      if (!audio.duration) return;
+    let scrubbing = false;
+    let scrubPointerId = null;
+    const seekFromClientX = (clientX) => {
+      if (!audio.duration || !Number.isFinite(audio.duration)) return;
       const rect = wrap.getBoundingClientRect();
-      audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) * audio.duration;
+      if (!rect.width) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const nextTime = ratio * audio.duration;
+      audio.currentTime = nextTime;
+      const fill = $("#musicProgressFill");
+      if (fill) fill.style.width = `${ratio * 100}%`;
+      const cur = $("#musicCurrent");
+      if (cur) cur.textContent = _formatTime(nextTime);
+      _syncScrubAria(wrap, nextTime, audio.duration);
+    };
+    wrap.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || !_partyCanSeek()) return;
+      if (!audio.duration || !Number.isFinite(audio.duration)) return;
+      ev.preventDefault();
+      scrubbing = true;
+      scrubPointerId = ev.pointerId;
+      try { wrap.setPointerCapture(ev.pointerId); } catch (_) {}
+      seekFromClientX(ev.clientX);
+    }, sig);
+    wrap.addEventListener("pointermove", (ev) => {
+      if (!scrubbing || ev.pointerId !== scrubPointerId) return;
+      seekFromClientX(ev.clientX);
+    }, sig);
+    const endScrub = (ev) => {
+      if (!scrubbing || ev.pointerId !== scrubPointerId) return;
+      scrubbing = false;
+      try { wrap.releasePointerCapture(ev.pointerId); } catch (_) {}
+      scrubPointerId = null;
+    };
+    wrap.addEventListener("pointerup", endScrub, sig);
+    wrap.addEventListener("pointercancel", endScrub, sig);
+    wrap.addEventListener("keydown", (ev) => {
+      if (!_partyCanSeek() || !audio.duration || !Number.isFinite(audio.duration)) return;
+      let nextTime = null;
+      if (ev.key === "ArrowLeft") nextTime = Math.max(0, audio.currentTime - 5);
+      else if (ev.key === "ArrowRight") nextTime = Math.min(audio.duration, audio.currentTime + 5);
+      else if (ev.key === "Home") nextTime = 0;
+      else if (ev.key === "End") nextTime = audio.duration;
+      if (nextTime === null) return;
+      ev.preventDefault();
+      audio.currentTime = nextTime;
+      const fill = $("#musicProgressFill");
+      if (fill) fill.style.width = `${(nextTime / audio.duration) * 100}%`;
+      const cur = $("#musicCurrent");
+      if (cur) cur.textContent = _formatTime(nextTime);
+      _syncScrubAria(wrap, nextTime, audio.duration);
     }, sig);
   }
 

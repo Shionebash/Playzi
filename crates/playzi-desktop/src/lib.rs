@@ -97,6 +97,26 @@ fn configure_dev_environment(root: &Path) {
 #[cfg(not(windows))]
 fn configure_dev_environment(_root: &Path) {}
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let root = resolve_playzi_root();
@@ -142,7 +162,8 @@ pub fn run() {
                     .as_ref()
                     .map(|u| u.path().trim_start_matches('/').to_string())
                     .unwrap_or_default();
-                let Some((pack_id, rel_path)) = raw_path.split_once('/') else {
+                let decoded_path = percent_decode_utf8(&raw_path);
+                let Some((pack_id, rel_path)) = decoded_path.split_once('/') else {
                     let resp = tauri::http::Response::builder()
                         .status(400)
                         .body(b"invalid companion asset path".to_vec())
@@ -151,14 +172,40 @@ pub fn run() {
                     return;
                 };
                 let data_dir = cfg.snapshot().data_dir;
-                match playzi_core::companion::resolve_pack_asset_path(&data_dir, pack_id, rel_path) {
+                let resolved = if pack_id == "_runtime" {
+                    playzi_core::companion::resolve_runtime_asset_path(&data_dir, rel_path)
+                } else {
+                    playzi_core::companion::resolve_pack_asset_path(&data_dir, pack_id, rel_path)
+                };
+                match resolved {
                     Ok(asset_path) => match tokio::fs::read(&asset_path).await {
                         Ok(bytes) => {
+                            let is_model3 = pack_id != "_runtime"
+                                && rel_path.to_ascii_lowercase().ends_with(".model3.json");
+                            let bytes = if is_model3 {
+                                asset_path
+                                    .parent()
+                                    .and_then(|dir| {
+                                        playzi_core::companion::enrich_model3_json_for_pack(
+                                            dir, &bytes,
+                                        )
+                                    })
+                                    .unwrap_or(bytes)
+                            } else {
+                                bytes
+                            };
                             let mime = playzi_core::companion::content_type_for_pack_file(rel_path);
+                            let cache_control = if pack_id == "_runtime" {
+                                "private, max-age=86400"
+                            } else if is_model3 {
+                                "no-cache"
+                            } else {
+                                "private, max-age=300"
+                            };
                             let resp = tauri::http::Response::builder()
                                 .status(200)
                                 .header("Content-Type", mime)
-                                .header("Cache-Control", "no-store")
+                                .header("Cache-Control", cache_control)
                                 .header("Access-Control-Allow-Origin", &cors_origin)
                                 .body(bytes)
                                 .unwrap();
@@ -1201,6 +1248,23 @@ pub fn run() {
                     handle.exit(0);
                 });
             }
+            #[cfg(feature = "ui-bench")]
+            if std::env::var("PLAYZI_DEV").as_deref() == Ok("1")
+                && root_for_deeplink.ends_with("target/benchmarks/ui-profile")
+                && let Ok(mode) = std::env::var("PLAYZI_UI_BENCH")
+                && matches!(mode.as_str(), "home" | "live2d" | "combined")
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let _ = win.set_size(tauri::LogicalSize::new(1280.0, 820.0));
+                        let _ = win.show();
+                        let _ = win.unminimize();
+                        let _ = win.eval(include_str!("ui_bench.js").replace("__MODE__", &mode));
+                    }
+                });
+            }
             libmpv_bench::maybe_start(app);
 
             Ok(())
@@ -1267,9 +1331,11 @@ pub fn run() {
             commands::libmpv_set_bounds,
             commands::get_main_window_hwnd,
             commands::set_pip_mode,
+            commands::show_main_window,
             commands::toggle_companion_window,
             commands::set_companion_click_through,
             commands::set_companion_scale,
+            commands::set_companion_chat_open,
             commands::get_update_status,
             commands::check_for_updates,
             commands::install_update,
@@ -1327,6 +1393,8 @@ pub fn ensure_main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow
     let win = main_builder
         .build()
         .map_err(|err| format!("Failed to create main window: {err}"))?;
+    #[cfg(windows)]
+    tray::track_main_minimization(&win);
     let _ = win.show();
     let _ = win.set_focus();
     Ok(win)

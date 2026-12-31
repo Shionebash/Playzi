@@ -1,6 +1,8 @@
 import { api } from "../api.js";
+import { UI_ICONS } from "../icons.js";
 import { $, state } from "../state.js";
 import { escapeHtml, thumbSrc, toast } from "../utils.js";
+import { attachModalA11y } from "./modals.js";
 
 export function openUniversalImportModal(onSaved) {
   const root = $("#modalRoot");
@@ -12,50 +14,56 @@ export function openUniversalImportModal(onSaved) {
 
   root.innerHTML = `
     <div class="modal-backdrop" id="universalImportBackdrop">
-      <div class="modal-card" style="max-width:680px;width:94vw;max-height:86vh;display:flex;flex-direction:column">
-        <div class="section-hdr" style="margin-bottom:10px">
-          <span class="section-title">Importador Universal de Playlists</span>
-          <button type="button" class="icon-btn" id="closeUniversalImport" title="Cerrar">×</button>
+      <div class="modal modal--wide">
+        <div class="modal-header">
+          <h2 class="section-title">Importador Universal de Playlists</h2>
+          <button type="button" class="icon-btn" id="closeUniversalImport" title="Cerrar" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
         </div>
-        <p class="meta" style="margin-bottom:12px">
-          Importa archivos <strong>.m3u / .m3u8</strong>, JSON, listas de texto (<code>Artista - Canción</code>) o URLs públicas.
-        </p>
+        <div class="modal-body" style="display:flex;flex-direction:column;min-height:0;overflow:hidden">
+          <p class="meta" style="margin-bottom:12px">
+            Importa archivos <strong>.m3u / .m3u8</strong>, JSON, listas de texto (<code>Artista - Canción</code>) o URLs públicas.
+          </p>
 
-        <div id="uniImportStep1" style="display:flex;flex-direction:column;gap:10px;overflow:auto">
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <label class="btn btn-ghost btn-sm" style="cursor:pointer">
-              📂 Cargar archivo (.m3u, .m3u8, .txt, .json)
-              <input type="file" id="uniImportFile" accept=".m3u,.m3u8,.txt,.json" style="display:none">
-            </label>
-            <select id="uniImportScope" class="form-input" style="width:auto;min-width:150px">
-              <option value="music">Resolver en YT Music</option>
-              <option value="youtube">Resolver en YouTube</option>
-            </select>
+          <div id="uniImportStep1" style="display:flex;flex-direction:column;gap:10px;overflow:auto">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <label class="btn btn-ghost btn-sm btn-with-ico" style="cursor:pointer">
+                ${UI_ICONS.folder(15)}<span>Cargar archivo (.m3u, .m3u8, .txt, .json)</span>
+                <input type="file" id="uniImportFile" accept=".m3u,.m3u8,.txt,.json" style="display:none">
+              </label>
+              <select id="uniImportScope" class="form-input" style="width:auto;min-width:150px">
+                <option value="music">Resolver en YT Music</option>
+                <option value="youtube">Resolver en YouTube</option>
+              </select>
+            </div>
+            <input id="uniImportUrl" class="form-input" placeholder="O pega una URL pública de playlist (opcional)...">
+            <textarea id="uniImportText" class="form-input" rows="7" placeholder="#EXTM3U&#10;#EXTINF:215,Kavinsky - Nightcall&#10;o una canción por línea:&#10;Daft Punk - Instant Crush&#10;Nujabes - Feather"></textarea>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" id="uniCancelBtn">Cancelar</button>
+              <button type="button" class="btn btn-primary" id="uniParseBtn">Analizar y buscar coincidencias</button>
+            </div>
           </div>
-          <input id="uniImportUrl" class="form-input" placeholder="O pega una URL pública de playlist (opcional)...">
-          <textarea id="uniImportText" class="form-input" rows="7" placeholder="#EXTM3U&#10;#EXTINF:215,Kavinsky - Nightcall&#10;o una canción por línea:&#10;Daft Punk - Instant Crush&#10;Nujabes - Feather"></textarea>
-          <div style="display:flex;gap:8px;justify-content:flex-end">
-            <button type="button" class="btn btn-ghost" id="uniCancelBtn">Cancelar</button>
-            <button type="button" class="btn btn-primary" id="uniParseBtn">Analizar y buscar coincidencias</button>
-          </div>
-        </div>
 
-        <div id="uniImportStep2" class="hidden" style="display:flex;flex-direction:column;gap:10px;min-height:0;flex:1">
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <input id="uniPlaylistName" class="form-input" style="flex:1;min-width:200px" placeholder="Nombre de la playlist">
-            <span class="meta" id="uniResolveSummary"></span>
-          </div>
-          <div id="uniResolvedList" style="overflow:auto;max-height:46vh;display:flex;flex-direction:column;gap:6px;padding-right:4px"></div>
-          <div style="display:flex;gap:8px;justify-content:space-between;align-items:center;padding-top:6px">
-            <button type="button" class="btn btn-ghost" id="uniBackBtn">← Volver</button>
-            <button type="button" class="btn btn-primary" id="uniSaveBtn">Guardar playlist</button>
+          <div id="uniImportStep2" class="hidden" style="display:flex;flex-direction:column;gap:10px;min-height:0;flex:1">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <input id="uniPlaylistName" class="form-input" style="flex:1;min-width:200px" placeholder="Nombre de la playlist">
+              <span class="meta" id="uniResolveSummary"></span>
+            </div>
+            <div id="uniResolvedList" style="overflow:auto;max-height:46vh;display:flex;flex-direction:column;gap:6px;padding-right:4px"></div>
+            <div class="modal-actions" style="justify-content:space-between">
+              <button type="button" class="btn btn-ghost" id="uniBackBtn">← Volver</button>
+              <button type="button" class="btn btn-primary" id="uniSaveBtn">Guardar playlist</button>
+            </div>
           </div>
         </div>
       </div>
     </div>
   `;
 
-  const close = () => { root.innerHTML = ""; };
+  const backdrop = $("#universalImportBackdrop");
+  const ctrl = attachModalA11y(backdrop, () => {
+    if (root.contains(backdrop)) root.innerHTML = "";
+  });
+  const close = () => ctrl.close();
   $("#closeUniversalImport")?.addEventListener("click", close);
   $("#uniCancelBtn")?.addEventListener("click", close);
   $("#universalImportBackdrop")?.addEventListener("click", (ev) => {

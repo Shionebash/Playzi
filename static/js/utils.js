@@ -219,12 +219,219 @@ export function dedupeHistoryItems(items) {
   return out;
 }
 
-export function toast(message) {
-  const el = $("#toast");
-  el.textContent = message;
-  el.classList.remove("hidden");
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => el.classList.add("hidden"), 4200);
+export function toast(message, opts = {}) {
+  const stack = $("#toast");
+  if (!stack) return { close: () => {} };
+  const normalized = typeof opts === "string" ? { type: opts } : (opts || {});
+  const duration = Number.isFinite(normalized.duration) ? normalized.duration : 4200;
+  const actionLabel = normalized.actionLabel || "";
+  const onAction = typeof normalized.onAction === "function" ? normalized.onAction : null;
+  const type = normalized.type || "";
+
+  stack.classList.remove("hidden");
+
+  while (stack.querySelectorAll(".toast-item:not(.is-closing)").length >= 3) {
+    const oldest = stack.querySelector(".toast-item:not(.is-closing)");
+    if (oldest) oldest.remove();
+    else break;
+  }
+
+  const item = document.createElement("div");
+  item.className = `toast-item${type ? ` toast-item--${type}` : ""}`;
+  item.setAttribute("role", type === "err" || type === "error" ? "alert" : "status");
+
+  const msgEl = document.createElement("span");
+  msgEl.className = "toast-msg";
+  msgEl.textContent = String(message ?? "");
+  item.appendChild(msgEl);
+
+  let timer = null;
+  let closed = false;
+  let remaining = duration;
+  let startedAt = Date.now();
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    item.classList.add("is-closing");
+    setTimeout(() => item.remove(), 130);
+  };
+
+  if (actionLabel && onAction) {
+    const actBtn = document.createElement("button");
+    actBtn.type = "button";
+    actBtn.className = "toast-action";
+    actBtn.textContent = actionLabel;
+    actBtn.addEventListener("click", () => {
+      close();
+      try { onAction(); } catch (_) {}
+    });
+    item.appendChild(actBtn);
+  }
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close";
+  closeBtn.setAttribute("aria-label", "Cerrar aviso");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", close);
+  item.appendChild(closeBtn);
+
+  const schedule = (ms) => {
+    clearTimeout(timer);
+    if (ms <= 0) return;
+    startedAt = Date.now();
+    remaining = ms;
+    timer = setTimeout(close, ms);
+  };
+
+  const pause = () => {
+    if (closed || !timer) return;
+    clearTimeout(timer);
+    timer = null;
+    remaining = Math.max(800, remaining - (Date.now() - startedAt));
+  };
+
+  item.addEventListener("pointerenter", pause);
+  item.addEventListener("focusin", pause);
+  item.addEventListener("pointerleave", () => { if (!closed && !item.contains(document.activeElement)) schedule(remaining); });
+  item.addEventListener("focusout", () => { if (!closed && !item.matches(":hover")) schedule(remaining); });
+
+  stack.appendChild(item);
+  schedule(duration);
+  return { close };
+}
+
+let _activeContextMenuClose = null;
+let _activeContextMenuAnchor = null;
+
+export function closeContextMenu({ restoreFocus = false } = {}) {
+  if (_activeContextMenuClose) {
+    const fn = _activeContextMenuClose;
+    _activeContextMenuClose = null;
+    _activeContextMenuAnchor = null;
+    fn(restoreFocus);
+  }
+}
+
+export function openContextMenu(anchorEl, items = []) {
+  const wasSameAnchor = Boolean(anchorEl && _activeContextMenuAnchor === anchorEl);
+  closeContextMenu({ restoreFocus: false });
+  if (wasSameAnchor || !anchorEl || !Array.isArray(items) || !items.length) return;
+
+  const popover = document.createElement("div");
+  popover.className = "pz-menu-popover";
+  popover.setAttribute("role", "menu");
+  popover.style.position = "fixed";
+  popover.style.left = "0px";
+  popover.style.top = "0px";
+  popover.style.visibility = "hidden";
+
+  const focusableButtons = [];
+  for (const it of items) {
+    if (!it) continue;
+    if (it.separator) {
+      const sep = document.createElement("div");
+      sep.className = "pz-menu-sep";
+      sep.setAttribute("role", "separator");
+      popover.appendChild(sep);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `pz-menu-item${it.danger ? " pz-menu-item--danger" : ""}`;
+    btn.setAttribute("role", "menuitem");
+    if (it.disabled) btn.disabled = true;
+    btn.innerHTML = `${it.icon ? `<span class="pz-menu-ico" aria-hidden="true">${it.icon}</span>` : ""}<span>${escapeHtml(it.label || "")}</span>`;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (it.disabled) return;
+      closeContextMenu({ restoreFocus: false });
+      if (typeof it.onSelect === "function") {
+        it.onSelect();
+      }
+    });
+    popover.appendChild(btn);
+    if (!it.disabled) focusableButtons.push(btn);
+  }
+
+  document.body.appendChild(popover);
+
+  const rect = anchorEl.getBoundingClientRect();
+  const popRect = popover.getBoundingClientRect();
+  const margin = 8;
+  let left = rect.right - popRect.width;
+  if (left < margin) left = Math.max(margin, rect.left);
+  if (left + popRect.width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - popRect.width - margin);
+  }
+  let top = rect.bottom + 4;
+  if (top + popRect.height > window.innerHeight - margin) {
+    const above = rect.top - popRect.height - 4;
+    top = above >= margin ? above : Math.max(margin, window.innerHeight - popRect.height - margin);
+  }
+  popover.style.left = `${Math.round(left)}px`;
+  popover.style.top = `${Math.round(top)}px`;
+  popover.style.visibility = "visible";
+
+  anchorEl.setAttribute("aria-expanded", "true");
+
+  const onPointerDown = (ev) => {
+    if (!popover.contains(ev.target) && !anchorEl.contains(ev.target)) {
+      closeContextMenu({ restoreFocus: false });
+    }
+  };
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeContextMenu({ restoreFocus: true });
+      return;
+    }
+    if (!focusableButtons.length) return;
+    const curIdx = focusableButtons.indexOf(document.activeElement);
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      focusableButtons[(curIdx + 1) % focusableButtons.length].focus();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      focusableButtons[(curIdx - 1 + focusableButtons.length) % focusableButtons.length].focus();
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      focusableButtons[0].focus();
+    } else if (ev.key === "End") {
+      ev.preventDefault();
+      focusableButtons[focusableButtons.length - 1].focus();
+    }
+  };
+  const onResize = () => closeContextMenu({ restoreFocus: false });
+  const onScroll = (ev) => {
+    if (ev.target && popover.contains(ev.target)) return;
+    closeContextMenu({ restoreFocus: false });
+  };
+
+  document.addEventListener("pointerdown", onPointerDown, true);
+  document.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("resize", onResize);
+  window.addEventListener("scroll", onScroll, true);
+
+  _activeContextMenuAnchor = anchorEl;
+  _activeContextMenuClose = (restoreFocus) => {
+    document.removeEventListener("pointerdown", onPointerDown, true);
+    document.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("resize", onResize);
+    window.removeEventListener("scroll", onScroll, true);
+    anchorEl.setAttribute("aria-expanded", "false");
+    popover.remove();
+    if (restoreFocus && typeof anchorEl.focus === "function") {
+      try { anchorEl.focus(); } catch (_) {}
+    }
+  };
+
+  if (focusableButtons.length) {
+    focusableButtons[0].focus({ preventScroll: true });
+  }
 }
 
 export function _formatTime(sec) {

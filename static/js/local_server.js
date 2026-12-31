@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { getMascotAudioLevels } from "./player/audio.js";
 import { _currentPlaybackPosition, _getAudioEl, applyRustQueueSession } from "./player/engine.js";
 import { getActiveLyricState } from "./player/lyrics.js";
-import { resolveMascotState } from "./player/mascot.js";
+import { resolveMascotState } from "./companion/mascot.js";
 import { IS_TAURI, state } from "./state.js";
 import { escapeHtml, toast } from "./utils.js";
 
@@ -36,7 +36,7 @@ function _buildSnapshot() {
   if (native?.active) {
     volume = Number.isFinite(Number(native.volume)) ? Number(native.volume) / 100 : 0.8;
     muted = Boolean(native.muted);
-  } else if (state.player.sourceContext === "music" || state.player.audioOnly) {
+  } else if (Boolean(state.player.audioOnly)) {
     if (audioEl) {
       volume = Number.isFinite(audioEl.volume) ? audioEl.volume : 0.8;
       muted = Boolean(audioEl.muted);

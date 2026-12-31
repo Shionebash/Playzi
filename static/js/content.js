@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { state } from "./state.js";
 import { escapeHtml, toast } from "./utils.js";
 import { renderHome, renderRecom, renderSearch, renderShorts } from "./views/home.js";
-import { setCompanionSuspended, startMascotSync, stopMascotSync, updateMascotWidgets } from "./player/mascot.js";
+import { setCompanionSuspended, startMascotSync, stopMascotSync, updateMascotWidgets } from "./companion/mascot.js";
 
 const scopes = { home: "Inicio", search: "Búsqueda", recommendations: "Recomendados" };
 const kinds = { keyword: "Palabra clave", channel_id: "ID de canal", shorts: "Shorts" };
@@ -109,10 +109,17 @@ async function change(button) {
   if (action === "save") return toast("Preferencias del canal guardadas");
   redraw();
   if (action === "hide") {
-    toast("Canal oculto en Inicio y Recomendados ");
-    const el = document.querySelector("#toast");
-    el.style.pointerEvents = "auto";
-    el.insertAdjacentHTML("beforeend", `<button type="button" class="btn btn-ghost" data-content="delete" data-rule="${state.content.added}">Deshacer</button>`);
+    const ruleId = state.content.added;
+    toast("Canal oculto en Inicio y Recomendados", {
+      actionLabel: "Deshacer",
+      onAction: async () => {
+        try {
+          state.content = await api.post("/api/content", { action: "delete", id: Number(ruleId) });
+          redraw();
+          toast("Canal restaurado");
+        } catch (err) { toast(err.message); }
+      },
+    });
   } else toast("Filtros actualizados");
 }
 

@@ -905,3 +905,164 @@ pub(super) fn decode_xml_entities(input: &str) -> String {
         .replace("&#39;", "'")
         .replace("&apos;", "'")
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptionCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+}
+
+fn parse_vtt_timestamp(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().split_whitespace().next()?;
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [mm, ss] => (0.0, mm.parse::<f64>().ok()?, ss.replace(',', ".").parse::<f64>().ok()?),
+        [hh, mm, ss] => (
+            hh.parse::<f64>().ok()?,
+            mm.parse::<f64>().ok()?,
+            ss.replace(',', ".").parse::<f64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if !h.is_finite() || !m.is_finite() || !s.is_finite() {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+pub fn parse_vtt_cues(vtt: &str) -> Vec<CaptionCue> {
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let mut cues: Vec<CaptionCue> = Vec::new();
+    let normalized = vtt.replace("\r\n", "\n").replace('\r', "\n");
+
+    for block in normalized.split("\n\n") {
+        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+        let mut timing_line = None;
+        for line in lines.by_ref() {
+            if line.contains("-->") {
+                timing_line = Some(line);
+                break;
+            }
+        }
+        let Some(timing) = timing_line else {
+            continue;
+        };
+        let Some((start_raw, end_raw)) = timing.split_once("-->") else {
+            continue;
+        };
+        let (Some(start_secs), Some(end_secs)) =
+            (parse_vtt_timestamp(start_raw), parse_vtt_timestamp(end_raw))
+        else {
+            continue;
+        };
+        let joined = lines.collect::<Vec<_>>().join(" ");
+        let stripped = tag_re.replace_all(&joined, "");
+        let decoded = decode_xml_entities(&stripped);
+        let clean = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(prev) = cues.last() {
+            if prev.text.eq_ignore_ascii_case(&clean) {
+                continue;
+            }
+        }
+        cues.push(CaptionCue {
+            start_secs,
+            end_secs: end_secs.max(start_secs),
+            text: clean,
+        });
+    }
+    cues
+}
+
+fn lang_matches(track_lang: &str, target: &str) -> bool {
+    let tl = track_lang.trim().to_ascii_lowercase();
+    let tg = target.trim().to_ascii_lowercase();
+    if tg.is_empty() {
+        return false;
+    }
+    let tl_base = tl.split('-').next().unwrap_or(&tl);
+    let tg_base = tg.split('-').next().unwrap_or(&tg);
+    tl == tg || tl_base == tg_base
+}
+
+pub fn select_best_caption_track<'a>(
+    tracks: &'a [CaptionTrack],
+    preferred_lang: Option<&str>,
+) -> Option<&'a CaptionTrack> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let pref = preferred_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let rank = |t: &CaptionTrack| -> (u8, u8) {
+        let lang_rank = if pref.is_some_and(|p| lang_matches(&t.language_code, p)) {
+            0
+        } else if lang_matches(&t.language_code, "es") {
+            1
+        } else if lang_matches(&t.language_code, "en") {
+            2
+        } else {
+            3
+        };
+        let auto_rank = if t.is_auto { 1 } else { 0 };
+        (lang_rank, auto_rank)
+    };
+
+    tracks.iter().min_by_key(|t| rank(t))
+}
+
+pub fn slice_caption_window(
+    cues: &[CaptionCue],
+    at_secs: f64,
+    half_window_secs: f64,
+    max_chars: usize,
+) -> String {
+    if cues.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let center = if at_secs.is_finite() { at_secs.max(0.0) } else { 0.0 };
+    let half = if half_window_secs.is_finite() {
+        half_window_secs.max(0.0)
+    } else {
+        45.0
+    };
+    let win_start = (center - half).max(0.0);
+    let win_end = center + half;
+
+    let mut out = String::new();
+    let mut prev_norm = String::new();
+    for cue in cues {
+        if cue.end_secs < win_start || cue.start_secs > win_end {
+            continue;
+        }
+        let text = cue.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let norm = text.to_ascii_lowercase();
+        if !prev_norm.is_empty() && (norm == prev_norm || prev_norm.ends_with(&norm)) {
+            continue;
+        }
+        let sep = if out.is_empty() { "" } else { " " };
+        let needed = sep.chars().count() + text.chars().count();
+        let cur_len = out.chars().count();
+        if cur_len + needed > max_chars {
+            let remaining = max_chars.saturating_sub(cur_len + sep.chars().count());
+            if remaining > 12 {
+                out.push_str(sep);
+                out.extend(text.chars().take(remaining));
+            }
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(text);
+        prev_norm = norm;
+    }
+    out
+}

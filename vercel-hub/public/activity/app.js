@@ -19,7 +19,7 @@ const el = {
   progressFill: document.getElementById("progress-fill"),
 };
 
-const ACTIVITY_VERSION = "v1.5.2";
+const ACTIVITY_VERSION = "v1.5.3";
 const DIRECT_POLL_INTERVAL_MS = 800;
 const FALLBACK_POLL_INTERVAL_MS = 1200;
 const SYNC_LOOP_INTERVAL_MS = 200;

@@ -16,8 +16,8 @@
 const result = document.querySelector("#result");
 try {
   const rigs = await Promise.all([
-    import("../static/js/player/mascot_rig.js"),
-    import("../crates/playzi-desktop/dist/js/player/mascot_rig.js"),
+    import("../static/js/companion/rig/mascot_rig.js"),
+    import("../crates/playzi-desktop/dist/js/companion/rig/mascot_rig.js"),
   ].map(async module => {
     const { loadMascotRigAssets, MascotRigController } = await module;
     await loadMascotRigAssets();

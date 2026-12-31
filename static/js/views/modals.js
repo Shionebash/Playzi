@@ -1,9 +1,179 @@
 import { api } from "../api.js";
 import { refreshLists, refreshSummary } from "../auth.js";
-import { notifyMascotSessionEvent } from "../player/mascot.js";
+import { UI_ICONS } from "../icons.js";
+import { notifyMascotSessionEvent } from "../companion/mascot.js";
 import { $, DEFAULT_MUSIC_SEARCH_LIMIT, IS_TAURI, state } from "../state.js";
 import { setView } from "../theme.js";
 import { escapeHtml, findMatchingPlaylistByUrl, pickFolder, thumbSrc, toast } from "../utils.js";
+
+export function attachModalA11y(backdrop, onClose, { initialFocus } = {}) {
+  if (!backdrop) return { close: () => onClose?.() };
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const dialog = backdrop.querySelector(".modal") || backdrop;
+  if (!dialog.hasAttribute("role")) dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+
+  let closed = false;
+  const getFocusables = () => [...dialog.querySelectorAll(
+    'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  )].filter((el) => el.offsetParent !== null || el === document.activeElement);
+
+  const onKeyDown = (ev) => {
+    if (closed) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      close();
+      return;
+    }
+    if (ev.key === "Tab") {
+      const focusables = getFocusables();
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey) {
+        if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", onKeyDown, true);
+    backdrop.classList.add("is-closing");
+    setTimeout(() => {
+      onClose?.();
+      if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+        try { prevActive.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }, 130);
+  };
+
+  document.addEventListener("keydown", onKeyDown, true);
+  requestAnimationFrame(() => {
+    if (closed) return;
+    if (initialFocus && typeof initialFocus.focus === "function") {
+      initialFocus.focus({ preventScroll: true });
+    } else {
+      const focusables = getFocusables();
+      if (focusables.length) focusables[0].focus({ preventScroll: true });
+    }
+  });
+
+  return { close };
+}
+
+export function openConfirmModal({
+  title = "Confirmar",
+  message = "",
+  confirmLabel = "Confirmar",
+  cancelLabel = "Cancelar",
+  danger = false,
+} = {}) {
+  const root = $("#modalRoot");
+  if (!root) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    root.innerHTML = `
+      <div class="modal-backdrop" id="confirmModalBackdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+          <div class="modal-header">
+            <h2 id="confirmModalTitle">${escapeHtml(title)}</h2>
+            <button class="icon-btn" id="confirmModalX" type="button" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
+          </div>
+          <div class="modal-body">
+            ${message ? `<p style="margin:0">${escapeHtml(message)}</p>` : ""}
+          </div>
+          <div class="modal-actions">
+            <button class="btn btn-ghost" type="button" id="confirmModalCancel">${escapeHtml(cancelLabel)}</button>
+            <button class="btn ${danger ? "btn-danger" : "btn-primary"}" type="button" id="confirmModalOk">${escapeHtml(confirmLabel)}</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const backdrop = document.getElementById("confirmModalBackdrop");
+    const ctrl = attachModalA11y(backdrop, () => {
+      if (root.contains(backdrop)) root.innerHTML = "";
+      finish(false);
+    }, { initialFocus: document.getElementById(danger ? "confirmModalCancel" : "confirmModalOk") });
+    document.getElementById("confirmModalX").onclick = () => ctrl.close();
+    document.getElementById("confirmModalCancel").onclick = () => ctrl.close();
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) ctrl.close(); });
+    document.getElementById("confirmModalOk").onclick = () => {
+      finish(true);
+      ctrl.close();
+    };
+  });
+}
+
+export function openPromptModal({
+  title = "Editar",
+  label = "",
+  initialValue = "",
+  placeholder = "",
+  confirmLabel = "Guardar",
+  cancelLabel = "Cancelar",
+} = {}) {
+  const root = $("#modalRoot");
+  if (!root) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    root.innerHTML = `
+      <div class="modal-backdrop" id="promptModalBackdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="promptModalTitle">
+          <div class="modal-header">
+            <h2 id="promptModalTitle">${escapeHtml(title)}</h2>
+            <button class="icon-btn" id="promptModalX" type="button" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
+          </div>
+          <form id="promptModalForm">
+            <div class="modal-body">
+              <div class="field">
+                ${label ? `<label for="promptModalInput">${escapeHtml(label)}</label>` : ""}
+                <input id="promptModalInput" class="form-input" value="${escapeHtml(initialValue)}" placeholder="${escapeHtml(placeholder)}" autocomplete="off">
+              </div>
+            </div>
+            <div class="modal-actions">
+              <button class="btn btn-ghost" type="button" id="promptModalCancel">${escapeHtml(cancelLabel)}</button>
+              <button class="btn btn-primary" type="submit">${escapeHtml(confirmLabel)}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    const backdrop = document.getElementById("promptModalBackdrop");
+    const input = document.getElementById("promptModalInput");
+    const ctrl = attachModalA11y(backdrop, () => {
+      if (root.contains(backdrop)) root.innerHTML = "";
+      finish(null);
+    }, { initialFocus: input });
+    if (input) input.select();
+    document.getElementById("promptModalX").onclick = () => ctrl.close();
+    document.getElementById("promptModalCancel").onclick = () => ctrl.close();
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) ctrl.close(); });
+    document.getElementById("promptModalForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      finish(input ? input.value : "");
+      ctrl.close();
+    });
+  });
+}
 
 export function openAddToPlaylistModal(url, meta) {
   const playlists = state.playlists;
@@ -14,7 +184,7 @@ export function openAddToPlaylistModal(url, meta) {
       <div class="modal">
         <div class="modal-header">
           <strong>Agregar a playlist</strong>
-          <button class="icon-btn" id="modalClose" type="button">×</button>
+          <button class="icon-btn" id="modalClose" type="button" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
         </div>
         <div class="modal-body">
           ${playlists.length ? `
@@ -28,7 +198,7 @@ export function openAddToPlaylistModal(url, meta) {
             </div>
           ` : `<p class="meta">Sin playlists. Crea una primero.</p>`}
           <hr style="margin:12px 0; border-color: var(--br)">
-          <form id="newPlaylistInlineForm" class="inline-form">
+          <form id="newPlaylistInlineForm" class="inline-form inline-form--2col">
             <input class="form-input" name="name" placeholder="Nueva playlist..." required>
             <button class="btn btn-primary" type="submit">Crear y agregar</button>
           </form>
@@ -37,10 +207,14 @@ export function openAddToPlaylistModal(url, meta) {
     </div>
   `;
 
-  const close = () => { root.innerHTML = ""; };
+  const backdrop = document.getElementById("modalBackdrop");
+  const ctrl = attachModalA11y(backdrop, () => {
+    if (root.contains(backdrop)) root.innerHTML = "";
+  });
+  const close = () => ctrl.close();
   document.getElementById("modalClose").onclick = close;
-  document.getElementById("modalBackdrop").addEventListener("click", (e) => {
-    if (e.target === document.getElementById("modalBackdrop")) close();
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop) close();
   });
 
   // add to existing playlist
@@ -84,34 +258,39 @@ export function openDownloadModal(item, kind, presetCollection = "") {
   const currentDir = () => String(state.config?.[dirKey] || state.config?.mediaRoot || "");
 
   root.innerHTML = `
-    <div class="modal-backdrop">
+    <div class="modal-backdrop" id="downloadModalBackdrop">
       <div class="modal">
-        <h2>${escapeHtml(isAudio ? "Descargar audio" : "Descargar video")}</h2>
-        <p>${escapeHtml(item.title)}</p>
-        ${isAudio ? `
-          <div class="field">
-            <label>Formato de audio</label>
-            <div class="pills">
-              ${[["opus", "OPUS"], ["mp3", "MP3"], ["m4a", "M4A"]].map(([fmt, label]) => `<button class="pill ${audioFormat === fmt ? "active" : ""}" type="button" data-audio-format="${fmt}">${label}</button>`).join("")}
-            </div>
-          </div>
-        ` : `
-          <div class="field">
-            <label>Calidad</label>
-            <div class="pills">
-              ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-quality="${q}">${q}</button>`).join("")}
-            </div>
-          </div>
-        `}
-        <div class="field">
-          <label>Colección</label>
-          <input id="collectionInput" class="form-input" placeholder="Opcional" value="${escapeHtml(presetCollection)}">
+        <div class="modal-header">
+          <h2>${escapeHtml(isAudio ? "Descargar audio" : "Descargar video")}</h2>
+          <button class="icon-btn" type="button" id="cancelModalX" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
         </div>
-        <div class="field">
-          <label>Carpeta de destino (${isAudio ? "Música" : "Vídeos"})</label>
-          <div class="modal-folder-preview">
-            <span class="modal-folder-path" id="downloadModalDirPreview" title="${escapeHtml(currentDir())}">${escapeHtml(currentDir() || "Predeterminada")}</span>
-            ${IS_TAURI ? `<button class="btn btn-subtle btn-sm" type="button" id="downloadModalPickDir">Cambiar...</button>` : ""}
+        <div class="modal-body">
+          <p>${escapeHtml(item.title)}</p>
+          ${isAudio ? `
+            <div class="field">
+              <label>Formato de audio</label>
+              <div class="pills">
+                ${[["opus", "OPUS"], ["mp3", "MP3"], ["m4a", "M4A"]].map(([fmt, label]) => `<button class="pill ${audioFormat === fmt ? "active" : ""}" type="button" data-audio-format="${fmt}">${label}</button>`).join("")}
+              </div>
+            </div>
+          ` : `
+            <div class="field">
+              <label>Calidad</label>
+              <div class="pills">
+                ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-quality="${q}">${q}</button>`).join("")}
+              </div>
+            </div>
+          `}
+          <div class="field">
+            <label>Colección</label>
+            <input id="collectionInput" class="form-input" placeholder="Opcional" value="${escapeHtml(presetCollection)}">
+          </div>
+          <div class="field">
+            <label>Carpeta de destino (${isAudio ? "Música" : "Vídeos"})</label>
+            <div class="modal-folder-preview">
+              <span class="modal-folder-path" id="downloadModalDirPreview" title="${escapeHtml(currentDir())}">${escapeHtml(currentDir() || "Predeterminada")}</span>
+              ${IS_TAURI ? `<button class="btn btn-subtle btn-sm" type="button" id="downloadModalPickDir">Cambiar...</button>` : ""}
+            </div>
           </div>
         </div>
         <div class="modal-actions">
@@ -121,6 +300,10 @@ export function openDownloadModal(item, kind, presetCollection = "") {
       </div>
     </div>
   `;
+  const dlBackdrop = document.getElementById("downloadModalBackdrop");
+  const dlCtrl = attachModalA11y(dlBackdrop, () => {
+    if (root.contains(dlBackdrop)) root.innerHTML = "";
+  });
   root.querySelectorAll("[data-quality]").forEach((btn) => {
     btn.addEventListener("click", () => {
       quality = btn.dataset.quality;
@@ -155,11 +338,12 @@ export function openDownloadModal(item, kind, presetCollection = "") {
       }
     };
   }
-  $("#cancelModal").onclick = () => root.innerHTML = "";
-  $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) root.innerHTML = ""; };
+  $("#cancelModalX").onclick = () => dlCtrl.close();
+  $("#cancelModal").onclick = () => dlCtrl.close();
+  dlBackdrop.onclick = (ev) => { if (ev.target === dlBackdrop) dlCtrl.close(); };
   $("#confirmDownload").onclick = async () => {
     const collection = $("#collectionInput")?.value || "";
-    root.innerHTML = "";
+    dlCtrl.close();
     await startDownload(item, kind, isAudio ? null : quality, collection, isAudio ? audioFormat : null);
   };
 }
@@ -169,16 +353,21 @@ export function openDeleteLibraryModal(item, onDeleted = null) {
   if (!root || !item) return;
   const fileExists = item.fileExists !== false;
   root.innerHTML = `
-    <div class="modal-backdrop">
+    <div class="modal-backdrop" id="deleteLibModalBackdrop">
       <div class="modal">
-        <h2>Eliminar de la biblioteca</h2>
-        <p style="margin-bottom:8px"><strong>${escapeHtml(item.title || "Archivo local")}</strong></p>
-        ${item.path ? `<div class="modal-folder-path modal-folder-path--block" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</div>` : ""}
-        <p class="meta" style="margin-top:8px">
-          ${fileExists
-            ? `Tamaño: ${escapeHtml(item.size || "--")}. Elige si deseas quitar solo la entrada de Playzi o borrar también el archivo del disco.`
-            : "El archivo ya no existe en el disco. Puedes quitar esta entrada fantasma de la biblioteca."}
-        </p>
+        <div class="modal-header">
+          <h2>Eliminar de la biblioteca</h2>
+          <button class="icon-btn" type="button" id="cancelDeleteLibModalX" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
+        </div>
+        <div class="modal-body">
+          <p style="margin-bottom:8px"><strong>${escapeHtml(item.title || "Archivo local")}</strong></p>
+          ${item.path ? `<div class="modal-folder-path modal-folder-path--block" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</div>` : ""}
+          <p class="meta" style="margin-top:8px">
+            ${fileExists
+              ? `Tamaño: ${escapeHtml(item.size || "--")}. Elige si deseas quitar solo la entrada de Playzi o borrar también el archivo del disco.`
+              : "El archivo ya no existe en el disco. Puedes quitar esta entrada fantasma de la biblioteca."}
+          </p>
+        </div>
         <div class="modal-actions modal-actions--wrap">
           <button class="btn btn-ghost" type="button" id="cancelDeleteLibModal">Cancelar</button>
           <button class="btn btn-subtle" type="button" id="deleteLibOnlyBtn">Solo quitar de Playzi</button>
@@ -188,7 +377,11 @@ export function openDeleteLibraryModal(item, onDeleted = null) {
     </div>
   `;
 
-  const close = () => { root.innerHTML = ""; };
+  const delBackdrop = document.getElementById("deleteLibModalBackdrop");
+  const delCtrl = attachModalA11y(delBackdrop, () => {
+    if (root.contains(delBackdrop)) root.innerHTML = "";
+  });
+  const close = () => delCtrl.close();
   const perform = async (deleteFile) => {
     close();
     try {
@@ -200,8 +393,9 @@ export function openDeleteLibraryModal(item, onDeleted = null) {
       toast(err.message);
     }
   };
+  $("#cancelDeleteLibModalX").onclick = close;
   $("#cancelDeleteLibModal").onclick = close;
-  $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) close(); };
+  delBackdrop.onclick = (ev) => { if (ev.target === delBackdrop) close(); };
   $("#deleteLibOnlyBtn").onclick = () => perform(false);
   const diskBtn = $("#deleteLibDiskBtn");
   if (diskBtn) diskBtn.onclick = () => perform(true);
@@ -224,39 +418,44 @@ export function openPlaylistDownloadModal({
   const countLabel = itemCount ? ` · ${escapeHtml(String(itemCount))} canciones` : "";
 
   root.innerHTML = `
-    <div class="modal-backdrop">
+    <div class="modal-backdrop" id="plDlModalBackdrop">
       <div class="modal">
-        <h2>${escapeHtml(heading)}</h2>
-        <p>${escapeHtml(title || url || "Playlist")}${countLabel}</p>
-        <div class="field">
-          <label>Formato</label>
-          <div class="pills">
-            <button class="pill ${kind === "audio" ? "active" : ""}" type="button" data-pl-dl-kind="audio">Audio</button>
-            <button class="pill ${kind === "video" ? "active" : ""}" type="button" data-pl-dl-kind="video">Video</button>
-          </div>
+        <div class="modal-header">
+          <h2>${escapeHtml(heading)}</h2>
+          <button class="icon-btn" type="button" id="cancelPlDlModalX" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
         </div>
-        <div class="field" id="plDlQualityField" style="${kind === "audio" ? "display:none" : ""}">
-          <label>Calidad de video</label>
-          <div class="pills">
-            ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-pl-dl-quality="${q}">${q}</button>`).join("")}
-          </div>
-        </div>
-        ${isMix ? `
+        <div class="modal-body">
+          <p>${escapeHtml(title || url || "Playlist")}${countLabel}</p>
           <div class="field">
-            <label>Límite de canciones del mix</label>
+            <label>Formato</label>
             <div class="pills">
-              ${[25, 50, 100].map((n) => `<button class="pill ${n === 50 ? "active" : ""}" type="button" data-pl-dl-limit="${n}">${n}</button>`).join("")}
+              <button class="pill ${kind === "audio" ? "active" : ""}" type="button" data-pl-dl-kind="audio">Audio</button>
+              <button class="pill ${kind === "video" ? "active" : ""}" type="button" data-pl-dl-kind="video">Video</button>
             </div>
           </div>
-        ` : ""}
-        <div class="field">
-          <label>Colección / carpeta</label>
-          <input id="plDlCollection" class="form-input" placeholder="Nombre de carpeta/colección" value="${escapeHtml(title)}">
+          <div class="field" id="plDlQualityField" style="${kind === "audio" ? "display:none" : ""}">
+            <label>Calidad de video</label>
+            <div class="pills">
+              ${["4K", "1080p", "720p", "480p", "360p"].map((q) => `<button class="pill ${q === "1080p" ? "active" : ""}" type="button" data-pl-dl-quality="${q}">${q}</button>`).join("")}
+            </div>
+          </div>
+          ${isMix ? `
+            <div class="field">
+              <label>Límite de canciones del mix</label>
+              <div class="pills">
+                ${[25, 50, 100].map((n) => `<button class="pill ${n === 50 ? "active" : ""}" type="button" data-pl-dl-limit="${n}">${n}</button>`).join("")}
+              </div>
+            </div>
+          ` : ""}
+          <div class="field">
+            <label>Colección / carpeta</label>
+            <input id="plDlCollection" class="form-input" placeholder="Nombre de carpeta/colección" value="${escapeHtml(title)}">
+          </div>
+          <label class="field" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none">
+            <input id="plDlSkipExisting" type="checkbox" checked>
+            <span style="font-size:13px">Omitir canciones ya descargadas</span>
+          </label>
         </div>
-        <label class="field" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none">
-          <input id="plDlSkipExisting" type="checkbox" checked>
-          <span style="font-size:13px">Omitir canciones ya descargadas</span>
-        </label>
         <div class="modal-actions">
           <button class="btn btn-ghost" type="button" id="cancelPlDlModal">Cancelar</button>
           <button class="btn btn-primary" type="button" id="confirmPlDl">Descargar</button>
@@ -264,6 +463,10 @@ export function openPlaylistDownloadModal({
       </div>
     </div>
   `;
+  const plDlBackdrop = document.getElementById("plDlModalBackdrop");
+  const plDlCtrl = attachModalA11y(plDlBackdrop, () => {
+    if (root.contains(plDlBackdrop)) root.innerHTML = "";
+  });
 
   root.querySelectorAll("[data-pl-dl-kind]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -286,12 +489,13 @@ export function openPlaylistDownloadModal({
     });
   });
 
-  $("#cancelPlDlModal").onclick = () => { root.innerHTML = ""; };
-  $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) root.innerHTML = ""; };
+  $("#cancelPlDlModalX").onclick = () => plDlCtrl.close();
+  $("#cancelPlDlModal").onclick = () => plDlCtrl.close();
+  plDlBackdrop.onclick = (ev) => { if (ev.target === plDlBackdrop) plDlCtrl.close(); };
   $("#confirmPlDl").onclick = async () => {
     const collection = ($("#plDlCollection")?.value || "").trim();
     const skipExisting = Boolean($("#plDlSkipExisting")?.checked);
-    root.innerHTML = "";
+    plDlCtrl.close();
     const payload = {
       kind,
       quality: kind === "video" ? quality : null,
@@ -342,26 +546,31 @@ async function startPlaylistDownload(payload, isLocalPlaylist = false) {
 export function openImportPlaylistModal(url = "") {
   const root = $("#modalRoot");
   root.innerHTML = `
-    <div class="modal-backdrop">
+    <div class="modal-backdrop" id="importPlModalBackdrop">
       <div class="modal">
-        <h2>Importar playlist</h2>
-        <p>Pega una playlist de YouTube o YouTube Music y elige si quieres copiarla o mantenerla vinculada.</p>
-        <div class="field">
-          <label>URL</label>
-          <input id="importPlaylistUrl" class="form-input" value="${escapeHtml(url)}" placeholder="https://youtube.com/playlist?list=...">
+        <div class="modal-header">
+          <h2>Importar playlist</h2>
+          <button class="icon-btn" type="button" id="cancelImportPlaylistX" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
         </div>
-        <div id="importDuplicateBox" class="field" style="display:none;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12)">
-          <div id="importDuplicateMsg" class="meta" style="margin-bottom:8px;color:var(--text,#fff)"></div>
-          <div class="pills">
-            <button class="pill active" type="button" data-duplicate-action="update">Actualizar existente</button>
-            <button class="pill" type="button" data-duplicate-action="new">Crear nueva copia</button>
+        <div class="modal-body">
+          <p>Pega una playlist de YouTube o YouTube Music y elige si quieres copiarla o mantenerla vinculada.</p>
+          <div class="field">
+            <label>URL</label>
+            <input id="importPlaylistUrl" class="form-input" value="${escapeHtml(url)}" placeholder="https://youtube.com/playlist?list=...">
           </div>
-        </div>
-        <div class="field">
-          <label>Modo</label>
-          <div class="pills">
-            <button class="pill active" type="button" data-import-mode="copy">Copia local</button>
-            <button class="pill" type="button" data-import-mode="linked">Vinculada</button>
+          <div id="importDuplicateBox" class="field" style="display:none;padding:10px 12px;border-radius:10px;background:var(--bg3);border:1px solid var(--br)">
+            <div id="importDuplicateMsg" class="meta" style="margin-bottom:8px;color:var(--tx)"></div>
+            <div class="pills">
+              <button class="pill active" type="button" data-duplicate-action="update">Actualizar existente</button>
+              <button class="pill" type="button" data-duplicate-action="new">Crear nueva copia</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Modo</label>
+            <div class="pills">
+              <button class="pill active" type="button" data-import-mode="copy">Copia local</button>
+              <button class="pill" type="button" data-import-mode="linked">Vinculada</button>
+            </div>
           </div>
         </div>
         <div class="modal-actions">
@@ -371,6 +580,10 @@ export function openImportPlaylistModal(url = "") {
       </div>
     </div>
   `;
+  const impBackdrop = document.getElementById("importPlModalBackdrop");
+  const impCtrl = attachModalA11y(impBackdrop, () => {
+    if (root.contains(impBackdrop)) root.innerHTML = "";
+  }, { initialFocus: document.getElementById("importPlaylistUrl") });
   let mode = "copy";
   let duplicateAction = "update";
   let matchedPlaylist = null;
@@ -420,8 +633,9 @@ export function openImportPlaylistModal(url = "") {
   urlInput.addEventListener("input", () => syncDuplicateUi(urlInput.value, true));
   syncDuplicateUi(url, true);
 
-  $("#cancelImportPlaylist").onclick = () => root.innerHTML = "";
-  $(".modal-backdrop").onclick = (ev) => { if (ev.target.classList.contains("modal-backdrop")) root.innerHTML = ""; };
+  $("#cancelImportPlaylistX").onclick = () => impCtrl.close();
+  $("#cancelImportPlaylist").onclick = () => impCtrl.close();
+  impBackdrop.onclick = (ev) => { if (ev.target === impBackdrop) impCtrl.close(); };
   $("#confirmImportPlaylist").onclick = async () => {
     const target = urlInput.value.trim();
     if (!target) {
@@ -430,7 +644,7 @@ export function openImportPlaylistModal(url = "") {
     }
     const forceNew = Boolean(matchedPlaylist && duplicateAction === "new");
     const willUpdate = Boolean(matchedPlaylist && !forceNew);
-    root.innerHTML = "";
+    impCtrl.close();
     try {
       toast(willUpdate ? "Actualizando playlist..." : "Importando playlist...");
       const result = await api.post("/api/playlists/import", { url: target, mode, forceNew });
@@ -475,29 +689,35 @@ export function openAddSongToPlaylistModal(plId) {
   root.innerHTML = `
     <div class="modal-backdrop" id="addSongBackdrop">
       <div class="modal" style="max-width:560px;max-height:min(88vh,640px);display:flex;flex-direction:column;overflow:hidden">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;flex-shrink:0">
-          <strong style="font-size:15px">＋ Agregar canciones</strong>
-          <button class="icon-btn" id="addSongClose" type="button">×</button>
+        <div class="modal-header" style="flex-shrink:0">
+          <strong class="btn-with-ico" style="font-size:15px">${UI_ICONS.plus(16)}<span>Agregar canciones</span></strong>
+          <button class="icon-btn" id="addSongClose" type="button" title="Cerrar" aria-label="Cerrar">${UI_ICONS.close(16)}</button>
         </div>
-        <input class="form-input" id="addSongSearch" placeholder="Artista, canción o URL..." autocomplete="off" style="margin-bottom:8px;flex-shrink:0">
-        <div style="display:flex;gap:6px;margin-bottom:6px;flex-shrink:0">
-          ${[["music","Music"],["youtube","YouTube"],["all","Todo"]].map(([v,l]) =>
-            `<button class="pill${v === "music" ? " active" : ""}" type="button" data-add-scope="${v}">${l}</button>`
-          ).join("")}
+        <div class="modal-body" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden">
+          <input class="form-input" id="addSongSearch" placeholder="Artista, canción o URL..." autocomplete="off" style="margin-bottom:8px;flex-shrink:0">
+          <div style="display:flex;gap:6px;margin-bottom:6px;flex-shrink:0">
+            ${[["music","Music"],["youtube","YouTube"],["all","Todo"]].map(([v,l]) =>
+              `<button class="pill${v === "music" ? " active" : ""}" type="button" data-add-scope="${v}">${l}</button>`
+            ).join("")}
+          </div>
+          <div id="addSongMusicFilters" style="display:flex;gap:5px;margin-bottom:8px;flex-shrink:0;flex-wrap:wrap">
+            ${[["songs","Canciones"],["artists","Artistas"],["albums","Álbumes"],["videos","Videos"],["playlists","Listas"],["","Todo"]].map(([v,l]) =>
+              `<button class="pill${v === "songs" ? " active" : ""}" type="button" data-add-music-filter="${v}" style="font-size:11px">${l}</button>`
+            ).join("")}
+          </div>
+          <div id="addSongResults" style="overflow-y:auto;flex:1;min-height:0"></div>
         </div>
-        <div id="addSongMusicFilters" style="display:flex;gap:5px;margin-bottom:8px;flex-shrink:0;flex-wrap:wrap">
-          ${[["songs","Canciones"],["artists","Artistas"],["albums","Álbumes"],["videos","Videos"],["playlists","Listas"],["","Todo"]].map(([v,l]) =>
-            `<button class="pill${v === "songs" ? " active" : ""}" type="button" data-add-music-filter="${v}" style="font-size:11px">${l}</button>`
-          ).join("")}
-        </div>
-        <div id="addSongResults" style="overflow-y:auto;flex:1;min-height:0"></div>
       </div>
     </div>
   `;
-  const close = () => { root.innerHTML = ""; };
+  const addSongBackdrop = document.getElementById("addSongBackdrop");
+  const addSongCtrl = attachModalA11y(addSongBackdrop, () => {
+    if (root.contains(addSongBackdrop)) root.innerHTML = "";
+  }, { initialFocus: document.getElementById("addSongSearch") });
+  const close = () => addSongCtrl.close();
   document.getElementById("addSongClose").onclick = close;
-  document.getElementById("addSongBackdrop").addEventListener("click", (e) => {
-    if (e.target === document.getElementById("addSongBackdrop")) close();
+  addSongBackdrop.addEventListener("click", (e) => {
+    if (e.target === addSongBackdrop) close();
   });
   let addScope = "music";
   let addMusicFilter = "songs";
@@ -552,7 +772,7 @@ export function openAddSongToPlaylistModal(plId) {
               <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(item.title || "")}</div>
               <div style="font-size:11px;color:var(--tx2)">${escapeHtml(item.channel || "")}${item.durationText ? ` · ${escapeHtml(item.durationText)}` : ""}</div>
             </div>
-            <button class="btn ${added.has(item.url) ? "btn-primary" : "btn-ghost"}" type="button" style="flex-shrink:0;min-width:36px" data-add-url="${escapeHtml(item.url)}">${added.has(item.url) ? "✓" : "＋"}</button>
+            <button class="btn ${added.has(item.url) ? "btn-primary" : "btn-ghost"}" type="button" style="flex-shrink:0;min-width:36px;display:inline-flex;align-items:center;justify-content:center" data-add-url="${escapeHtml(item.url)}" aria-label="${added.has(item.url) ? "Agregado" : "Agregar"}">${added.has(item.url) ? UI_ICONS.check(15) : UI_ICONS.plus(15)}</button>
           </div>
         `).join("")}</div>`;
         resultsEl.querySelectorAll("[data-add-url]").forEach((btn) => {
@@ -567,7 +787,8 @@ export function openAddSongToPlaylistModal(plId) {
                 thumbnail: item.thumbnail || "", channel: item.channel || "", durationText: item.durationText || "",
               });
               added.add(url);
-              btn.textContent = "✓";
+              btn.innerHTML = UI_ICONS.check(15);
+              btn.setAttribute("aria-label", "Agregado");
               btn.classList.replace("btn-ghost", "btn-primary");
               const pl = state.playlists.find((p) => p.id === plId);
               if (pl && !pl.items.find((i) => i.url === url)) pl.items.push(item);

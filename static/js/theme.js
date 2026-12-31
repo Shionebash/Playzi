@@ -5,6 +5,7 @@ import { _getVideoMediaEl } from "./player/audio.js";
 import { _destroyPlayer } from "./player/engine.js";
 import { scheduleLibmpvBoundsSync } from "./player/libmpv_bridge.js";
 import { _hideMiniPlayer, _showMiniPlayer, renderWatch } from "./player/watch_ui.js";
+import { shouldKeepCompanionHubMounted, syncCompanionEmbeddedRig } from "./companion/mascot.js";
 import {
   $,
   $$,
@@ -15,6 +16,7 @@ import {
 } from "./state.js";
 import { _shortsEnabled, escapeHtml, thumbSrc } from "./utils.js";
 import { renderArtistView, renderChannelView, renderChannels } from "./views/channels.js";
+import { renderCompanionHub, stopCompanionHubVoice } from "./views/companion_hub.js";
 import { renderHome, renderRecom, renderSearch, renderShorts } from "./views/home.js";
 import {
   renderCollections,
@@ -49,6 +51,9 @@ export function setView(view) {
   if (view === "shorts" && !_shortsEnabled()) {
     view = "home";
   }
+  if (state.view === "companion" && view !== "companion") {
+    stopCompanionHubVoice();
+  }
   if (state.view === "watch" && view !== "watch") {
     if (state.player.current) {
       // keep player alive — show mini player
@@ -65,12 +70,23 @@ export function setView(view) {
     const isTarget = el.id === activeId;
     el.classList.toggle("hidden", !isTarget);
     // H3 anti-leak: clear hidden non-watch views so decoded thumbnail bitmaps are freed on navigation.
-    if (!isTarget && el.id !== "view-watch" && el.innerHTML) {
+    if (!isTarget && el.id !== "view-watch" && !(el.id === "view-companion" && shouldKeepCompanionHubMounted()) && el.innerHTML) {
       el.innerHTML = "";
     }
   });
-  $$(".nav-item[data-view]").forEach((el) => el.classList.toggle("active", el.dataset.view === view));
+  $$(".nav-item[data-view]").forEach((el) => {
+    const isActive = el.dataset.view === view;
+    el.classList.toggle("active", isActive);
+    if (isActive) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
+  });
+  const refreshFeedBtn = $("#toolbarRefreshFeedBtn");
+  if (refreshFeedBtn) {
+    const showRefresh = ["home", "recom", "music", "channels", "shorts"].includes(view);
+    refreshFeedBtn.classList.toggle("hidden", !showRefresh);
+  }
   render();
+  syncCompanionEmbeddedRig();
   scheduleLibmpvBoundsSync();
   _syncAmbientState();
   _ensurePartyViewPolling();
@@ -116,11 +132,12 @@ function _ambientIsEnabled() {
 }
 
 function _ambientUsesDynamicVideo() {
+  if (state.config?.uiAnimationsEnabled === false) return false;
   return Boolean(state.config?.dynamicAmbientLight);
 }
 
 function _ambientHiddenByVideoPip() {
-  const useMusicLayout = state.player.sourceContext === "music" || state.player.audioOnly;
+  const useMusicLayout = Boolean(state.player.audioOnly);
   return Boolean(state.player.pipMode && !useMusicLayout);
 }
 
@@ -353,7 +370,7 @@ export function _syncAmbientState() {
     _ambientStop();
     return;
   }
-  const useMusicLayout = state.player.sourceContext === "music" || state.player.audioOnly;
+  const useMusicLayout = Boolean(state.player.audioOnly);
   if (useMusicLayout) {
     _ambientStop();
     const artEl = document.getElementById("musicArt");
@@ -440,6 +457,13 @@ export function setUiColor(color, { persist = true } = {}) {
   localStorage.setItem("playzi-color", color);
   syncColorDots(color);
   if (state.config) state.config.uiColor = color;
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    try {
+      window.dispatchEvent(new CustomEvent("playzi-theme-changed", {
+        detail: { mode: state.theme || document.documentElement.dataset.theme || "dark", color },
+      }));
+    } catch (_) {}
+  }
   if (persist) {
     api.post("/api/config", { uiColor: color }).catch(() => {});
   }
@@ -458,6 +482,13 @@ export function setTheme(t, { persist = true } = {}) {
   if (_lastDynamicAccent && _isDynamicAlbumThemeEnabled()) {
     _applyDynamicAccentValues(_lastDynamicAccent);
   }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    try {
+      window.dispatchEvent(new CustomEvent("playzi-theme-changed", {
+        detail: { mode: t, color: document.documentElement.dataset.color || "pink" },
+      }));
+    } catch (_) {}
+  }
   if (state.view === "config") renderConfig();
   if (persist) {
     api.post("/api/config", { uiTheme: t }).catch(() => {});
@@ -465,7 +496,8 @@ export function setTheme(t, { persist = true } = {}) {
 }
 
 export function render() {
-  $("#downloadBadge").textContent = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length || "";
+  const dlBadge = $("#downloadBadge");
+  if (dlBadge) dlBadge.textContent = state.downloads.filter((d) => !["done", "error", "cancelled"].includes(d.status)).length || "";
   _updatePartyBadge();
   applyShortsVisibility();
   renderAuthStatus();
@@ -481,6 +513,7 @@ export function render() {
   if (state.view === "history") renderHistory();
   if (state.view === "stats") renderStats();
   if (state.view === "party") renderParty();
+  if (state.view === "companion") renderCompanionHub();
   if (state.view === "config") renderConfig();
   if (state.view === "watch") renderWatch();
   if (state.view === "channel") renderChannelView();

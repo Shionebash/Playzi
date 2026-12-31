@@ -1,3 +1,4 @@
+pub mod assistant;
 pub mod autosync;
 pub mod collections;
 pub mod companion;
@@ -9,6 +10,7 @@ pub mod diagnostics;
 pub mod discord;
 pub mod downloads;
 pub mod error;
+pub mod habits;
 pub mod history;
 pub mod local_server;
 mod local_server_pages;
@@ -52,7 +54,7 @@ mod tests {
         let store = ConfigStore::load_from_root(dir.path());
         let initial = store.public_config();
         assert_eq!(initial.app_port, 8765);
-        assert_eq!(initial.search_limit, 12);
+        assert_eq!(initial.search_limit, 24);
         assert_eq!(initial.queue_prefetch_count, 1);
         assert_eq!(initial.queue_prefetch_delay_secs, 30);
 

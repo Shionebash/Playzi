@@ -128,6 +128,73 @@ pub struct WeeklyRediscoveryRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CompanionHabitSettingsRow {
+    pub profile_id: String,
+    pub learning_enabled: bool,
+    pub style_adaptation_enabled: bool,
+    pub personalized_greeting_enabled: bool,
+    pub reset_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl Default for CompanionHabitSettingsRow {
+    fn default() -> Self {
+        Self {
+            profile_id: "default".to_string(),
+            learning_enabled: true,
+            style_adaptation_enabled: true,
+            personalized_greeting_enabled: true,
+            reset_at: None,
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionInteractionStyleRow {
+    pub profile_id: String,
+    pub messages_analyzed: u64,
+    pub warmth_score: f64,
+    pub casualness_score: f64,
+    pub playfulness_score: f64,
+    pub conciseness_score: f64,
+    pub emoji_affinity: f64,
+    pub last_greeting_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl Default for CompanionInteractionStyleRow {
+    fn default() -> Self {
+        Self {
+            profile_id: "default".to_string(),
+            messages_analyzed: 0,
+            warmth_score: 0.5,
+            casualness_score: 0.5,
+            playfulness_score: 0.4,
+            conciseness_score: 0.5,
+            emoji_affinity: 0.3,
+            last_greeting_at: None,
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionHabitMemoryRow {
+    pub id: i64,
+    pub profile_id: String,
+    pub kind: String,
+    pub key: String,
+    pub summary: String,
+    pub confidence: f64,
+    pub evidence_count: u64,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PairedDeviceRow {
     pub device_id: String,
     pub profile_id: String,
@@ -415,6 +482,44 @@ impl PlayziDb {
             ").map_err(db_err)?;
         }
 
+        if current < 5 {
+            tx.execute_batch("
+                CREATE TABLE IF NOT EXISTS companion_habit_settings (
+                    profile_id TEXT PRIMARY KEY DEFAULT 'default',
+                    learning_enabled INTEGER NOT NULL DEFAULT 1,
+                    style_adaptation_enabled INTEGER NOT NULL DEFAULT 1,
+                    personalized_greeting_enabled INTEGER NOT NULL DEFAULT 1,
+                    reset_at TEXT,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS companion_interaction_style (
+                    profile_id TEXT PRIMARY KEY DEFAULT 'default',
+                    messages_analyzed INTEGER NOT NULL DEFAULT 0,
+                    warmth_score REAL NOT NULL DEFAULT 0.5,
+                    casualness_score REAL NOT NULL DEFAULT 0.5,
+                    playfulness_score REAL NOT NULL DEFAULT 0.4,
+                    conciseness_score REAL NOT NULL DEFAULT 0.5,
+                    emoji_affinity REAL NOT NULL DEFAULT 0.3,
+                    last_greeting_at TEXT,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS companion_habit_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    kind TEXT NOT NULL CHECK(kind IN ('topic','preference','routine','fact')),
+                    key TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    evidence_count INTEGER NOT NULL DEFAULT 1,
+                    last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(profile_id, kind, key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_companion_habit_memories_profile
+                    ON companion_habit_memories(profile_id, confidence DESC);
+                INSERT INTO schema_migrations(version, applied_at) VALUES(5, CURRENT_TIMESTAMP);
+            ").map_err(db_err)?;
+        }
+
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -597,6 +702,310 @@ impl PlayziDb {
             )
             .map_err(db_err)?;
         Ok(changed > 0)
+    }
+
+    pub fn load_companion_habit_settings(&self, profile_id: &str) -> Result<CompanionHabitSettingsRow> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT profile_id, learning_enabled, style_adaptation_enabled, personalized_greeting_enabled, reset_at, updated_at
+                 FROM companion_habit_settings WHERE profile_id = ?1",
+                params![profile_id],
+                |r| {
+                    Ok(CompanionHabitSettingsRow {
+                        profile_id: r.get(0)?,
+                        learning_enabled: r.get::<_, i64>(1)? != 0,
+                        style_adaptation_enabled: r.get::<_, i64>(2)? != 0,
+                        personalized_greeting_enabled: r.get::<_, i64>(3)? != 0,
+                        reset_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(row.unwrap_or_else(|| CompanionHabitSettingsRow {
+            profile_id: profile_id.to_string(),
+            ..Default::default()
+        }))
+    }
+
+    pub fn save_companion_habit_settings(&self, row: &CompanionHabitSettingsRow) -> Result<()> {
+        let profile_id = normalize_profile_id(&row.profile_id);
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO companion_habit_settings
+                (profile_id, learning_enabled, style_adaptation_enabled, personalized_greeting_enabled, reset_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                learning_enabled = excluded.learning_enabled,
+                style_adaptation_enabled = excluded.style_adaptation_enabled,
+                personalized_greeting_enabled = excluded.personalized_greeting_enabled,
+                reset_at = excluded.reset_at,
+                updated_at = excluded.updated_at",
+            params![
+                profile_id,
+                if row.learning_enabled { 1 } else { 0 },
+                if row.style_adaptation_enabled { 1 } else { 0 },
+                if row.personalized_greeting_enabled { 1 } else { 0 },
+                row.reset_at,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn load_interaction_style(&self, profile_id: &str) -> Result<CompanionInteractionStyleRow> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let row = conn
+            .query_row(
+                "SELECT profile_id, messages_analyzed, warmth_score, casualness_score, playfulness_score, conciseness_score, emoji_affinity, last_greeting_at, updated_at
+                 FROM companion_interaction_style WHERE profile_id = ?1",
+                params![profile_id],
+                |r| {
+                    Ok(CompanionInteractionStyleRow {
+                        profile_id: r.get(0)?,
+                        messages_analyzed: r.get::<_, i64>(1)?.max(0) as u64,
+                        warmth_score: r.get(2)?,
+                        casualness_score: r.get(3)?,
+                        playfulness_score: r.get(4)?,
+                        conciseness_score: r.get(5)?,
+                        emoji_affinity: r.get(6)?,
+                        last_greeting_at: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(row.unwrap_or_else(|| CompanionInteractionStyleRow {
+            profile_id: profile_id.to_string(),
+            ..Default::default()
+        }))
+    }
+
+    pub fn save_interaction_style(&self, row: &CompanionInteractionStyleRow) -> Result<()> {
+        let profile_id = normalize_profile_id(&row.profile_id);
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO companion_interaction_style
+                (profile_id, messages_analyzed, warmth_score, casualness_score, playfulness_score, conciseness_score, emoji_affinity, last_greeting_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                messages_analyzed = excluded.messages_analyzed,
+                warmth_score = excluded.warmth_score,
+                casualness_score = excluded.casualness_score,
+                playfulness_score = excluded.playfulness_score,
+                conciseness_score = excluded.conciseness_score,
+                emoji_affinity = excluded.emoji_affinity,
+                last_greeting_at = excluded.last_greeting_at,
+                updated_at = excluded.updated_at",
+            params![
+                profile_id,
+                row.messages_analyzed as i64,
+                row.warmth_score.clamp(0.0, 1.0),
+                row.casualness_score.clamp(0.0, 1.0),
+                row.playfulness_score.clamp(0.0, 1.0),
+                row.conciseness_score.clamp(0.0, 1.0),
+                row.emoji_affinity.clamp(0.0, 1.0),
+                row.last_greeting_at,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn touch_last_greeting_at(&self, profile_id: &str) -> Result<()> {
+        let mut style = self.load_interaction_style(profile_id)?;
+        style.last_greeting_at = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+        self.save_interaction_style(&style)
+    }
+
+    pub fn list_companion_habit_memories(&self, profile_id: &str, limit: usize) -> Result<Vec<CompanionHabitMemoryRow>> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, profile_id, kind, key, summary, confidence, evidence_count, last_seen_at
+                 FROM companion_habit_memories
+                 WHERE profile_id = ?1
+                 ORDER BY confidence DESC, last_seen_at DESC
+                 LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![profile_id, limit.max(1) as i64], |r| {
+                Ok(CompanionHabitMemoryRow {
+                    id: r.get(0)?,
+                    profile_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    key: r.get(3)?,
+                    summary: r.get(4)?,
+                    confidence: r.get(5)?,
+                    evidence_count: r.get::<_, i64>(6)?.max(0) as u64,
+                    last_seen_at: r.get(7)?,
+                })
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_companion_habit_memory(
+        &self,
+        profile_id: &str,
+        kind: &str,
+        key: &str,
+        summary: &str,
+        confidence: f64,
+    ) -> Result<()> {
+        let profile_id = normalize_profile_id(profile_id);
+        let norm_kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "topic" | "preference" | "routine" | "fact" => kind.trim().to_ascii_lowercase(),
+            _ => "fact".to_string(),
+        };
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO companion_habit_memories
+                (profile_id, kind, key, summary, confidence, evidence_count, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)
+             ON CONFLICT(profile_id, kind, key) DO UPDATE SET
+                summary = excluded.summary,
+                confidence = MIN(1.0, MAX(companion_habit_memories.confidence, excluded.confidence)),
+                evidence_count = companion_habit_memories.evidence_count + 1,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                profile_id,
+                norm_kind,
+                key.trim(),
+                summary.trim(),
+                confidence.clamp(0.0, 1.0),
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_companion_habit_memory(&self, profile_id: &str, memory_id: i64) -> Result<bool> {
+        let profile_id = normalize_profile_id(profile_id);
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let affected = conn
+            .execute(
+                "DELETE FROM companion_habit_memories WHERE profile_id = ?1 AND id = ?2",
+                params![profile_id, memory_id],
+            )
+            .map_err(db_err)?;
+        Ok(affected > 0)
+    }
+
+    pub fn reset_companion_learning(&self, profile_id: &str) -> Result<CompanionHabitSettingsRow> {
+        let profile_id = normalize_profile_id(profile_id);
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut settings = self.load_companion_habit_settings(profile_id)?;
+        settings.reset_at = Some(now);
+        {
+            let conn = self.conn.lock().expect("sqlite lock poisoned");
+            conn.execute(
+                "DELETE FROM companion_interaction_style WHERE profile_id = ?1",
+                params![profile_id],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "DELETE FROM companion_habit_memories WHERE profile_id = ?1",
+                params![profile_id],
+            )
+            .map_err(db_err)?;
+        }
+        self.save_companion_habit_settings(&settings)?;
+        Ok(settings)
+    }
+
+    pub fn load_playlist_names_map(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare("SELECT id, name FROM playlists")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (id, name) = r.map_err(db_err)?;
+            if !id.trim().is_empty() && !name.trim().is_empty() {
+                map.insert(id, name);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn load_playlist_track_membership(&self) -> Result<Vec<(String, String, Vec<String>)>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.name, pi.video_id, pi.url
+                 FROM playlists p
+                 INNER JOIN playlist_items pi ON pi.playlist_id = p.id
+                 ORDER BY p.id, pi.position",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut by_id: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for r in rows {
+            let (id, name, video_id, url) = r.map_err(db_err)?;
+            let id_t = id.trim();
+            let name_t = name.trim();
+            if id_t.is_empty() || name_t.is_empty() {
+                continue;
+            }
+            let key = if !video_id.trim().is_empty() {
+                video_id.trim().to_string()
+            } else if !url.trim().is_empty() {
+                url.trim().to_string()
+            } else {
+                continue;
+            };
+            if !by_id.contains_key(id_t) {
+                order.push(id_t.to_string());
+                by_id.insert(id_t.to_string(), (name_t.to_string(), Vec::new()));
+            }
+            if let Some((_, keys)) = by_id.get_mut(id_t) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|id| {
+                let (name, keys) = by_id.remove(&id)?;
+                if keys.is_empty() {
+                    None
+                } else {
+                    Some((id, name, keys))
+                }
+            })
+            .collect())
     }
 
     pub fn load_app_state(&self) -> Result<Option<AppState>> {
@@ -1645,5 +2054,78 @@ mod tests {
         );
         assert!(db.delete_paired_device("default", "dev-phone-1").unwrap());
         assert!(db.list_paired_devices("default").unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_v5_companion_habits_and_reset_preserves_play_events() {
+        let dir = TempDir::new().unwrap();
+        let db = PlayziDb::open(dir.path().join("playzi.db")).unwrap();
+
+        db.record_play_event(&PlayEventInput {
+            track_id: "vid123".into(),
+            video_id: "vid123".into(),
+            title: "Mi Video".into(),
+            channel: "Canal Test".into(),
+            thumb_url: String::new(),
+            url: "https://www.youtube.com/watch?v=vid123".into(),
+            listened_secs: 120.0,
+            duration_secs: 600.0,
+            completed: false,
+            source_context: "video".into(),
+            played_at: None,
+            end_reason: None,
+            profile_id: Some("default".into()),
+        })
+        .unwrap();
+
+        let mut settings = db.load_companion_habit_settings("default").unwrap();
+        assert!(settings.learning_enabled);
+        settings.style_adaptation_enabled = false;
+        db.save_companion_habit_settings(&settings).unwrap();
+        let reloaded = db.load_companion_habit_settings("default").unwrap();
+        assert!(!reloaded.style_adaptation_enabled);
+
+        let mut style = db.load_interaction_style("default").unwrap();
+        style.messages_analyzed = 5;
+        style.warmth_score = 0.85;
+        db.save_interaction_style(&style).unwrap();
+        db.upsert_companion_habit_memory("default", "topic", "humor", "Disfruta vídeos de humor", 0.8)
+            .unwrap();
+        assert_eq!(db.list_companion_habit_memories("default", 10).unwrap().len(), 1);
+
+        let after_reset = db.reset_companion_learning("default").unwrap();
+        assert!(after_reset.reset_at.is_some());
+        assert_eq!(db.load_interaction_style("default").unwrap().messages_analyzed, 0);
+        assert!(db.list_companion_habit_memories("default", 10).unwrap().is_empty());
+        // History in play_events MUST remain untouched.
+        assert_eq!(db.load_play_events_for_profile("default").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn load_playlist_track_membership_returns_ids_names_and_keys() {
+        let dir = TempDir::new().unwrap();
+        let db = PlayziDb::open(dir.path().join("playzi.db")).unwrap();
+        let mut state = AppState::default();
+        state.playlists.push(serde_json::json!({
+            "id": "pl_1",
+            "name": "Favoritos",
+            "items": [
+                { "id": "vid_a", "videoId": "vid_a", "url": "https://www.youtube.com/watch?v=vid_a", "title": "Track A" },
+                { "url": "https://local/track_b.mp3", "title": "Track B" }
+            ]
+        }));
+        state.playlists.push(serde_json::json!({
+            "id": "pl_empty",
+            "name": "Vacía",
+            "items": []
+        }));
+        db.save_app_state(&state, false).unwrap();
+
+        let membership = db.load_playlist_track_membership().unwrap();
+        assert_eq!(membership.len(), 1);
+        let (id, name, keys) = &membership[0];
+        assert_eq!(id, "pl_1");
+        assert_eq!(name, "Favoritos");
+        assert_eq!(keys, &vec!["vid_a".to_string(), "https://local/track_b.mp3".to_string()]);
     }
 }

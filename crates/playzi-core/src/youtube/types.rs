@@ -19,6 +19,18 @@ pub struct MediaItem {
     pub result_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watched_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_time_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeSearchPage {
+    pub items: Vec<MediaItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_continuation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

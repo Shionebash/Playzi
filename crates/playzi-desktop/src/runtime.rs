@@ -159,6 +159,14 @@ impl AppRuntime {
         let playlists = list_playlists(&self.state)?;
         let user_profile = ensure_user_profile(&self.state)?;
         let friends = list_friends(&self.state)?;
+        let data_dir = self.config.snapshot().data_dir;
+        let companion_settings = playzi_core::companion::load_companion_settings(&self.state.db()?, DEFAULT_PROFILE_ID);
+        let companion_packs = playzi_core::companion::list_packs(&data_dir);
+        let companion_active_pack = companion_packs
+            .iter()
+            .find(|p| p.id == companion_settings.active_pack_id)
+            .cloned()
+            .unwrap_or_else(playzi_core::companion::builtin_pack_summary);
 
         Ok(json!({
             "config": cfg,
@@ -192,8 +200,10 @@ impl AppRuntime {
             "queueSession": self.session.snapshot(),
             "persistedSession": self.load_persisted_session(),
             "companion": {
-                "settings": playzi_core::companion::load_companion_settings(&self.state.db()?, DEFAULT_PROFILE_ID),
-                "packs": playzi_core::companion::list_packs(&self.config.snapshot().data_dir),
+                "settings": companion_settings.redacted_for_client(),
+                "packs": companion_packs,
+                "activePack": companion_active_pack,
+                "live2dRuntimeReady": playzi_core::companion::cubism_core_status(&data_dir),
             },
         }))
     }

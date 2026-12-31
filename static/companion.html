@@ -3,8 +3,83 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Playzi Compañera</title>
+  <link rel="icon" href="./assets/playzi-logo.png?v=3">
+  <script src="./playzi-theme-init.js"></script>
   <style>
+    :root {
+      --ah: 10;
+      --ac: .23;
+      --al: .64;
+      --accent: oklch(var(--al) var(--ac) var(--ah));
+      --accent-soft: oklch(var(--al) var(--ac) var(--ah) / 0.22);
+      --accent-fg: #ffffff;
+      --comp-ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --comp-dock-h: 56px;
+    }
+    html[data-color="pink"]   { --ah: 10;  --ac: .23; --al: .64; }
+    html[data-color="amber"]  { --ah: 65;  --ac: .17; --al: .70; --accent-fg: #1c0e00; }
+    html[data-color="blue"]   { --ah: 240; --ac: .20; --al: .64; }
+    html[data-color="purple"] { --ah: 285; --ac: .20; --al: .65; }
+    html[data-color="green"]  { --ah: 155; --ac: .19; --al: .60; }
+    html[data-color="teal"]   { --ah: 196; --ac: .19; --al: .61; }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --comp-surface: rgba(16, 16, 25, 0.92);
+      --comp-surface-dock: rgba(16, 16, 25, 0.88);
+      --comp-surface-bubble: rgba(24, 22, 34, 0.90);
+      --comp-surface-pill: rgba(18, 18, 28, 0.86);
+      --comp-surface-subtle: rgba(255, 255, 255, 0.07);
+      --comp-surface-hover: rgba(255, 255, 255, 0.15);
+      --comp-border: rgba(255, 255, 255, 0.16);
+      --comp-border-strong: rgba(255, 255, 255, 0.24);
+      --comp-border-subtle: rgba(255, 255, 255, 0.10);
+      --comp-inset-hl: rgba(255, 255, 255, 0.11);
+      --comp-outer-ring: rgba(0, 0, 0, 0.44);
+      --comp-text: #f4f3fa;
+      --comp-text-strong: #ffffff;
+      --comp-text-muted: rgba(236, 234, 248, 0.76);
+      --comp-lyric-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+      --comp-user-bg: var(--accent-soft);
+      --comp-user-text: #ffffff;
+      --comp-shadow-card: 0 0 0 1px var(--comp-outer-ring), inset 0 1px 0 var(--comp-inset-hl), 0 6px 14px -2px rgba(0, 0, 0, 0.50), 0 2px 5px rgba(0, 0, 0, 0.30);
+      --comp-shadow-dock: 0 0 0 1px var(--comp-outer-ring), inset 0 1px 0 var(--comp-inset-hl), 0 5px 12px -2px rgba(0, 0, 0, 0.46), 0 2px 4px rgba(0, 0, 0, 0.28);
+      --comp-shadow-bubble: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 8px 18px -4px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.24);
+      --comp-scrollbar-thumb: rgba(255, 255, 255, 0.24);
+      --comp-meta-dot: rgba(236, 234, 248, 0.45);
+      --comp-err-bg: rgba(225, 77, 95, 0.18);
+    }
+    html[data-theme="light"] {
+      color-scheme: light;
+      --al: .52;
+      --comp-surface: rgba(252, 251, 249, 0.95);
+      --comp-surface-dock: rgba(252, 251, 249, 0.94);
+      --comp-surface-bubble: rgba(255, 255, 255, 0.95);
+      --comp-surface-pill: rgba(252, 251, 249, 0.92);
+      --comp-surface-subtle: rgba(20, 20, 32, 0.055);
+      --comp-surface-hover: rgba(20, 20, 32, 0.11);
+      --comp-border: rgba(24, 24, 34, 0.15);
+      --comp-border-strong: rgba(24, 24, 34, 0.22);
+      --comp-border-subtle: rgba(24, 24, 34, 0.09);
+      --comp-inset-hl: rgba(255, 255, 255, 0.88);
+      --comp-outer-ring: rgba(20, 22, 34, 0.08);
+      --comp-text: #1b1b24;
+      --comp-text-strong: #111118;
+      --comp-text-muted: #525264;
+      --comp-lyric-shadow: none;
+      --comp-user-bg: var(--accent);
+      --comp-user-text: var(--accent-fg, #ffffff);
+      --comp-shadow-card: 0 0 0 1px var(--comp-outer-ring), inset 0 1px 0 var(--comp-inset-hl), 0 6px 14px -2px rgba(20, 22, 34, 0.18), 0 2px 5px rgba(20, 22, 34, 0.10);
+      --comp-shadow-dock: 0 0 0 1px var(--comp-outer-ring), inset 0 1px 0 var(--comp-inset-hl), 0 5px 12px -2px rgba(20, 22, 34, 0.16), 0 2px 4px rgba(20, 22, 34, 0.09);
+      --comp-shadow-bubble: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 18px -4px rgba(20, 22, 34, 0.18), 0 2px 6px rgba(20, 22, 34, 0.10);
+      --comp-scrollbar-thumb: rgba(24, 24, 34, 0.24);
+      --comp-meta-dot: rgba(82, 82, 100, 0.50);
+      --comp-err-bg: rgba(225, 77, 95, 0.12);
+    }
+    html[data-theme="light"][data-color="amber"] { --al: .70; --accent-fg: #1c0e00; }
+    .pz-ico { display: block; flex-shrink: 0; }
+    [hidden] { display: none !important; }
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
       width: 100%;
@@ -12,116 +87,1055 @@
       overflow: hidden;
       background: transparent !important;
       font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
-      color: #f4f3fa;
+      color: var(--comp-text);
       user-select: none;
+    }
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
     .comp-root {
       position: relative;
       width: 100%;
       height: 100%;
+      min-height: 0;
+      display: flex;
+      flex-direction: row;
+      align-items: stretch;
+      gap: 0;
+      padding: 16px 16px 20px 16px;
+    }
+    .comp-root.is-assistant-open {
+      gap: 12px;
+    }
+    .comp-root[data-chat-side="left"] {
+      flex-direction: row-reverse;
+    }
+    .comp-root[data-chat-side="right"] {
+      flex-direction: row;
+    }
+    .comp-main-col {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 148px;
+      min-height: 0;
+      height: 100%;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: flex-end;
-      padding: 6px 8px 10px;
     }
     .comp-stage {
-      position: relative;
+      position: absolute;
+      inset: 0;
       width: 100%;
-      flex: 1;
-      min-height: 150px;
+      height: 100%;
+      overflow: hidden;
       cursor: grab;
       display: flex;
       align-items: center;
       justify-content: center;
+      z-index: 1;
     }
     .comp-stage:active { cursor: grabbing; }
     #compCanvas {
+      position: absolute;
+      inset: 0;
       width: 100%;
       height: 100%;
       display: block;
-      filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.45));
+      transition: opacity 240ms var(--comp-ease);
     }
+    .comp-stage.is-loading #compCanvas {
+      opacity: 0;
+    }
+    .comp-stage-loader {
+      position: absolute;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 14px 18px;
+      border-radius: 16px;
+      background: var(--comp-surface);
+      border: 1px solid var(--comp-border-strong);
+      box-shadow: var(--comp-shadow-dock);
+      text-align: center;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 220ms var(--comp-ease);
+    }
+    .comp-stage-loader[hidden] {
+      display: none !important;
+    }
+    .comp-stage.is-loading .comp-stage-loader {
+      opacity: 1;
+    }
+    .comp-stage-loader-ring {
+      width: 54px;
+      height: 54px;
+      padding: 4px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      color: var(--comp-text);
+      background: var(--comp-surface-subtle);
+      box-shadow: 0 0 0 1px var(--comp-border), 0 0 18px var(--accent-soft);
+    }
+    .comp-stage-loader-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--comp-text-strong);
+    }
+    .comp-stage-loader-sub {
+      font-size: 11px;
+      color: var(--comp-text-muted);
+    }
+    .pz-spinner-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+      overflow: visible;
+    }
+    .pz-spinner-orbit {
+      transform-box: view-box;
+      transform-origin: 24px 24px;
+      animation: pz-spinner-rotate 1.1s linear infinite;
+      will-change: transform;
+    }
+    .pz-spinner-emblem {
+      transform-box: view-box;
+      transform-origin: 24px 24px;
+      animation: pz-spinner-pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes pz-spinner-rotate {
+      to { transform: rotate(360deg); }
+    }
+    @keyframes pz-spinner-pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(0.92); opacity: 0.78; }
+    }
+
+    /* Top-right window controls capsule */
     .comp-controls {
       position: absolute;
-      top: 6px;
-      right: 6px;
+      top: 0;
+      right: 0;
       display: flex;
-      gap: 4px;
+      align-items: center;
+      gap: 3px;
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--comp-surface-pill);
+      border: 1px solid var(--comp-border-strong);
+      backdrop-filter: blur(14px) saturate(1.2);
+      box-shadow: var(--comp-shadow-dock);
       opacity: 0;
+      pointer-events: none;
       transform: translateY(-4px);
-      transition: opacity 200ms ease, transform 200ms ease;
-      z-index: 4;
+      transition: opacity 180ms var(--comp-ease), transform 180ms var(--comp-ease);
+      z-index: 12;
     }
     .comp-root:hover .comp-controls,
     .comp-root:focus-within .comp-controls {
       opacity: 1;
+      pointer-events: auto;
       transform: translateY(0);
     }
+    .comp-root[data-mode="mini"] .comp-ctrl--controller {
+      display: none;
+    }
+    .comp-root.is-click-through .comp-controls {
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+    .comp-root.is-click-through .comp-dock {
+      opacity: 0.84;
+    }
+
+    /* Bottom-center feedback pill (never collides with top-right buttons) */
+    .comp-zoom-pill {
+      position: absolute;
+      left: 50%;
+      bottom: calc(var(--comp-dock-h, 56px) + 18px);
+      max-width: calc(100% - 24px);
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: var(--comp-surface-pill);
+      border: 1px solid var(--comp-border-strong);
+      color: var(--comp-text);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateX(-50%) translateY(6px);
+      transition: opacity 180ms var(--comp-ease), transform 180ms var(--comp-ease);
+      z-index: 7;
+      box-shadow: var(--comp-shadow-dock);
+    }
+    .comp-zoom-pill.is-visible {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* Stationary hit-target buttons inside top capsule */
     .comp-btn {
       width: 28px;
       height: 28px;
+      flex-shrink: 0;
       border-radius: 999px;
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      background: rgba(14, 14, 22, 0.82);
-      color: #f4f3fa;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--comp-text);
       font-size: 12px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      backdrop-filter: blur(10px);
-      transition: transform 150ms ease, background-color 150ms ease;
+      transition: background-color 160ms var(--comp-ease), border-color 160ms var(--comp-ease), color 160ms var(--comp-ease), opacity 160ms var(--comp-ease);
     }
-    .comp-btn:hover { background: rgba(235, 76, 122, 0.9); transform: scale(1.06); }
-    .comp-btn:active { transform: scale(0.94); }
-    .comp-lyrics-box {
+    .comp-btn:hover {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg, #ffffff);
+    }
+    .comp-btn:hover .pz-ico-accent[fill="var(--accent)"] { fill: currentColor; }
+    .comp-btn:hover .pz-ico-accent[stroke="var(--accent)"] { stroke: currentColor; }
+    .comp-btn--close:hover {
+      background: #e14d5f;
+      border-color: #e14d5f;
+      color: #ffffff;
+    }
+    .comp-btn--mode[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--comp-text-strong);
+    }
+    .comp-btn--mode[aria-pressed="true"]:hover,
+    .comp-btn--assistant[aria-expanded="true"]:hover {
+      background: var(--accent);
+      color: var(--accent-fg, #ffffff);
+    }
+    .comp-btn--assistant[aria-expanded="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--comp-text-strong);
+    }
+
+    /* Shared bottom dock: adapts cleanly between Modo Mini and Modo Micro-mando */
+    .comp-dock {
+      position: relative;
       width: 100%;
-      max-width: 260px;
+      max-width: 264px;
+      border-radius: 16px;
+      background: var(--comp-surface-dock);
+      border: 1px solid var(--comp-border-strong);
+      backdrop-filter: blur(14px) saturate(1.2);
+      box-shadow: var(--comp-shadow-dock);
+      transition: opacity 200ms var(--comp-ease), padding 180ms var(--comp-ease), border-color 180ms var(--comp-ease);
+      z-index: 4;
+    }
+    .comp-root[data-mode="mini"] .comp-dock {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      column-gap: 8px;
+      row-gap: 7px;
       padding: 7px 11px;
-      border-radius: 12px;
-      background: rgba(12, 12, 19, 0.78);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      backdrop-filter: blur(12px);
+    }
+    .comp-root.is-assistant-open .comp-dock {
+      border-color: var(--comp-border-strong);
+    }
+    .comp-root[data-mode="controller"] .comp-dock {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+      padding: 10px 12px 9px;
+      border-color: var(--comp-border-strong);
+    }
+
+    .comp-dock-text {
+      flex: 1;
+      min-width: 0;
       text-align: center;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-      transition: opacity 220ms ease;
     }
     .comp-lyric-main {
       font-size: 12.5px;
-      font-weight: 600;
+      font-weight: 650;
       line-height: 1.3;
-      color: #ffffff;
-      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
+      color: var(--comp-text-strong);
+      text-shadow: var(--comp-lyric-shadow);
       overflow-wrap: anywhere;
+      transition: opacity 140ms var(--comp-ease);
+    }
+    .comp-lyric-main.is-swapping {
+      opacity: 0;
     }
     .comp-lyric-sub {
       margin-top: 2px;
-      font-size: 10.5px;
-      color: rgba(236, 234, 248, 0.72);
+      font-size: 11px;
+      line-height: 1.25;
+      color: var(--comp-text-muted);
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+
+    .comp-transport {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+    }
+    .comp-root[data-mode="mini"] .comp-transport {
+      flex-shrink: 0;
+      gap: 0;
+    }
+    .comp-root[data-mode="mini"] #compPrev,
+    .comp-root[data-mode="mini"] #compNext,
+    .comp-root[data-mode="mini"] .comp-dock-meta {
+      display: none;
+    }
+    .comp-root[data-mode="mini"] .comp-play-btn {
+      width: 30px;
+      height: 30px;
+      opacity: 0;
+      pointer-events: none;
+      background: var(--accent-soft);
+      border-color: var(--comp-border-strong);
+      color: var(--comp-text-strong);
+    }
+    .comp-root[data-mode="mini"]:hover .comp-play-btn,
+    .comp-root[data-mode="mini"]:focus-within .comp-play-btn {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .comp-tbtn {
+      width: 34px;
+      height: 34px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 160ms var(--comp-ease), border-color 160ms var(--comp-ease), color 160ms var(--comp-ease), opacity 160ms var(--comp-ease);
+    }
+    .comp-tbtn:hover {
+      background: var(--comp-surface-hover);
+      border-color: var(--comp-border-strong);
+    }
+    .comp-play-btn {
+      width: 38px;
+      height: 38px;
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg, #ffffff);
+    }
+    .comp-play-btn:hover {
+      background: oklch(calc(var(--al) + 0.06) var(--ac) var(--ah));
+      border-color: oklch(calc(var(--al) + 0.06) var(--ac) var(--ah));
+    }
+    .comp-play-btn .pz-ico-accent[fill="var(--accent)"] { fill: currentColor; }
+    .comp-play-btn .pz-ico-accent[stroke="var(--accent)"] { stroke: currentColor; }
+
+    .comp-dock-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--comp-border-subtle);
+      font-size: 11px;
+      color: var(--comp-text-muted);
+    }
+    .comp-meta-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .comp-meta-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--comp-meta-dot);
+      flex-shrink: 0;
+    }
+    .comp-root.is-playing .comp-meta-dot {
+      background: var(--accent);
+    }
+
+    /* Dedicated floating speech pop-up anchored above companion head */
+    .comp-speech-popup {
+      position: absolute;
+      top: 44px;
+      left: 6px;
+      right: 6px;
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 11px 14px;
+      border-radius: 18px;
+      background: var(--comp-surface-bubble);
+      border: 1px solid var(--comp-border-strong);
+      backdrop-filter: blur(14px) saturate(1.2);
+      box-shadow: var(--comp-shadow-bubble);
+      z-index: 9;
+      opacity: 0;
+      transform: translateY(-6px) scale(0.98);
+      pointer-events: none;
+      transition: opacity 200ms var(--comp-ease), transform 200ms var(--comp-ease), border-color 180ms var(--comp-ease);
+    }
+    .comp-speech-popup::after {
+      content: "";
+      position: absolute;
+      bottom: -6px;
+      left: 50%;
+      width: 10px;
+      height: 10px;
+      background: var(--comp-surface-bubble);
+      border-right: 1px solid var(--comp-border-strong);
+      border-bottom: 1px solid var(--comp-border-strong);
+      transform: translateX(-50%) rotate(45deg);
+      pointer-events: none;
+    }
+    .comp-speech-popup.pz-mouth-bubble::after {
+      display: none !important;
+    }
+    .comp-speech-popup.is-visible {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+    .comp-speech-popup.is-speaking {
+      border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+      box-shadow: var(--comp-shadow-bubble), 0 0 0 1.5px var(--accent-soft);
+    }
+    .comp-speech-popup.is-speaking::after {
+      border-right-color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .comp-speech-popup.is-error {
+      border-color: rgba(225, 77, 95, 0.72);
+    }
+    .comp-speech-popup.is-error::after {
+      border-right-color: rgba(225, 77, 95, 0.72);
+      border-bottom-color: rgba(225, 77, 95, 0.72);
+    }
+    .pz-mouth-bubble {
+      position: absolute;
+      right: auto;
+      width: max-content;
+      min-width: 124px;
+      max-width: min(244px, calc(100% - 16px));
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 11px 14px;
+      border-radius: 18px;
+      background: var(--comp-surface-bubble);
+      border: 1px solid var(--comp-border-strong);
+      backdrop-filter: blur(14px) saturate(1.2);
+      box-shadow: var(--comp-shadow-bubble);
+      z-index: 9;
+      opacity: 0;
+      transform: scale(0.96);
+      pointer-events: none;
+      transition: opacity 180ms var(--comp-ease), transform 180ms var(--comp-ease), border-color 180ms var(--comp-ease);
+    }
+    .pz-mouth-bubble[hidden] { display: none !important; }
+    .pz-mouth-bubble.is-visible { opacity: 1; transform: scale(1); pointer-events: auto; }
+    .pz-mouth-bubble.is-speaking { border-color: color-mix(in srgb, var(--accent) 72%, transparent); box-shadow: var(--comp-shadow-bubble), 0 0 0 1.5px var(--accent-soft); }
+    .pz-mouth-bubble.is-error { border-color: rgba(225, 77, 95, 0.72); }
+    .pz-mouth-bubble-tail {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 10;
+      opacity: 0;
+      transition: opacity 180ms var(--comp-ease);
+    }
+    .pz-mouth-bubble-tail.is-visible { opacity: 1; }
+    .pz-mouth-bubble-tail-fill { fill: var(--comp-surface-bubble); stroke: none; }
+    .pz-mouth-bubble-tail-stroke { fill: none; stroke: var(--comp-border-strong); stroke-width: 1.15; stroke-linecap: round; stroke-linejoin: round; }
+    .pz-mouth-bubble-tail.is-speaking .pz-mouth-bubble-tail-stroke { stroke: color-mix(in srgb, var(--accent) 72%, transparent); }
+    .pz-mouth-bubble-tail.is-error .pz-mouth-bubble-tail-stroke { stroke: rgba(225, 77, 95, 0.72); }
+    .pz-mouth-bubble-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .pz-mouth-bubble-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .pz-mouth-bubble-chip {
+      padding: 3px 7px;
+      border-radius: 999px;
+      border: 1px solid oklch(var(--al) var(--ac) var(--ah) / 0.45);
+      background: var(--accent-soft);
+      color: var(--comp-text-strong);
+      font-size: 10.5px;
+      cursor: pointer;
+    }
+    .pz-mouth-bubble-chip:hover { background: var(--accent); color: var(--accent-fg, #ffffff); }
+    .comp-speech-emoji {
+      font-size: 14px;
+      line-height: 1.25;
+      flex-shrink: 0;
+    }
+    .comp-speech-body {
+      flex: 1;
+      min-width: 0;
+    }
+    .comp-speech-text {
+      font-size: 12px;
+      line-height: 1.38;
+      color: var(--comp-text);
+      max-height: 92px;
+      overflow-y: auto;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      scrollbar-width: thin;
+      scrollbar-color: var(--comp-scrollbar-thumb) transparent;
+      user-select: text;
+    }
+    .comp-speech-close {
+      width: 22px;
+      height: 22px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 150ms var(--comp-ease), border-color 150ms var(--comp-ease), color 150ms var(--comp-ease);
+    }
+    .comp-speech-close:hover {
+      background: var(--comp-surface-hover);
+      border-color: var(--comp-border-strong);
+      color: var(--comp-text-strong);
+    }
+
+    /* Separate floating DJ Assistant chat card */
+    .comp-chat-panel {
+      width: min(264px, calc(100% - 170px));
+      flex: 0 0 min(264px, calc(100% - 170px));
+      min-width: 196px;
+      min-height: 0;
+      height: 100%;
+      border-radius: 18px;
+      background: var(--comp-surface);
+      border: 1px solid var(--comp-border-strong);
+      backdrop-filter: blur(16px) saturate(1.2);
+      box-shadow: var(--comp-shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      overflow: hidden;
+      z-index: 6;
+    }
+    .comp-root.is-click-through .comp-chat-panel,
+    .comp-root.is-click-through .comp-speech-popup {
+      pointer-events: none;
+    }
+    .comp-chat-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 7px;
+      border-bottom: 1px solid var(--comp-border-subtle);
+      flex-shrink: 0;
+    }
+    .comp-chat-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .comp-chat-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 9px;
+      background: var(--accent-soft);
+      border: 1px solid oklch(var(--al) var(--ac) var(--ah) / 0.5);
+      color: var(--comp-text-strong);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .comp-chat-titles {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .comp-chat-title {
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.2;
+      color: var(--comp-text-strong);
+    }
+    .comp-chat-status {
+      font-size: 10.5px;
+      line-height: 1.2;
+      color: var(--comp-text-muted);
+    }
+    .comp-chat-close {
+      width: 26px;
+      height: 26px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 150ms var(--comp-ease), border-color 150ms var(--comp-ease), color 150ms var(--comp-ease);
+    }
+    .comp-chat-close:hover {
+      background: #e14d5f;
+      border-color: #e14d5f;
+      color: #ffffff;
+    }
+    .comp-assistant-log {
+      flex: 1 1 auto;
+      min-height: 0;
+      max-height: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow-y: auto;
+      padding: 2px 2px 2px 0;
+      scrollbar-width: thin;
+      scrollbar-color: var(--comp-scrollbar-thumb) transparent;
+      user-select: text;
+    }
+    .comp-chat-empty {
+      margin: auto 4px;
+      padding: 12px 10px;
+      border-radius: 12px;
+      border: 1px dashed var(--comp-border);
+      color: var(--comp-text-muted);
+      font-size: 11px;
+      line-height: 1.4;
+      text-align: center;
+    }
+    .comp-assistant-chips {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      padding-top: 4px;
+      border-top: 1px solid var(--comp-border-subtle);
+      flex-shrink: 0;
+    }
+    .comp-chat-msg {
+      max-width: 92%;
+      padding: 6px 9px;
+      border-radius: 11px;
+      font-size: 11.5px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .comp-chat-msg--user {
+      align-self: flex-end;
+      background: var(--comp-user-bg);
+      border: 1px solid var(--accent);
+      color: var(--comp-user-text);
+    }
+    .comp-chat-msg--bot {
+      align-self: flex-start;
+      background: var(--comp-surface-subtle);
+      border: 1px solid var(--comp-border);
+      color: var(--comp-text);
+    }
+    .comp-chat-msg--bot.is-error {
+      border-color: rgba(225, 77, 95, 0.65);
+      background: var(--comp-err-bg);
+    }
+    .comp-chat-msg--pending {
+      opacity: 0.72;
+      font-style: italic;
+    }
+    .comp-chat-msg--spontaneous {
+      border-style: dashed;
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--comp-border));
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .comp-chat-msg-tag {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent);
+      line-height: 1.2;
+    }
+    .comp-chat-alts {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      align-self: flex-start;
+      max-width: 96%;
+    }
+    .comp-chat-alt-btn {
+      padding: 4px 8px;
+      border-radius: 9px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      font-family: inherit;
+      font-size: 10.5px;
+      line-height: 1.25;
+      text-align: left;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      transition: background-color 150ms var(--comp-ease), border-color 150ms var(--comp-ease), color 150ms var(--comp-ease);
+    }
+    .comp-chat-alt-btn:hover,
+    .comp-chat-alt-btn.is-active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--comp-text-strong);
+    }
+    .comp-chat-cards {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      align-self: flex-start;
+      width: 98%;
+    }
+    .comp-chat-card {
+      display: grid;
+      grid-template-columns: 68px minmax(0, 1fr);
+      gap: 7px;
+      align-items: center;
+      padding: 4px;
+      border-radius: 9px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 150ms var(--comp-ease), border-color 150ms var(--comp-ease);
+    }
+    .comp-chat-card:hover,
+    .comp-chat-card.is-active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .comp-chat-card-thumb {
+      position: relative;
+      display: block;
+      width: 68px;
+      aspect-ratio: 16 / 9;
+      border-radius: 6px;
+      overflow: hidden;
+      background: rgba(128, 128, 128, 0.2);
+    }
+    .comp-chat-card-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .comp-chat-card-dur {
+      position: absolute;
+      right: 2px;
+      bottom: 2px;
+      padding: 0 3px;
+      border-radius: 3px;
+      background: rgba(0, 0, 0, 0.8);
+      color: #fff;
+      font-size: 8.5px;
+      font-weight: 600;
+    }
+    .comp-chat-card-dur.is-live {
+      background: #d93040;
+    }
+    .comp-chat-card-body {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .comp-chat-card-title {
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.25;
+      color: var(--comp-text-strong);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    .comp-chat-card-meta {
+      font-size: 9.5px;
+      color: var(--comp-text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .comp-chat-more-btn {
+      align-self: flex-start;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .comp-chat-more-btn:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .comp-assistant-chip {
+      min-height: 28px;
+      padding: 4px 10px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.2;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 150ms var(--comp-ease), border-color 150ms var(--comp-ease), color 150ms var(--comp-ease);
+    }
+    .comp-assistant-chip:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--comp-text-strong);
+    }
+    .comp-assistant-form {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      width: 100%;
+      min-width: 0;
+      flex-shrink: 0;
+    }
+    .comp-assistant-input {
+      flex: 1;
+      min-width: 0;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      font-family: inherit;
+      font-size: 11.5px;
+      line-height: 1.2;
+      user-select: text;
+      transition: border-color 150ms var(--comp-ease), background-color 150ms var(--comp-ease);
+    }
+    .comp-assistant-input::placeholder {
+      color: var(--comp-text-muted);
+    }
+    .comp-assistant-input:focus {
+      border-color: var(--accent);
+      background: var(--comp-surface-hover);
+    }
+    .comp-assistant-btn {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      border: 1px solid var(--comp-border);
+      background: var(--comp-surface-subtle);
+      color: var(--comp-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 150ms var(--comp-ease), border-color 150ms var(--comp-ease), color 150ms var(--comp-ease), opacity 150ms var(--comp-ease);
+    }
+    .comp-assistant-btn:hover {
+      background: var(--comp-surface-hover);
+      border-color: var(--comp-border-strong);
+    }
+    .comp-assistant-btn.is-listening {
+      background: #e14d5f;
+      border-color: #e14d5f;
+      color: #ffffff;
+    }
+    .comp-assistant-btn.is-busy {
+      opacity: 0.72;
+    }
+    .comp-assistant-btn--send {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg, #ffffff);
+    }
+    .comp-assistant-btn--send:hover {
+      background: oklch(calc(var(--al) + 0.06) var(--ac) var(--ah));
+      border-color: oklch(calc(var(--al) + 0.06) var(--ac) var(--ah));
+    }
+    .comp-assistant-btn--send .pz-ico-accent[fill="var(--accent)"] { fill: currentColor; }
+    .comp-assistant-btn--send .pz-ico-accent[stroke="var(--accent)"] { stroke: currentColor; }
+
+    /* Perf-lite & reduced motion support */
+    body.perf-lite .comp-controls,
+    body.perf-lite .comp-btn,
+    body.perf-lite .comp-dock,
+    body.perf-lite .comp-chat-panel,
+    body.perf-lite .comp-speech-popup,
+    body.perf-lite .pz-mouth-bubble {
+      backdrop-filter: none;
+    }
+    body.reduced-motion .comp-controls,
+    body.reduced-motion .comp-zoom-pill,
+    body.reduced-motion .comp-btn,
+    body.reduced-motion .comp-tbtn,
+    body.reduced-motion .comp-dock,
+    body.reduced-motion .comp-lyric-main,
+    body.reduced-motion .comp-speech-popup,
+    body.reduced-motion .comp-speech-close,
+    body.reduced-motion .comp-chat-close,
+    body.reduced-motion .comp-assistant-chip,
+    body.reduced-motion .comp-assistant-input,
+    body.reduced-motion .comp-assistant-btn,
+    body.reduced-motion .pz-spinner-orbit,
+    body.reduced-motion .pz-spinner-emblem,
+    body.perf-lite .pz-spinner-orbit,
+    body.perf-lite .pz-spinner-emblem,
+    body.no-animations .comp-controls,
+    body.no-animations .pz-spinner-orbit,
+    body.no-animations .pz-spinner-emblem,
+    body.no-animations .comp-zoom-pill,
+    body.no-animations .comp-btn,
+    body.no-animations .comp-tbtn,
+    body.no-animations .comp-dock,
+    body.no-animations .comp-lyric-main,
+    body.no-animations .comp-speech-popup,
+    body.no-animations .comp-speech-close,
+    body.no-animations .comp-chat-close,
+    body.no-animations .comp-assistant-chip,
+    body.no-animations .comp-assistant-input,
+    body.no-animations .comp-assistant-btn {
+      transition-duration: 0.01ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .pz-spinner-orbit,
+      .pz-spinner-emblem {
+        animation: none !important;
+      }
+      .comp-controls,
+      .comp-zoom-pill,
+      .comp-btn,
+      .comp-tbtn,
+      .comp-dock,
+      .comp-lyric-main,
+      .comp-speech-popup,
+      .comp-speech-close,
+      .comp-chat-close,
+      .comp-assistant-chip,
+      .comp-assistant-input,
+      .comp-assistant-btn {
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <div class="comp-root" id="compRoot">
-    <div class="comp-controls">
-      <button class="comp-btn" id="compScaleDown" type="button" title="Reducir tamaño" aria-label="Reducir tamaño">−</button>
-      <button class="comp-btn" id="compScaleUp" type="button" title="Aumentar tamaño" aria-label="Aumentar tamaño">+</button>
-      <button class="comp-btn" id="compPrev" type="button" title="Anterior">⏮</button>
-      <button class="comp-btn" id="compPlay" type="button" title="Play / Pausa">⏯</button>
-      <button class="comp-btn" id="compNext" type="button" title="Siguiente">⏭</button>
-      <button class="comp-btn" id="compClose" type="button" title="Cerrar Compañera">✕</button>
+  <div class="comp-root" id="compRoot" data-mode="mini" data-chat-side="left">
+    <div class="comp-main-col" id="compMainCol">
+      <div class="comp-zoom-pill" id="compZoomPill" aria-live="polite"></div>
+      <div class="comp-controls" role="toolbar" aria-label="Controles de ventana">
+        <button class="comp-btn" id="compClickThrough" type="button" title="Modo click-through (desactiva desde bandeja o botón Compañera)" aria-label="Activar modo click-through"></button>
+        <button class="comp-btn comp-ctrl--controller" id="compFrameMode" type="button" title="Cambiar encuadre (completo / busto)" aria-label="Cambiar encuadre"></button>
+        <button class="comp-btn comp-ctrl--controller" id="compScaleDown" type="button" title="Reducir tamaño" aria-label="Reducir tamaño"></button>
+        <button class="comp-btn comp-ctrl--controller" id="compScaleUp" type="button" title="Aumentar tamaño" aria-label="Aumentar tamaño"></button>
+        <button class="comp-btn comp-btn--assistant" id="compAssistantBtn" type="button" aria-expanded="false" aria-controls="compAssistantPanel" title="Asistente DJ (Ctrl+Alt+D)" aria-label="Abrir asistente DJ"></button>
+        <button class="comp-btn comp-btn--mode" id="compUiMode" type="button" aria-pressed="false" title="Cambiar a micro-mando" aria-label="Cambiar a micro-mando"></button>
+        <button class="comp-btn comp-btn--close" id="compClose" type="button" title="Cerrar Compañera" aria-label="Cerrar Compañera"></button>
+      </div>
+      <div class="comp-stage is-loading" id="compStage" data-tauri-drag-region>
+        <canvas id="compCanvas" aria-label="Compañera flotante Playzi" data-tauri-drag-region></canvas>
+        <div class="comp-stage-loader" id="compStageLoader" role="status" aria-live="polite">
+          <div class="comp-stage-loader-ring" id="compStageLoaderRing" aria-hidden="true"></div>
+          <div class="comp-stage-loader-title">Cargando compañera…</div>
+          <div class="comp-stage-loader-sub" id="compStageLoaderSub">Preparando assets</div>
+        </div>
+      </div>
+      <div class="comp-speech-popup pz-mouth-bubble" id="compSpeechPopup" role="status" aria-live="polite" hidden data-no-drag>
+        <span class="comp-speech-emoji pz-mouth-bubble-emoji" id="compSpeechEmoji" aria-hidden="true"></span>
+        <div class="comp-speech-body pz-mouth-bubble-body">
+          <div class="comp-speech-text pz-mouth-bubble-text" id="compSpeechText"></div>
+          <div class="pz-mouth-bubble-chips" hidden></div>
+        </div>
+        <button class="comp-speech-close pz-mouth-bubble-close" id="compSpeechClose" type="button" title="Cerrar mensaje" aria-label="Cerrar mensaje"></button>
+      </div>
+      <div class="comp-dock" id="compDock">
+        <div class="comp-dock-text" id="compLyricsBox" data-tauri-drag-region>
+          <div class="comp-lyric-main" id="compLyricMain" data-tauri-drag-region>Playzi Compañera</div>
+          <div class="comp-lyric-sub" id="compLyricSub" data-tauri-drag-region>Esperando música...</div>
+        </div>
+        <div class="comp-transport" role="group" aria-label="Controles de reproducción">
+          <button class="comp-tbtn" id="compPrev" type="button" title="Anterior" aria-label="Anterior"></button>
+          <button class="comp-tbtn comp-play-btn" id="compPlay" type="button" title="Reproducir" aria-label="Reproducir" aria-pressed="false"></button>
+          <button class="comp-tbtn" id="compNext" type="button" title="Siguiente" aria-label="Siguiente"></button>
+        </div>
+        <div class="comp-dock-meta" id="compDockMeta" data-tauri-drag-region>
+          <span class="comp-meta-chip"><span class="comp-meta-dot" aria-hidden="true"></span><span id="compStatusLabel">En pausa</span></span>
+          <span class="comp-meta-chip" id="compViewMeta">Completo · 100%</span>
+        </div>
+      </div>
     </div>
-    <div class="comp-stage" id="compStage" data-tauri-drag-region title="Arrastra para mover · Doble clic para saludar">
-      <canvas id="compCanvas" data-tauri-drag-region aria-label="Compañera flotante Playzi"></canvas>
-    </div>
-    <div class="comp-lyrics-box" id="compLyricsBox" data-tauri-drag-region>
-      <div class="comp-lyric-main" id="compLyricMain">Playzi Compañera</div>
-      <div class="comp-lyric-sub" id="compLyricSub">Esperando música...</div>
-    </div>
+    <aside class="comp-chat-panel" id="compAssistantPanel" aria-label="Chat del Asistente DJ" hidden data-no-drag>
+      <div class="comp-chat-header" data-tauri-drag-region>
+        <div class="comp-chat-title-wrap" data-tauri-drag-region>
+          <span class="comp-chat-badge" id="compChatIcon" aria-hidden="true"></span>
+          <div class="comp-chat-titles" data-tauri-drag-region>
+            <span class="comp-chat-title" data-tauri-drag-region>Asistente DJ</span>
+            <span class="comp-chat-status" id="compChatStatus" data-tauri-drag-region>Listo</span>
+          </div>
+        </div>
+        <button class="comp-chat-close" id="compAssistantClose" type="button" title="Cerrar chat (Esc)" aria-label="Cerrar chat"></button>
+      </div>
+      <div class="comp-assistant-log" id="compAssistantLog" role="log" aria-live="polite" data-no-drag>
+        <div class="comp-chat-empty" id="compChatEmpty">Pídeme cambiar a video, poner radio local, buscar música o conversar.</div>
+      </div>
+      <div class="comp-assistant-chips" id="compAssistantChips" role="group" aria-label="Acciones rápidas" data-no-drag></div>
+      <form class="comp-assistant-form" id="compAssistantForm" data-no-drag>
+        <input id="compAssistantInput" class="comp-assistant-input" type="text" placeholder="Video, radio, playlist..." autocomplete="off" maxlength="160" aria-label="Comando para el asistente DJ">
+        <button id="compVoiceBtn" class="comp-assistant-btn" type="button" title="Hablar (Push-to-Talk)" aria-label="Hablar" aria-pressed="false" hidden></button>
+        <button id="compAssistantSend" class="comp-assistant-btn comp-assistant-btn--send" type="submit" title="Enviar" aria-label="Enviar"></button>
+      </form>
+    </aside>
   </div>
   <script type="module" src="./js/companion.js"></script>
 </body>

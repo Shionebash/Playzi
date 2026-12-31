@@ -7,7 +7,7 @@ import { api, _logWebPlayer } from "../api.js";
 import { _partyCanSeek, _partyCanPlayPause } from "../party.js";
 import { getDspState } from "./dsp.js";
 import { isSleepTimerActive } from "./sleep_timer.js";
-import { notifyMascotSessionEvent } from "./mascot.js";
+import { notifyMascotSessionEvent } from "../companion/mascot.js";
 import { channelId } from "../content.js";
 import { $, IS_TAURI, PLAYER_ICONS, state } from "../state.js";
 import { _volIconSvg } from "../theme.js";
@@ -476,8 +476,10 @@ function _bindLibmpvMusicControls() {
 }
 
 function _renderLibmpvStateUi(s) {
-  const pos = Number(s.positionSecs || 0);
-  const dur = Number(s.durationSecs || 0);
+  const rawPos = Number(s.positionSecs);
+  const rawDur = Number(s.durationSecs);
+  const pos = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;
+  const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
   const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
 
   const pill = document.getElementById("webPlayerBufferPill");
@@ -555,6 +557,11 @@ function _renderLibmpvStateUi(s) {
       }
       volIcon.title = muted ? "Activar sonido" : "Silenciar";
     }
+  }
+
+  // The mounted mini-player owns its DOM and reads the latest engine state.
+  if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent("playzi-mini-sync"));
   }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use playzi_core::autosync::SyncSection;
@@ -439,6 +439,91 @@ fn collect_tauri_monitors(app: &AppHandle) -> Vec<playzi_core::companion::Monito
         .collect()
 }
 
+const COMPANION_CHAT_CARD_EXTRA_WIDTH: f64 = 288.0; // 264px card + 12px transparent gap + 12px shadow margin
+
+#[derive(Default, Clone, Copy)]
+struct CompanionChatLayout {
+    open: bool,
+    side_left: bool,
+    extra_logical_w: f64,
+}
+
+static COMPANION_CHAT_LAYOUT: std::sync::Mutex<CompanionChatLayout> =
+    std::sync::Mutex::new(CompanionChatLayout {
+        open: false,
+        side_left: true,
+        extra_logical_w: 0.0,
+    });
+
+static COMPANION_PLACEMENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMPANION_CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+static COMPANION_POINTER_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn start_companion_pointer_tracker(app: AppHandle) {
+    let tracker_gen = COMPANION_POINTER_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    tauri::async_runtime::spawn(async move {
+        let mut last_cursor: Option<(f64, f64)> = None;
+        let mut last_inside: Option<bool> = None;
+        loop {
+            if COMPANION_POINTER_GEN.load(Ordering::Relaxed) != tracker_gen {
+                break;
+            }
+            let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) else {
+                break;
+            };
+            if !win.is_visible().unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            if let (Ok(cursor), Ok(pos), Ok(size)) =
+                (win.cursor_position(), win.outer_position(), win.inner_size())
+            {
+                let cx = cursor.x;
+                let cy = cursor.y;
+                let win_x = pos.x as f64;
+                let win_y = pos.y as f64;
+                let win_w = size.width as f64;
+                let win_h = size.height as f64;
+                let inside = cx >= win_x && cx <= win_x + win_w && cy >= win_y && cy <= win_y + win_h;
+
+                let unchanged = match (last_cursor, last_inside) {
+                    (Some((lx, ly)), Some(li)) => {
+                        li == inside && (cx - lx).abs() <= 1.0 && (cy - ly).abs() <= 1.0
+                    }
+                    _ => false,
+                };
+                if !unchanged {
+                    last_cursor = Some((cx, cy));
+                    last_inside = Some(inside);
+                    let head_x = win_x + win_w * 0.5;
+                    let head_y = win_y + win_h * 0.38;
+                    let (mon_w, mon_h) = win
+                        .current_monitor()
+                        .ok()
+                        .flatten()
+                        .map(|m| {
+                            let s = m.size();
+                            (s.width as f64, s.height as f64)
+                        })
+                        .unwrap_or((1920.0, 1080.0));
+                    let scale_x = (mon_w * 0.42).max(320.0);
+                    let scale_y = (mon_h * 0.42).max(240.0);
+                    let x = ((2.0 / std::f64::consts::PI) * ((cx - head_x) / scale_x).atan())
+                        .clamp(-1.0, 1.0);
+                    let y = ((2.0 / std::f64::consts::PI) * ((cy - head_y) / scale_y).atan())
+                        .clamp(-1.0, 1.0);
+                    let _ = app.emit_to(
+                        COMPANION_WINDOW_LABEL,
+                        "companion-global-pointer",
+                        json!({ "x": x, "y": y, "inside": inside }),
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(33)).await;
+        }
+    });
+}
+
 fn persist_companion_window_placement(win: &WebviewWindow, app: &AppHandle) {
     let Ok(pos) = win.outer_position() else {
         return;
@@ -447,8 +532,18 @@ fn persist_companion_window_placement(win: &WebviewWindow, app: &AppHandle) {
         return;
     };
     let scale_factor = win.scale_factor().unwrap_or(1.0).max(0.5);
-    let logical_w = (size.width as f64) / scale_factor;
+    let layout = *COMPANION_CHAT_LAYOUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut logical_w = (size.width as f64) / scale_factor;
     let logical_h = (size.height as f64) / scale_factor;
+    let mut base_x = pos.x;
+    if layout.open {
+        logical_w = (logical_w - layout.extra_logical_w).max(120.0);
+        if layout.side_left {
+            base_x = pos.x + (layout.extra_logical_w * scale_factor).round() as i32;
+        }
+    }
     if logical_w < 120.0 || logical_h < 120.0 {
         return;
     }
@@ -473,7 +568,7 @@ fn persist_companion_window_placement(win: &WebviewWindow, app: &AppHandle) {
             monitor_id.clone(),
             playzi_core::companion::MonitorPlacement {
                 monitor_id,
-                x: pos.x,
+                x: base_x,
                 y: pos.y,
                 width: logical_w,
                 height: logical_h,
@@ -512,25 +607,48 @@ pub fn toggle_companion_window_inner(
     );
 
     if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
+        if show.is_none() && COMPANION_CLICK_THROUGH.swap(false, Ordering::Relaxed) {
+            let _ = win.set_ignore_cursor_events(false);
+            let _ = app.emit("companion-click-through", json!({ "enabled": false }));
+            let _ = win.show();
+            let _ = win.set_focus();
+            start_companion_pointer_tracker(app.clone());
+            return Ok(true);
+        }
         let should_open = match show {
             Some(v) => v,
             None => !win.is_visible().unwrap_or(true),
         };
         if !should_open {
+            COMPANION_POINTER_GEN.fetch_add(1, Ordering::Relaxed);
             persist_companion_window_placement(&win, app);
+            *COMPANION_CHAT_LAYOUT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = CompanionChatLayout::default();
+            COMPANION_CLICK_THROUGH.store(false, Ordering::Relaxed);
+            let _ = app.emit("companion-click-through", json!({ "enabled": false }));
             let _ = win.close();
             return Ok(false);
+        }
+        if COMPANION_CLICK_THROUGH.swap(false, Ordering::Relaxed) {
+            let _ = win.set_ignore_cursor_events(false);
+            let _ = app.emit("companion-click-through", json!({ "enabled": false }));
         }
         if resolved.relocated {
             let _ = win.set_position(tauri::PhysicalPosition::new(resolved.x, resolved.y));
         }
         let _ = win.show();
         let _ = win.unminimize();
+        let _ = win.set_focus();
+        start_companion_pointer_tracker(app.clone());
         return Ok(true);
     }
     if show == Some(false) {
         return Ok(false);
     }
+    *COMPANION_CHAT_LAYOUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = CompanionChatLayout::default();
     let mut builder = WebviewWindowBuilder::new(
         app,
         COMPANION_WINDOW_LABEL,
@@ -543,6 +661,7 @@ pub fn toggle_companion_window_inner(
     })
     .inner_size(resolved.width, resolved.height)
     .min_inner_size(190.0, 230.0)
+    .visible(false)
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -550,11 +669,14 @@ pub fn toggle_companion_window_inner(
     .resizable(true)
     .shadow(false);
 
-    if !monitors.is_empty() {
-        builder = builder.position(resolved.x as f64, resolved.y as f64);
-    }
-
     let root_dir = runtime.root_dir.clone();
+    #[cfg(feature = "ui-bench")]
+    if root_dir.ends_with("target/benchmarks/ui-profile")
+        && std::env::var("PLAYZI_DEV").as_deref() == Ok("1")
+        && std::env::var("PLAYZI_UI_BENCH").as_deref() == Ok("combined")
+    {
+        builder = builder.initialization_script(include_str!("../floating_bench.js"));
+    }
     if let Some(dir) = crate::dev_webview_data_dir(&root_dir) {
         let _ = std::fs::create_dir_all(&dir);
         builder = builder.data_directory(dir);
@@ -566,27 +688,152 @@ pub fn toggle_companion_window_inner(
     if !monitors.is_empty() {
         let _ = win.set_position(tauri::PhysicalPosition::new(resolved.x, resolved.y));
     }
+    COMPANION_CLICK_THROUGH.store(false, Ordering::Relaxed);
+    let _ = app.emit("companion-click-through", json!({ "enabled": false }));
+    let _ = win.show();
+    let _ = win.set_focus();
+    start_companion_pointer_tracker(app.clone());
 
     let app_for_ev = app.clone();
     let win_for_ev = win.clone();
-    win.on_window_event(move |ev| {
-        if matches!(
-            ev,
-            tauri::WindowEvent::Moved(_)
-                | tauri::WindowEvent::Resized(_)
-                | tauri::WindowEvent::CloseRequested { .. }
-        ) {
-            persist_companion_window_placement(&win_for_ev, &app_for_ev);
+    win.on_window_event(move |ev| match ev {
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+            let seq = COMPANION_PLACEMENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            let app_bg = app_for_ev.clone();
+            let win_bg = win_for_ev.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if COMPANION_PLACEMENT_SEQ.load(Ordering::Relaxed) == seq {
+                    persist_companion_window_placement(&win_bg, &app_bg);
+                }
+            });
         }
+        tauri::WindowEvent::CloseRequested { .. } => {
+            COMPANION_POINTER_GEN.fetch_add(1, Ordering::Relaxed);
+            COMPANION_PLACEMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+            persist_companion_window_placement(&win_for_ev, &app_for_ev);
+            *COMPANION_CHAT_LAYOUT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = CompanionChatLayout::default();
+        }
+        _ => {}
     });
 
     Ok(true)
+}
+
+pub fn focus_companion_assistant_inner(app: &AppHandle) -> Result<bool, String> {
+    let active = toggle_companion_window_inner(app, Some(true))?;
+    let _ = app.emit("companion-open-assistant", json!({ "focus": true }));
+    Ok(active)
+}
+
+#[tauri::command]
+pub async fn show_main_window(app: AppHandle) -> Result<Value, String> {
+    crate::ensure_main_window(&app)?;
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
 pub async fn toggle_companion_window(app: AppHandle, show: Option<bool>) -> Result<Value, String> {
     let active = toggle_companion_window_inner(&app, show)?;
     Ok(json!({ "active": active }))
+}
+
+#[tauri::command]
+pub fn set_companion_chat_open(app: AppHandle, open: bool) -> Result<Value, String> {
+    let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) else {
+        *COMPANION_CHAT_LAYOUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = CompanionChatLayout::default();
+        return Ok(json!({ "ok": true, "open": false, "side": "left" }));
+    };
+    let pos = win.outer_position().map_err(|e| e.to_string())?;
+    let size = win.inner_size().map_err(|e| e.to_string())?;
+    let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    let mut action: Option<(i32, i32, f64, f64, bool, bool)> = None;
+    let resp_open;
+    let resp_side_left;
+    {
+        let mut layout = COMPANION_CHAT_LAYOUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if open && !layout.open {
+            let extra_phys = (COMPANION_CHAT_CARD_EXTRA_WIDTH * sf).round() as i32;
+            let new_logical_w = (size.width as f64 / sf) + COMPANION_CHAT_CARD_EXTRA_WIDTH;
+            let logical_h = size.height as f64 / sf;
+            let new_phys_w = size.width as i32 + extra_phys;
+            let (side_left, new_x) = if let Some(mon) = monitor {
+                let mon_x = mon.position().x;
+                let mon_w = mon.size().width as i32;
+                let left_space = pos.x - mon_x;
+                let right_space = (mon_x + mon_w) - (pos.x + size.width as i32);
+                let use_left = if left_space >= extra_phys {
+                    true
+                } else if right_space >= extra_phys {
+                    false
+                } else {
+                    left_space >= right_space
+                };
+                let max_x = (mon_x + mon_w - new_phys_w).max(mon_x);
+                let raw_x = if use_left { pos.x - extra_phys } else { pos.x };
+                (use_left, raw_x.clamp(mon_x, max_x))
+            } else {
+                (true, pos.x - extra_phys)
+            };
+            *layout = CompanionChatLayout {
+                open: true,
+                side_left,
+                extra_logical_w: COMPANION_CHAT_CARD_EXTRA_WIDTH,
+            };
+            resp_open = true;
+            resp_side_left = side_left;
+            action = Some((new_x, pos.y, new_logical_w, logical_h, true, side_left));
+        } else if !open && layout.open {
+            let prev = *layout;
+            *layout = CompanionChatLayout::default();
+            let base_logical_w = ((size.width as f64 / sf) - prev.extra_logical_w).max(190.0);
+            let logical_h = size.height as f64 / sf;
+            let delta_phys = (prev.extra_logical_w * sf).round() as i32;
+            let next_x = if prev.side_left {
+                pos.x + delta_phys
+            } else {
+                pos.x
+            };
+            resp_open = false;
+            resp_side_left = prev.side_left;
+            action = Some((next_x, pos.y, base_logical_w, logical_h, false, prev.side_left));
+        } else {
+            resp_open = layout.open;
+            resp_side_left = layout.side_left;
+        }
+    }
+
+    if let Some((target_x, target_y, target_w, target_h, expanding, _side_left)) = action {
+        if expanding {
+            if target_x != pos.x {
+                let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+            }
+            let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
+        } else {
+            let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
+            if target_x != pos.x {
+                let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "open": resp_open,
+        "side": if resp_side_left { "left" } else { "right" }
+    }))
 }
 
 #[tauri::command]
@@ -599,7 +846,16 @@ pub fn set_companion_scale(
     let target_w = playzi_core::companion::DEFAULT_COMPANION_WIDTH * clamped;
     let target_h = playzi_core::companion::DEFAULT_COMPANION_HEIGHT * clamped;
     if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
-        let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
+        let layout = *COMPANION_CHAT_LAYOUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+        let actual_w = if layout.open {
+            target_w + layout.extra_logical_w
+        } else {
+            target_w
+        };
+        let _ = win.set_size(tauri::LogicalSize::new(actual_w, target_h));
         let monitors = collect_tauri_monitors(&app);
         let db = runtime.state.db().map_err(|e| e.to_string())?;
         let mut settings = playzi_core::companion::load_companion_settings(
@@ -618,7 +874,12 @@ pub fn set_companion_scale(
             cur_mon.as_deref(),
             (target_w, target_h),
         );
-        let _ = win.set_position(tauri::PhysicalPosition::new(resolved.x, resolved.y));
+        let actual_x = if layout.open && layout.side_left {
+            resolved.x - (layout.extra_logical_w * sf).round() as i32
+        } else {
+            resolved.x
+        };
+        let _ = win.set_position(tauri::PhysicalPosition::new(actual_x, resolved.y));
         settings.last_monitor_id = Some(resolved.monitor_id.clone());
         settings.monitor_placements.insert(
             resolved.monitor_id.clone(),
@@ -638,14 +899,30 @@ pub fn set_companion_scale(
     Ok(json!({ "ok": true, "scale": clamped, "width": target_w, "height": target_h }))
 }
 
-#[tauri::command]
-pub fn set_companion_click_through(app: AppHandle, enabled: bool) -> Result<Value, String> {
+pub fn set_companion_click_through_inner(
+    app: &AppHandle,
+    enabled: Option<bool>,
+) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window(COMPANION_WINDOW_LABEL) {
-        win.set_ignore_cursor_events(enabled)
+        let next = enabled.unwrap_or_else(|| !COMPANION_CLICK_THROUGH.load(Ordering::Relaxed));
+        win.set_ignore_cursor_events(next)
             .map_err(|e| format!("No se pudo cambiar modo click-through: {e}"))?;
-        return Ok(json!({ "enabled": enabled }));
+        COMPANION_CLICK_THROUGH.store(next, Ordering::Relaxed);
+        let _ = app.emit("companion-click-through", json!({ "enabled": next }));
+        return Ok(next);
     }
-    Ok(json!({ "enabled": false }))
+    COMPANION_CLICK_THROUGH.store(false, Ordering::Relaxed);
+    let _ = app.emit("companion-click-through", json!({ "enabled": false }));
+    Ok(false)
+}
+
+#[tauri::command]
+pub fn set_companion_click_through(
+    app: AppHandle,
+    enabled: Option<bool>,
+) -> Result<Value, String> {
+    let active = set_companion_click_through_inner(&app, enabled)?;
+    Ok(json!({ "enabled": active }))
 }
 
 /// Saves Netscape-formatted browser cookies into `data/private/playzi_browser_cookies.txt`,

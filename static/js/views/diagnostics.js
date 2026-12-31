@@ -49,7 +49,7 @@ function _getBufferedAheadSecs(mediaEl) {
 
 export function collectClientDiagnostics() {
   const d = state.player.diagnostics || {};
-  const useMusic = state.player.sourceContext === "music" || state.player.audioOnly;
+  const useMusic = Boolean(state.player.audioOnly);
   const videoEl = !useMusic && state.player.vjs && !state.player.vjs.isDisposed()
     ? state.player.vjs.el()?.querySelector("video")
     : null;
@@ -78,7 +78,7 @@ export function collectClientDiagnostics() {
 
   return {
     mode: d.mode || (useMusic ? "audio" : "video"),
-    audioOnly: Boolean(state.player.audioOnly || state.player.sourceContext === "music"),
+    audioOnly: Boolean(state.player.audioOnly),
     videoCodec: d.videoCodec || null,
     audioCodec: d.audioCodec || null,
     resolution,

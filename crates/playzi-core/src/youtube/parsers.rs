@@ -103,6 +103,16 @@ pub(super) fn extract_uc_id(base_url: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+pub(super) fn search_recency_params(recency: Option<&str>) -> Option<&'static str> {
+    match recency?.trim().to_ascii_lowercase().as_str() {
+        "today" | "day" => Some("EgIIAg=="),
+        "week" => Some("EgIIAw=="),
+        "month" => Some("EgIIBA=="),
+        "recent" | "date" => Some("CAI="),
+        _ => None,
+    }
+}
+
 pub(super) fn tab_params(tab: &str) -> Option<&'static str> {
     match tab {
         "videos" => Some("EgZ2aWRlb3PyBgQKAjoA"),
@@ -402,6 +412,8 @@ pub(super) fn parse_shorts_lockup(
         members_only: is_members_only_renderer(shorts),
         result_type: Some("short".into()),
         watched_percent: extract_watched_percent(shorts),
+        published_time_text: None,
+        description_snippet: None,
     })
 }
 
@@ -488,6 +500,7 @@ pub(super) fn parse_lockup_videos(data: &Value) -> Vec<MediaItem> {
         let is_short = is_short_renderer(lockup);
         let (duration, duration_text_raw, live) = extract_duration_and_live(lockup);
         let thumbnail = lockup_thumbnail(lockup).or_else(|| Some(default_thumbnail(video_id)));
+        let published_time_text = lockup_published_time_text(lockup);
 
         items.push(MediaItem {
             id: video_id.to_string(),
@@ -515,9 +528,46 @@ pub(super) fn parse_lockup_videos(data: &Value) -> Vec<MediaItem> {
             members_only: is_members_only_renderer(lockup),
             result_type: if is_short { Some("short".into()) } else { None },
             watched_percent: extract_watched_percent(lockup),
+            published_time_text,
+            description_snippet: None,
         });
     }
     items
+}
+
+fn lockup_published_time_text(lockup: &Value) -> Option<String> {
+    let rows = lockup
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)?;
+    for (row_idx, row) in rows.iter().enumerate() {
+        let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
+            continue;
+        };
+        for (part_idx, part) in parts.iter().enumerate() {
+            if row_idx == 0 && part_idx == 0 {
+                continue;
+            }
+            let Some(text) = part.pointer("/text/content").and_then(Value::as_str) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            let looks_relative_time = [
+                "hace ", "ago", "día", "dia", "day", "hora", "hour", "semana", "week", "mes",
+                "month", "año", "ano", "year", "minuto", "minute", "segundo", "second", "ayer",
+                "yesterday", "streamed", "transmitido", "directo hace",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            if looks_relative_time {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn lockup_thumbnail(lockup: &Value) -> Option<String> {
@@ -713,6 +763,8 @@ pub(super) fn parse_recommended_mixes(data: &Value) -> Vec<MediaItem> {
             members_only: false,
             result_type: Some(if is_mix { "mix".into() } else { "playlist".into() }),
             watched_percent: None,
+            published_time_text: None,
+            description_snippet: None,
         });
     }
 
@@ -756,6 +808,8 @@ pub(super) fn parse_recommended_mixes(data: &Value) -> Vec<MediaItem> {
                 members_only: false,
                 result_type: Some("mix".into()),
                 watched_percent: None,
+                published_time_text: None,
+                description_snippet: None,
             });
         }
     }
@@ -793,6 +847,8 @@ pub(super) fn parse_channel_playlists(data: &Value) -> Vec<MediaItem> {
                 members_only: false,
                 result_type: Some("playlist".into()),
                 watched_percent: None,
+                published_time_text: None,
+                description_snippet: None,
             });
         }
     }
@@ -832,6 +888,17 @@ pub(super) fn parse_video_renderer(
     let thumbnail =
         last_thumbnail_url(renderer.get("thumbnail")).or_else(|| Some(default_thumbnail(video_id)));
 
+    let published_time_text = text_from_node(renderer.get("publishedTimeText"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let description_snippet = renderer
+        .pointer("/detailedMetadataSnippets/0/snippetText")
+        .and_then(|v| text_from_node(Some(v)))
+        .or_else(|| text_from_node(renderer.get("descriptionSnippet")))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(240).collect::<String>());
+
     Some(MediaItem {
         id: video_id.to_string(),
         url: if is_short {
@@ -858,6 +925,8 @@ pub(super) fn parse_video_renderer(
         members_only: is_members_only_renderer(renderer),
         result_type: if is_short { Some("short".into()) } else { None },
         watched_percent: extract_watched_percent(renderer),
+        published_time_text,
+        description_snippet,
     })
 }
 

@@ -2,7 +2,9 @@ import { _isMembersOnlyError, api } from "../api.js";
 import { _hasCookiesConfigured, _musicAuthBanner, refreshSection } from "../auth.js";
 import { PLAYER_ICONS, UI_ICONS } from "../icons.js";
 import { _getWatchedPercent } from "../player/engine.js";
-import { companionPackBaseUrl, isMascotEnabled } from "../player/mascot.js";
+import { isMascotEnabled } from "../companion/mascot.js";
+import { companionSettingsPanelHtml } from "../companion/settings_panel.js";
+import { fetchCompanionHabits } from "../companion/habits_client.js";
 import { renderQrSvg } from "../qr.js";
 import {
   $,
@@ -144,13 +146,13 @@ export function renderLibrary() {
 
   $("#view-library").innerHTML = `
     <div class="section-hdr library-hdr">
-      <span class="section-title">Biblioteca ${state.offlineMode ? `<span class="party-pill party-pill--ok" style="margin-left:6px">Offline</span>` : ""}</span>
+      <h1 class="section-title">Biblioteca ${state.offlineMode ? `<span class="party-pill party-pill--ok" style="margin-left:6px">Offline</span>` : ""}</h1>
       <div class="library-hdr-actions">
         <span class="meta" id="libraryCountMeta">${filtered.length} de ${stats.total} archivos${sizePart}</span>
         ${IS_TAURI && videoDir ? `<button class="btn btn-subtle btn-sm" type="button" data-reveal-path="${escapeHtml(videoDir)}" title="Abrir carpeta de vídeos">Carpeta Vídeos</button>` : ""}
         ${IS_TAURI && audioDir ? `<button class="btn btn-subtle btn-sm" type="button" data-reveal-path="${escapeHtml(audioDir)}" title="Abrir carpeta de música">Carpeta Música</button>` : ""}
         ${stats.missingCount > 0 ? `<button class="btn btn-ghost btn-sm" type="button" data-prune-missing-library="1">Limpiar faltantes (${stats.missingCount})</button>` : ""}
-        ${filtered.some((it) => it.fileExists !== false) ? `<button class="btn btn-primary btn-sm" type="button" data-play-offline-all="1">▶ Reproducir todo</button>` : ""}
+        ${filtered.some((it) => it.fileExists !== false) ? `<button class="btn btn-primary btn-sm btn-with-ico" type="button" data-play-offline-all="1">${PLAYER_ICONS.play(14)}<span>Reproducir todo</span></button>` : ""}
       </div>
     </div>
     <div class="library-toolbar">
@@ -173,15 +175,15 @@ export function renderMusic() {
   const musicTracks = _uniqueByUrl(state.musicRecommendations.filter((item) => !_isRecommendedMix(item)));
   $("#view-music").innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">Música ${state.musicRecomLastSync ? `<span class="meta" style="font-size:10px;margin-left:6px">· ${escapeHtml(state.musicRecomLastSync)}</span>` : ""}</span>
+      <h1 class="section-title">Música ${state.musicRecomLastSync ? `<span class="meta" style="font-size:10px;margin-left:6px">· ${escapeHtml(state.musicRecomLastSync)}</span>` : ""}</h1>
     </div>
-    ${!hasCookies ? `<div class="url-banner" style="margin-bottom:16px"><strong>${UI_ICONS.settings(16)}</strong><div style="min-width:0;flex:1"><div class="url-banner-title">Cookies requeridas</div><div class="url-banner-sub">Configura el navegador en Configuración.</div></div><button class="btn btn-ghost" type="button" data-view-go="config">Configurar</button></div>` : ""}
+    ${!hasCookies ? `<div class="url-banner" style="margin-bottom:16px"><strong>${UI_ICONS.settings(16)}</strong><div style="min-width:0;flex:1"><div class="url-banner-title">Conecta tu cuenta de YouTube</div><div class="url-banner-sub">Inicia sesión con Google o elige tu navegador en Configuración.</div></div><button class="btn btn-ghost" type="button" data-view-go="config">Configurar</button></div>` : ""}
     ${_musicAuthBanner()}
     <div id="local-radio-root">${localRadioSectionHtml()}</div>
 
     <div class="section-hdr" style="margin-top:8px">
       <span class="section-title">Mis Playlists ${state.musicPlaylistsLastSync ? `<span class="meta" style="font-size:10px;margin-left:6px">· ${escapeHtml(state.musicPlaylistsLastSync)}</span>` : ""}</span>
-      <button class="btn btn-ghost btn-sm" type="button" id="refreshMusicPlaylists">Actualizar</button>
+      <button class="btn btn-ghost btn-sm" type="button" id="refreshMusicPlaylists">Sincronizar playlists</button>
     </div>
     ${hasCookies ? syncNotice("musicPlaylists") : ""}
     ${state.musicPlaylists.length
@@ -204,7 +206,6 @@ export function renderMusic() {
 
     <div class="section-hdr" style="margin-top:8px">
       <span class="section-title">YT Music — Recomendadas ${state.musicRecomLastSync ? `<span class="meta" style="font-size:10px;margin-left:6px">· ${escapeHtml(state.musicRecomLastSync)}</span>` : ""}</span>
-      <button class="btn btn-primary btn-sm" type="button" id="refreshMusicRecom">Actualizar</button>
     </div>
     ${hasCookies && !expired ? syncNotice("musicRecommendations") : ""}
     ${!expired && musicMixes.length ? `
@@ -220,8 +221,8 @@ export function renderMusic() {
       ? `<div class="grid" style="margin-bottom:32px">${musicTracks.map(videoCard).join("")}</div>`
       : (!musicMixes.length && hasCookies) ? `<div style="margin-bottom:32px">${
           state.musicRecomLastSync
-            ? empty("Sin recomendaciones", "El sync no devolvió contenido. Intenta de nuevo con Actualizar.")
-            : empty("Recomendaciones no cargadas", "Haz clic en Actualizar para cargar tu feed de YouTube Music.")
+            ? empty("Sin recomendaciones", "La sincronización no devolvió contenido. Intenta de nuevo con Sincronizar en la barra superior.")
+            : empty("Recomendaciones no cargadas", "Pulsa Sincronizar en la barra superior para cargar tu feed de YouTube Music.")
         }</div>` : ""}
 
     <div class="section-hdr" style="margin-top:8px">
@@ -275,7 +276,7 @@ export function renderDownloads() {
         <summary class="dl-batch-summary">
           <div class="dl-batch-hdr">
             <div class="dl-info">
-              <div class="dl-batch-title">♫ ${escapeHtml(title)}</div>
+              <div class="dl-batch-title">${PLAYER_ICONS.lyrics(14)}<span>${escapeHtml(title)}</span></div>
               <div class="dl-batch-meta">${escapeHtml(statusParts.join(" · "))}</div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
@@ -294,7 +295,7 @@ export function renderDownloads() {
 
   $("#view-downloads").innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">Descargas</span>
+      <h1 class="section-title">Descargas</h1>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <span class="meta">${state.downloads.length} tareas${activeCount ? ` · ${activeCount} activas` : ""}</span>
         <button class="btn btn-subtle btn-sm" type="button" data-open-download-folders="1">Carpetas</button>
@@ -316,8 +317,8 @@ export function playlistGrid(playlists) {
             <small>${Number(pl.itemCount || pl.items?.length || 0)} items · ${escapeHtml(sourceLabel(pl.source || "playzi"))}${pl.importMode === "linked" ? " · vinculada" : ""}</small>
           </button>
           ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;left:8px;padding:3px 7px;font-size:11px" title="Sincronizar">Sync</button>` : ""}
-          <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:38px;padding:3px 7px;font-size:11px" title="Descargar playlist">⬇</button>
-          <button class="btn btn-danger" type="button" data-delete-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar playlist">✕</button>
+          <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:38px;padding:3px 7px;font-size:11px" title="Descargar playlist" aria-label="Descargar playlist">${PLAYER_ICONS.download(13)}</button>
+          <button class="btn btn-danger" type="button" data-delete-playlist="${escapeHtml(pl.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar playlist" aria-label="Eliminar playlist">${UI_ICONS.close(13)}</button>
         </div>`).join("")}
       ${playlists.length === 0 ? `<p class="meta" style="padding:8px 0">Sin playlists. Crea una, importa una o usa "+ Lista" en cualquier video.</p>` : ""}
     </div>
@@ -327,21 +328,21 @@ export function playlistGrid(playlists) {
 export function renderCollections() {
   $("#view-collections").innerHTML = `
     <div class="section-hdr">
-      <span class="section-title">Playlists</span>
+      <h1 class="section-title">Playlists</h1>
       <div style="display:flex;gap:8px;align-items:center">
         <span class="meta">${state.playlists.length} playlists</span>
         <button class="btn btn-ghost" type="button" data-open-universal-import title="Importar desde .m3u, .m3u8, JSON, texto o URL pública">Importar .m3u / Lista</button>
         <button class="btn btn-primary" type="button" data-open-import-playlist>Importar YouTube</button>
       </div>
     </div>
-    <form class="inline-form" id="playlistForm">
+    <form class="inline-form inline-form--2col" id="playlistForm">
       <input class="form-input" name="name" placeholder="Nueva playlist..." required>
       <button class="btn btn-primary" type="submit">Crear</button>
     </form>
     ${playlistGrid(state.playlists)}
     <hr style="margin:24px 0; border-color: var(--br)">
     <div class="section-hdr"><span class="section-title">Colecciones (descargados)</span><span class="meta">${state.collections.length} colecciones</span></div>
-    <form class="inline-form" id="collectionForm">
+    <form class="inline-form inline-form--2col" id="collectionForm">
       <input class="form-input" name="name" placeholder="Nueva colección" required>
       <button class="btn btn-primary" type="submit">Crear</button>
     </form>
@@ -349,11 +350,11 @@ export function renderCollections() {
       ${state.collections.map((c) => `
         <div style="position:relative">
           <button class="collection-card" type="button" data-collection="${escapeHtml(c.name)}" style="width:100%">
-            <span>▥</span>
+            <span aria-hidden="true">${UI_ICONS.folder(22)}</span>
             <strong>${escapeHtml(c.name)}</strong>
             <small>${Number(c.count || 0)} archivos</small>
           </button>
-          <button class="btn btn-danger" type="button" data-delete-collection="${escapeHtml(c.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar colección">✕</button>
+          <button class="btn btn-danger" type="button" data-delete-collection="${escapeHtml(c.id)}" style="position:absolute;top:8px;right:8px;padding:3px 7px;font-size:11px" title="Eliminar colección" aria-label="Eliminar colección">${UI_ICONS.close(13)}</button>
         </div>`).join("")}
     </div>
   `;
@@ -361,7 +362,6 @@ export function renderCollections() {
 
 export function historyCard(item) {
   const url = item.url || item.target || "";
-  const isRemoteUrl = /^https?:\/\//i.test(item.url || "");
   const canPlay = Boolean(url);
   const thumb = item.thumbnail || deriveThumbnail(url);
   const emptyIco = item.source === "music" || item.kind === "audio" ? PLAYER_ICONS.musicNote(20) : PLAYER_ICONS.play(16);
@@ -377,11 +377,8 @@ export function historyCard(item) {
         </div>
       </div>
       <div class="hist-actions">
-        ${canPlay ? `<button class="btn btn-primary btn-with-ico" type="button" data-history-play="${escapeHtml(url)}" data-history-id="${escapeHtml(item.id || "")}" data-history-title="${escapeHtml(item.title || "")}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>` : ""}
-        ${isRemoteUrl ? `<button class="btn btn-ghost" type="button" data-download-history="audio" data-history-id="${escapeHtml(item.id)}">Audio</button>` : ""}
-        ${isRemoteUrl ? `<button class="btn btn-ghost" type="button" data-add-history-playlist="${escapeHtml(item.id)}">+ Lista</button>` : ""}
-        ${isRemoteUrl ? `<a class="btn btn-ghost" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Abrir</a>` : ""}
-        <button class="btn btn-danger" type="button" data-delete-history="${escapeHtml(item.id)}">Eliminar</button>
+        ${canPlay ? `<button class="btn btn-primary btn-sm btn-with-ico" type="button" data-history-play="${escapeHtml(url)}" data-history-id="${escapeHtml(item.id || "")}" data-history-title="${escapeHtml(item.title || "")}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>` : ""}
+        <button class="pz-menu-trigger" type="button" data-history-menu="${escapeHtml(item.id || "")}" aria-label="Más acciones" aria-haspopup="menu" aria-expanded="false">⋯</button>
       </div>
     </div>
   `;
@@ -392,7 +389,7 @@ export function renderHistory() {
   const visible = deduped.slice(0, runtime._historyLimit);
   const hasMore = deduped.length > runtime._historyLimit;
   $("#view-history").innerHTML = `
-    <div class="section-hdr"><span class="section-title">Historial</span><span class="meta">${deduped.length} eventos</span></div>
+    <div class="section-hdr"><h1 class="section-title">Historial</h1><span class="meta">${deduped.length} eventos</span></div>
     <div class="history-list">
       ${visible.length ? visible.map(historyCard).join("") : empty("Sin historial", "Las descargas y reproducciones aparecerán aquí.")}
     </div>
@@ -546,14 +543,15 @@ export function renderConfig() {
   const queuePrefetchDelaySecs = Number.isFinite(Number(c.queuePrefetchDelaySecs)) ? Number(c.queuePrefetchDelaySecs) : 30;
   const curColor = document.documentElement.dataset.color || "pink";
   const updateCardHtml = _formatUpdateStatusHtml();
-  const validTabs = ["appearance", "playback", "content", "integrations", "system"];
+  const validTabs = ["appearance", "companion", "playback", "content", "integrations", "system"];
   const activeTab = validTabs.includes(state.configTab) ? state.configTab : "appearance";
   const tabs = [
-    ["appearance", UI_ICONS.palette(16), "Apariencia y Compañera"],
-    ["playback", UI_ICONS.equalizer(16), "Reproducción y Audio"],
-    ["content", UI_ICONS.filter(16), "Contenido y Filtros"],
-    ["integrations", UI_ICONS.plug(16), "Integraciones y Remoto"],
-    ["system", UI_ICONS.sliders(16), "Sistema y Diagnóstico"],
+    ["appearance", UI_ICONS.palette(16), "Apariencia"],
+    ["companion", UI_ICONS.sparkles(16), "Compañera"],
+    ["playback", UI_ICONS.equalizer(16), "Reproducción"],
+    ["content", UI_ICONS.filter(16), "Contenido"],
+    ["integrations", UI_ICONS.plug(16), "Integraciones"],
+    ["system", UI_ICONS.sliders(16), "Sistema"],
   ];
   const discordPillHtml = (() => {
     const d = state.discord || {};
@@ -566,88 +564,12 @@ export function renderConfig() {
     return `<span class="party-pill party-pill--warn">Desconectado</span>`;
   })();
   const storageTotalText = state.storageStats ? _formatBytes(state.storageStats.totalBytes) : "Calculando...";
-  const comp = state.companion || {};
-  const cs = comp.settings || {};
-  const activePackId = cs.activePackId || "default";
-  const packs = Array.isArray(comp.packs) && comp.packs.length
-    ? comp.packs
-    : [{ id: "default", name: "Playzi Clásica", author: "Playzi", version: "1.0.0", builtin: true, previewFile: "preview.png" }];
-  const maxFps = Number(cs.maxFps || 0);
-  const cooldownMs = Number(cs.reactionCooldownMs || 1500);
-  const companionPanelHtml = `
-    <section class="config-panel companion-v2-panel" id="companionV2Panel">
-      <div class="config-card-hdr">
-        <span class="section-title">Compañera interactiva</span>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          ${IS_TAURI ? `<button type="button" class="btn btn-subtle btn-sm" data-companion-toggle="1">Ventana flotante</button>` : ""}
-          <label class="btn btn-subtle btn-sm" style="cursor:pointer">
-            Importar paquete (.zip)
-            <input type="file" id="companionPackImportInput" accept=".zip" hidden>
-          </label>
-          <button type="button" class="btn btn-subtle btn-sm" data-companion-restore="1"${activePackId === "default" ? " disabled" : ""}>Restaurar predeterminada</button>
-        </div>
-      </div>
-      <div class="companion-pack-grid">
-        ${packs.map((p) => {
-          const isActive = p.id === activePackId;
-          const prevSrc = p.id === "default"
-            ? `${companionPackBaseUrl("default")}${p.previewFile && p.previewFile !== "layers/04_head_base.png" ? p.previewFile : "preview.png"}`
-            : p.previewFile
-              ? `${companionPackBaseUrl(p.id)}${p.previewFile}`
-              : _DEFAULT_LOGO_URL;
-          return `
-            <div class="companion-pack-card${isActive ? " is-active" : ""}">
-              <div class="companion-pack-thumb">
-                ${prevSrc ? `<img src="${escapeHtml(prevSrc)}" alt="${escapeHtml(p.name)}" loading="lazy" data-hide-on-error="1">` : `<span>✦</span>`}
-              </div>
-              <div class="companion-pack-meta">
-                <div class="companion-pack-name">${escapeHtml(p.name)}${isActive ? ` <span class="badge">Activa</span>` : ""}</div>
-                <div class="companion-pack-sub">${escapeHtml(p.author || "Comunidad")} · v${escapeHtml(p.version || "1.0.0")}</div>
-                <div class="companion-pack-actions">
-                  <button type="button" class="btn btn-sm ${isActive ? "btn-primary companion-pack-btn--active" : "btn-subtle"}" data-companion-select="${escapeHtml(p.id)}"${isActive ? " disabled" : ""}>${isActive ? "En uso" : "Usar"}</button>
-                  <button type="button" class="btn btn-subtle btn-sm" data-companion-export="${escapeHtml(p.id)}">Exportar</button>
-                  ${!p.builtin ? `<button type="button" class="btn btn-subtle btn-sm" data-companion-delete="${escapeHtml(p.id)}">Eliminar</button>` : ""}
-                </div>
-              </div>
-            </div>
-          `;
-        }).join("")}
-      </div>
-      <div class="companion-controls-row">
-        <label class="config-toggle">
-          <input type="checkbox" id="companionReducedMotionToggle" ${cs.reducedMotion ? "checked" : ""}>
-          <div>
-            <div class="config-toggle-title">Movimiento reducido</div>
-            <div class="config-toggle-sub">Suaviza rebotes y reacciones.</div>
-          </div>
-        </label>
-        <label class="config-toggle">
-          <input type="checkbox" id="companionReactionsToggle" ${cs.reactionsEnabled !== false ? "checked" : ""}>
-          <div>
-            <div class="config-toggle-title">Reacciones automáticas</div>
-            <div class="config-toggle-sub">Reacciona a play, pausa, favoritos y fin de cola.</div>
-          </div>
-        </label>
-        <div class="companion-select-field">
-          <span class="config-sub-label">Límite de FPS</span>
-          ${_segmentedSelectHtml({
-            id: "companionMaxFpsSelect",
-            value: maxFps,
-            options: [[0, "Automático"], [15, "15 FPS"], [30, "30 FPS"], [60, "60 FPS"]],
-            ariaLabel: "Límite de FPS de la compañera",
-          })}
-        </div>
-        <div class="companion-select-field">
-          <span class="config-sub-label">Cooldown reacciones</span>
-          ${_segmentedSelectHtml({
-            id: "companionCooldownSelect",
-            value: cooldownMs,
-            options: [[500, "0.5 s"], [1000, "1 s"], [1500, "1.5 s"], [3000, "3 s"], [5000, "5 s"]],
-            ariaLabel: "Cooldown de reacciones de la compañera",
-          })}
-        </div>
-      </div>
-    </section>`;
+  const companionPanelHtml = companionSettingsPanelHtml({
+    companion: state.companion,
+    segmentedSelectHtml: _segmentedSelectHtml,
+    defaultLogoUrl: _DEFAULT_LOGO_URL,
+    mascotEnabled: isMascotEnabled(),
+  });
 
   $("#view-config").innerHTML = `
     <div class="config-layout">
@@ -682,16 +604,58 @@ export function renderConfig() {
                     </div>`).join("")}
                 </div>
               </div>
-              <label class="config-toggle mascot-config-toggle">
-                <input type="checkbox" id="mascotActiveToggle" ${isMascotEnabled() ? "checked" : ""}>
+            </div>
+          </div>
+
+          <div class="config-panel">
+            <div class="config-card-hdr"><span class="section-title">Perfil visual y efectos</span></div>
+            <div class="config-seg-row" style="margin-bottom:14px">
+              <div>
+                <div class="config-toggle-title">Perfil de calidad visual</div>
+                <div class="config-toggle-sub">Ligero apaga efectos y animaciones; Equilibrado ofrece 30 FPS adaptativos; Alto activa 60 FPS y resplandor completo.</div>
+              </div>
+              ${_segmentedSelectHtml({
+                name: "performanceProfile",
+                id: "configPerfProfile",
+                value: c.performanceProfile || "balanced",
+                options: [["quality", "Alto"], ["balanced", "Equilibrado"], ["lite", "Ligero"], ["custom", "Personalizado"]],
+                ariaLabel: "Perfil de calidad visual",
+              })}
+            </div>
+            <div class="config-toggles-grid">
+              <label class="config-toggle">
+                <input type="checkbox" name="ambientLightEnabled" data-visual-toggle="1" ${c.ambientLightEnabled !== false ? "checked" : ""}>
                 <div>
-                  <div class="config-toggle-title">Compañera activa</div>
-                  <div class="config-toggle-sub">Avatar reactivo según lo que reproduces.</div>
+                  <div class="config-toggle-title">Modo Ambiente</div>
+                  <div class="config-toggle-sub">Fondo difuminado reactivo a la carátula o video actual.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="dynamicAmbientLight" data-visual-toggle="1" ${c.dynamicAmbientLight ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Modo Ambiente dinámico (video)</div>
+                  <div class="config-toggle-sub">Resplandor en vivo (5 fps, usa algo de CPU).</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="uiAnimationsEnabled" data-visual-toggle="1" ${c.uiAnimationsEnabled !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Animaciones y desenfoque UI</div>
+                  <div class="config-toggle-sub">Transiciones suaves y efectos translúcidos.</div>
+                </div>
+              </label>
+              <label class="config-toggle">
+                <input type="checkbox" name="dynamicAlbumTheme" data-visual-toggle="1" ${c.dynamicAlbumTheme !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Tema dinámico por carátula</div>
+                  <div class="config-toggle-sub">Adapta el color de acento automáticamente al álbum actual.</div>
                 </div>
               </label>
             </div>
           </div>
+        </div>
 
+        <div class="config-tab-panel${activeTab === "companion" ? " is-active" : ""}" id="config-panel-companion" data-config-panel="companion" role="tabpanel">
           ${companionPanelHtml}
         </div>
 
@@ -724,7 +688,31 @@ export function renderConfig() {
                   ariaLabel: "Reproductor externo",
                 })}
               </div>
-              <label>Navegador para cookies
+            </div>
+
+            <div class="config-toggles-grid" style="margin-top:12px">
+              <label class="config-toggle">
+                <input type="checkbox" name="volumeNormalization" ${c.volumeNormalization !== false ? "checked" : ""}>
+                <div>
+                  <div class="config-toggle-title">Normalizar volumen</div>
+                  <div class="config-toggle-sub">Nivela pistas fuertes (-14 LUFS).</div>
+                </div>
+              </label>
+            </div>
+
+            <div style="margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px">
+                <span>Crossfade música (seg.):</span>
+                <input class="form-input" name="crossfadeSecs" type="number" min="0" max="12" value="${escapeHtml(c.crossfadeSecs ?? 0)}" style="width:70px">
+              </label>
+              <button class="btn btn-subtle btn-sm btn-with-ico" type="button" data-eq-open="1">${UI_ICONS.equalizer(15)}<span>Abrir Ecualizador (10 bandas)</span></button>
+            </div>
+          </div>
+
+          <div class="config-panel">
+            <div class="config-card-hdr"><span class="section-title">Sesión y cookies de YouTube</span></div>
+            <div class="edit-config">
+              <label>Navegador para sesión de YouTube
                 <select class="form-input pz-select" name="cookiesBrowser">
                   ${["", "playzi", "dia", "zen", "firefox", "chrome", "edge", "brave", "chromium", "opera", "opera-gx", "vivaldi"].map((b) => {
                     const labels = {
@@ -745,15 +733,11 @@ export function renderConfig() {
                   }).join("")}
                 </select>
               </label>
-            </div>
-
-            <div style="margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px">
-                <span>Crossfade música (seg.):</span>
-                <input class="form-input" name="crossfadeSecs" type="number" min="0" max="12" value="${escapeHtml(c.crossfadeSecs ?? 0)}" style="width:70px">
+              <label>Archivo cookies.txt (opcional)
+                <input class="form-input" name="cookiesFile" value="${escapeHtml(c.cookiesFile || "")}" placeholder="C:\\ruta\\cookies.txt">
               </label>
-              <button class="btn btn-subtle btn-sm btn-with-ico" type="button" data-eq-open="1">${UI_ICONS.equalizer(15)}<span>Abrir Ecualizador (10 bandas)</span></button>
             </div>
+            <div class="config-field-hint" style="margin-top:8px">Usado para recomendaciones personalizadas, playlists y videos para miembros. Usa tu sesión de Google o un archivo de sesión exportado.</div>
           </div>
 
           <div class="config-panel" id="configDownloadsFoldersPanel">
@@ -762,22 +746,22 @@ export function renderConfig() {
               <div class="config-folder-item">
                 <span class="config-sub-label">Carpeta de vídeos</span>
                 <div class="config-folder-row">
-                  <input class="form-input" id="configVideoDownloadDir" name="videoDownloadDir" value="${escapeHtml(c.videoDownloadDir || "")}" placeholder="${escapeHtml(c.mediaRoot ? `${c.mediaRoot}\\Videos` : "Predeterminada (MEDIA_ROOT/Videos)")}">
+                  <input class="form-input" id="configVideoDownloadDir" name="videoDownloadDir" value="${escapeHtml(c.videoDownloadDir || "")}" placeholder="${escapeHtml(c.mediaRoot ? `${c.mediaRoot}\\Videos` : "Predeterminada (Carpeta base/Videos)")}">
                   <div class="config-folder-actions">
                     ${IS_TAURI ? `<button class="btn btn-subtle btn-sm" type="button" data-pick-folder="videoDownloadDir">Elegir...</button>` : ""}
                     ${IS_TAURI ? `<button class="btn btn-ghost btn-sm" type="button" data-reveal-folder="videoDownloadDir">Abrir</button>` : ""}
-                    <button class="btn btn-ghost btn-sm" type="button" data-reset-folder="videoDownloadDir" title="Usar MEDIA_ROOT/Videos">Restablecer</button>
+                    <button class="btn btn-ghost btn-sm" type="button" data-reset-folder="videoDownloadDir" title="Usar carpeta predeterminada de Videos">Restablecer</button>
                   </div>
                 </div>
               </div>
               <div class="config-folder-item">
                 <span class="config-sub-label">Carpeta de música y audio</span>
                 <div class="config-folder-row">
-                  <input class="form-input" id="configAudioDownloadDir" name="audioDownloadDir" value="${escapeHtml(c.audioDownloadDir || "")}" placeholder="${escapeHtml(c.mediaRoot ? `${c.mediaRoot}\\Musica` : "Predeterminada (MEDIA_ROOT/Musica)")}">
+                  <input class="form-input" id="configAudioDownloadDir" name="audioDownloadDir" value="${escapeHtml(c.audioDownloadDir || "")}" placeholder="${escapeHtml(c.mediaRoot ? `${c.mediaRoot}\\Musica` : "Predeterminada (Carpeta base/Musica)")}">
                   <div class="config-folder-actions">
                     ${IS_TAURI ? `<button class="btn btn-subtle btn-sm" type="button" data-pick-folder="audioDownloadDir">Elegir...</button>` : ""}
                     ${IS_TAURI ? `<button class="btn btn-ghost btn-sm" type="button" data-reveal-folder="audioDownloadDir">Abrir</button>` : ""}
-                    <button class="btn btn-ghost btn-sm" type="button" data-reset-folder="audioDownloadDir" title="Usar MEDIA_ROOT/Musica">Restablecer</button>
+                    <button class="btn btn-ghost btn-sm" type="button" data-reset-folder="audioDownloadDir" title="Usar carpeta predeterminada de Musica">Restablecer</button>
                   </div>
                 </div>
               </div>
@@ -788,68 +772,11 @@ export function renderConfig() {
                   <div class="config-toggle-sub">Desactívalo para guardar todas las descargas directamente en su carpeta raíz.</div>
                 </div>
               </label>
-              <div class="config-field-hint">Por defecto se usan <code>MEDIA_ROOT/Videos</code> y <code>MEDIA_ROOT/Musica</code>. Pulsa <strong>Guardar</strong> para aplicar cambios manuales.</div>
-            </div>
-          </div>
-
-          <div class="config-panel">
-            <div class="config-card-hdr"><span class="section-title">Perfil visual y efectos</span></div>
-            <div class="config-seg-row" style="margin-bottom:14px">
-              <div>
-                <div class="config-toggle-title">Perfil de calidad visual</div>
-                <div class="config-toggle-sub">Ligero apaga ambiente, desenfoque, animaciones y compañera; Equilibrado usa 30 FPS adaptativos; Alto activa 60 FPS y todos los efectos.</div>
-              </div>
-              ${_segmentedSelectHtml({
-                name: "performanceProfile",
-                id: "configPerfProfile",
-                value: c.performanceProfile || "balanced",
-                options: [["quality", "Alto"], ["balanced", "Equilibrado"], ["lite", "Ligero"], ["custom", "Personalizado"]],
-                ariaLabel: "Perfil de calidad visual",
-              })}
-            </div>
-            <div class="config-toggles-grid">
-              <label class="config-toggle">
-                <input type="checkbox" name="volumeNormalization" ${c.volumeNormalization !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Normalizar volumen</div>
-                  <div class="config-toggle-sub">Nivela pistas fuertes (-14 LUFS).</div>
-                </div>
+              <label class="form-field" style="margin-top:6px">
+                <span>Límite de Auto-Cache Offline (MB)</span>
+                <input class="form-input" type="number" min="256" max="102400" step="256" name="offlineCacheMaxMb" value="${Number(c.offlineCacheMaxMb || 2048)}">
               </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="showShorts" ${c.showShorts ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Mostrar YouTube Shorts</div>
-                  <div class="config-toggle-sub">Muestra la sección de Shorts en inicio.</div>
-                </div>
-              </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="ambientLightEnabled" data-visual-toggle="1" ${c.ambientLightEnabled !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Modo Ambiente</div>
-                  <div class="config-toggle-sub">Fondo difuminado reactivo a la carátula o video actual.</div>
-                </div>
-              </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="dynamicAmbientLight" data-visual-toggle="1" ${c.dynamicAmbientLight ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Modo Ambiente dinámico (video)</div>
-                  <div class="config-toggle-sub">Resplandor en vivo (5 fps, usa algo de CPU).</div>
-                </div>
-              </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="uiAnimationsEnabled" data-visual-toggle="1" ${c.uiAnimationsEnabled !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Animaciones y desenfoque UI</div>
-                  <div class="config-toggle-sub">Transiciones suaves y efectos translúcidos (backdrop-filter).</div>
-                </div>
-              </label>
-              <label class="config-toggle">
-                <input type="checkbox" name="dynamicAlbumTheme" data-visual-toggle="1" ${c.dynamicAlbumTheme !== false ? "checked" : ""}>
-                <div>
-                  <div class="config-toggle-title">Tema dinámico por carátula</div>
-                  <div class="config-toggle-sub">Adapta el color de acento automáticamente al álbum actual.</div>
-                </div>
-              </label>
+              <div class="config-field-hint">Por defecto se usan subcarpetas <code>Videos</code> y <code>Musica</code> dentro de tu carpeta base. Pulsa <strong>Guardar</strong> para aplicar cambios manuales.</div>
             </div>
           </div>
 
@@ -911,6 +838,16 @@ export function renderConfig() {
 
         <div class="config-tab-panel${activeTab === "content" ? " is-active" : ""}" id="config-panel-content" data-config-panel="content" role="tabpanel">
           ${contentSettings()}
+          <div class="config-panel" style="margin-top:12px">
+            <div class="config-card-hdr"><span class="section-title">Preferencias del feed</span></div>
+            <label class="config-toggle">
+              <input type="checkbox" name="showShorts" ${c.showShorts ? "checked" : ""}>
+              <div>
+                <div class="config-toggle-title">Mostrar YouTube Shorts</div>
+                <div class="config-toggle-sub">Habilita la sección Shorts en la navegación lateral y en los resultados.</div>
+              </div>
+            </label>
+          </div>
         </div>
 
         <div class="config-tab-panel${activeTab === "integrations" ? " is-active" : ""}" id="config-panel-integrations" data-config-panel="integrations" role="tabpanel">
@@ -923,7 +860,7 @@ export function renderConfig() {
               </div>
             </summary>
             <div class="config-collapsible-body">
-              ${state.discord?.lastError && c.discordEnabled ? `<div class="muted" style="font-size:.78rem;color:#fbbf24;margin-bottom:8px">${escapeHtml(state.discord.lastError)}</div>` : ""}
+              ${state.discord?.lastError && c.discordEnabled ? `<div class="muted" style="font-size:.78rem;color:var(--warn-fg);margin-bottom:8px">${escapeHtml(state.discord.lastError)}</div>` : ""}
               <div style="display:flex;flex-direction:column;gap:8px">
                 <label class="config-toggle">
                   <input type="checkbox" name="discordEnabled" ${c.discordEnabled !== false ? "checked" : ""}>
@@ -996,7 +933,7 @@ export function renderConfig() {
 
           <details class="config-panel config-collapsible">
             <summary class="config-card-hdr config-collapsible-hdr">
-              <span class="section-title">Scrobbling &amp; Auto-Cache Offline</span>
+              <span class="section-title">Scrobbling</span>
               <div class="config-collapsible-meta">
                 <span class="party-pill">${c.scrobblingEnabled ? "Activo" : "Inactivo"}</span>
                 <span class="config-collapsible-chevron" aria-hidden="true">${UI_ICONS.chevronDown(16)}</span>
@@ -1029,14 +966,9 @@ export function renderConfig() {
                 </label>
               </div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                <button type="button" class="btn btn-subtle btn-sm" data-scrobble-flush>↻ Enviar cola offline pendiente</button>
-                <span class="meta">Los scrobbles fallidos se guardan en SQLite y se reintentan automáticamente.</span>
+                <button type="button" class="btn btn-subtle btn-sm" data-scrobble-flush>Enviar cola offline pendiente</button>
+                <span class="meta">Los registros pendientes se guardan localmente y se reintentan automáticamente.</span>
               </div>
-              <hr style="border:none;border-top:1px solid var(--border);margin:4px 0">
-              <label class="form-field">
-                <span>Presupuesto máximo de Auto-Cache Offline (MB)</span>
-                <input class="form-input" type="number" min="256" max="102400" step="256" name="offlineCacheMaxMb" value="${Number(c.offlineCacheMaxMb || 2048)}">
-              </label>
             </div>
           </details>
         </div>
@@ -1076,15 +1008,15 @@ export function renderConfig() {
             </div>
             <div class="config-seg-row">
               <div>
-                <div class="config-toggle-title">WebView2 en bandeja</div>
-                <div class="config-toggle-sub">Con una pista abierta o en carga, Playzi solo se oculta. En reposo, suspender reduce el consumo y destruir libera la ventana hasta que vuelvas.</div>
+                <div class="config-toggle-title">Comportamiento en segundo plano</div>
+                <div class="config-toggle-sub">Con una pista abierta, Playzi solo se oculta. En reposo, suspender reduce el consumo y destruir libera memoria hasta que vuelvas.</div>
               </div>
               ${_segmentedSelectHtml({
                 name: "trayWebviewMode",
                 id: "configTrayWebviewMode",
                 value: c.trayWebviewMode || "suspend",
                 options: [["suspend", "Suspender"], ["destroy", "Destruir"], ["hide", "Solo ocultar"]],
-                ariaLabel: "Modo de WebView2 en bandeja",
+                ariaLabel: "Comportamiento en segundo plano",
               })}
             </div>
           </div>
@@ -1096,14 +1028,11 @@ export function renderConfig() {
             </summary>
             <div class="config-collapsible-body">
               <div class="edit-config">
-                <label>MEDIA_ROOT<input class="form-input" name="mediaRoot" value="${escapeHtml(c.mediaRoot || "")}"></label>
-                <label>Límite búsqueda<input class="form-input" name="searchLimit" type="number" min="1" max="50" value="${escapeHtml(c.searchLimit || 12)}"></label>
+                <label>Carpeta base de descargas<input class="form-input" name="mediaRoot" value="${escapeHtml(c.mediaRoot || "")}"></label>
+                <label>Límite búsqueda<input class="form-input" name="searchLimit" type="number" min="1" max="100" value="${escapeHtml(c.searchLimit || 24)}"></label>
                 <label>Ruta mpv<input class="form-input" name="mpvPath" value="${escapeHtml(c.players?.mpv || "")}"></label>
                 <label>Ruta VLC<input class="form-input" name="vlcPath" value="${escapeHtml(c.players?.vlc || "")}"></label>
                 <label>Ruta ffmpeg<input class="form-input" name="ffmpegPath" value="${escapeHtml(c.ffmpeg || "")}"></label>
-                <label>Archivo cookies.txt (alternativo)
-                  <input class="form-input" name="cookiesFile" value="${escapeHtml(c.cookiesFile || "")}" placeholder="C:\\ruta\\cookies.txt">
-                </label>
               </div>
             </div>
           </details>
@@ -1149,16 +1078,16 @@ export function renderConfig() {
             <div class="config-collapsible-body">
               <p class="donate-panel-copy">Playzi es gratuito y de código abierto. Puedes apoyar su desarrollo en Ko-fi.</p>
               <div class="donate-panel-actions">
-                <button type="button" class="btn btn-primary btn-sm btn-donate" data-external-url="https://ko-fi.com/clarexhareki">♥ Apoyar en Ko-fi</button>
+                <button type="button" class="btn btn-primary btn-sm btn-donate btn-with-ico" data-external-url="https://ko-fi.com/clarexhareki">${UI_ICONS.heart(15)}<span>Apoyar en Ko-fi</span></button>
                 <span class="meta">ko-fi.com/clarexhareki</span>
               </div>
             </div>
           </details>
         </div>
 
-        <div class="config-save-bar">
-          <span class="meta">Los cambios de Apariencia y Compañera se aplican al instante.</span>
-          <button class="btn btn-primary" type="submit">Guardar configuración</button>
+        <div class="config-save-bar" id="configSaveBar" data-dirty="0"${activeTab === "companion" || activeTab === "appearance" ? " hidden" : ""}>
+          <span class="meta" id="configSaveHint">Sin cambios pendientes. Los ajustes de Apariencia y Compañera se aplican al instante.</span>
+          <button class="btn btn-primary" type="submit" id="configSaveBtn" disabled>Guardar configuración</button>
         </div>
       </form>
     </div>
@@ -1166,6 +1095,48 @@ export function renderConfig() {
   if (!state.storageStats) {
     refreshStorageStats(true);
   }
+  void _hydrateCompanionHabitsPanel();
+}
+
+async function _hydrateCompanionHabitsPanel() {
+  const sumEl = document.getElementById("companionHabitsSummary");
+  if (!sumEl) return;
+  const payload = await fetchCompanionHabits(api, { timeoutMs: 4500 });
+  const liveSum = document.getElementById("companionHabitsSummary");
+  if (!liveSum || liveSum !== sumEl) return;
+  if (!payload || typeof payload !== "object") {
+    liveSum.textContent = "Resumen de hábitos no disponible en este momento.";
+    return;
+  }
+  const s = payload.settings || {};
+  const learnEl = document.getElementById("companionHabitLearningToggle");
+  const styleEl = document.getElementById("companionHabitStyleToggle");
+  const greetEl = document.getElementById("companionHabitGreetingToggle");
+  if (learnEl) learnEl.checked = s.learningEnabled !== false;
+  if (styleEl) styleEl.checked = s.styleAdaptationEnabled !== false;
+  if (greetEl) greetEl.checked = s.personalizedGreetingEnabled !== false;
+
+  const profile = payload.profile || {};
+  const style = payload.interactionStyle || profile.style || {};
+  const parts = [];
+  if (style.label) {
+    const msgs = Number(style.messagesAnalyzed || 0);
+    parts.push(`Estilo: ${style.label}${msgs > 0 ? ` (${msgs} msgs)` : ""}`);
+  }
+  if (profile.currentSlotHabit?.topPlaylist) {
+    parts.push(`En ${profile.currentSlotHabit.slotLabel}: «${profile.currentSlotHabit.topPlaylist}»`);
+  } else if (profile.currentSlotHabit?.topChannel) {
+    parts.push(`En ${profile.currentSlotHabit.slotLabel}: ${profile.currentSlotHabit.topChannel}`);
+  }
+  if (Array.isArray(profile.topTopics) && profile.topTopics.length) {
+    parts.push(`Temas: ${profile.topTopics.map((t) => t.label).join(", ")}`);
+  }
+  if (Array.isArray(profile.unfinishedVideos) && profile.unfinishedVideos.length) {
+    parts.push(`Pendiente: «${profile.unfinishedVideos[0].title}» (${profile.unfinishedVideos[0].progressPct}%)`);
+  }
+  liveSum.textContent = parts.length
+    ? parts.join(" · ")
+    : "Aún recopilando datos locales de tu historial y conversación.";
 }
 
 // ── Watch view ────────────────────────────────────────────────────────────────
@@ -1180,23 +1151,23 @@ export function videoCard(item) {
     || (item.channel !== "YouTube" ? item.channel : null)
     || item.channel || "";
 
-  let channelBtn = "";
-  if (item.sourceChannelId) {
-    channelBtn = `<button class="btn btn-ghost" type="button" data-view-channel="${escapeHtml(item.sourceChannelId)}">Ver canal</button>`;
-  } else if (item.channelUrl) {
-    channelBtn = `<button class="btn btn-ghost" type="button" data-add-channel="${escapeHtml(item.channelUrl)}" data-add-channel-name="${escapeHtml(channelName)}" title="Suscribirse al canal">＋ Canal</button>`;
-  }
-
   const resolvedChannelUrl = _resolveItemChannelUrl(item);
   const channelNameHtml = _renderChannelMetaHtml(channelName, resolvedChannelUrl, !isPlaylist);
 
   const isShort = _isShort(item);
   const watchedPct = _getWatchedPercent(item);
+  const primaryAttr = isArtist
+    ? `data-card-primary="artist" data-card-artist-id="${escapeHtml(item.id || "")}" data-card-artist-name="${escapeHtml(item.title || "")}"`
+    : (isAlbum && item.url)
+      ? `data-card-primary="album" data-card-album-url="${escapeHtml(item.url)}"`
+      : `data-card-primary="video" data-card-id="${id}"`;
+  const hasMenu = !isArtist && !isAlbum;
+
   return `
-    <article class="card${isShort ? " card--short" : ""}">
+    <article class="card${isShort ? " card--short" : ""}" tabindex="0" ${primaryAttr}>
       <div class="thumb">
         ${item.thumbnail ? `<img ${thumbAttrs(item.thumbnail)}>` : ""}
-        ${item.membersOnly ? `<span class="badge-members" title="Video exclusivo para miembros del canal">★ Solo miembros</span>` : ""}
+        ${item.membersOnly ? `<span class="badge-members" title="Video exclusivo para miembros del canal">${UI_ICONS.star(11)}<span>Solo miembros</span></span>` : ""}
         ${watchedPct >= 80 ? `<span class="badge-watched" title="Ya viste este video">Visto</span>` : ""}
         <span class="duration">${escapeHtml(item.durationText || (isShort ? "Short" : "--:--"))}</span>
         ${watchedPct > 0 ? `<div class="thumb-watched-bar" title="${watchedPct}% visto"><span class="thumb-watched-fill" style="width:${watchedPct}%"></span></div>` : ""}
@@ -1206,22 +1177,12 @@ export function videoCard(item) {
         <div class="meta"><span class="tag ${isShort ? "tag-short" : "tag-muted"}">${escapeHtml(isShort ? "Short" : sourceLabel(item.source || (String(item.url || "").includes("music.youtube.com") ? "music" : "youtube")))}</span> ${item.membersOnly ? `<span class="tag tag-members" title="Requiere membresía activa del canal en YouTube">Solo miembros</span> ` : ""}${channelNameHtml}${item.viewCount ? ` · ${Number(item.viewCount).toLocaleString()} vistas` : ""}</div>
       </div>
       <div class="card-actions">
-        ${(!isArtist && !isAlbum) ? `<button class="btn btn-primary" type="button" data-play-default data-id="${id}">▶ Reproducir</button>` : ""}
-        ${(isAlbum && item.url) ? `<button class="btn btn-primary" type="button" data-album-play="${escapeHtml(item.url)}">▶ Reproducir</button>` : ""}
-        ${isArtist ? `<button class="btn btn-ghost" type="button" data-open-artist="${escapeHtml(item.id || "")}" data-open-artist-name="${escapeHtml(item.title || "")}">Ver artista</button>` : ""}
-        ${isPlaylist ? `<button class="btn btn-ghost" type="button" data-import-result-playlist="${escapeHtml(item.url || "")}">Importar</button>` : ""}
-        ${isPlaylist ? `<button class="btn btn-ghost" type="button" data-download-playlist-url="${escapeHtml(item.url || "")}" data-download-playlist-title="${escapeHtml(item.title || "")}" data-download-playlist-mix="${_isMixUrlOrItem(item) ? "1" : ""}">Descargar</button>` : ""}
-        ${(!isPlaylist && !isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-download="video" data-id="${id}">Descargar</button>` : ""}
-        ${(!isPlaylist && !isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-download="audio" data-id="${id}">Audio</button>` : ""}
-        ${(!isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button" data-add-to-queue data-id="${id}" title="Añadir al final de la cola">+ Cola</button>` : ""}
-        ${(!isArtist && !isAlbum) ? `<button class="btn btn-ghost" type="button"
-          data-add-to-playlist="${escapeHtml(item.url || item.feedId || '')}"
-          data-playlist-title="${escapeHtml(item.title || '')}"
-          data-playlist-thumb="${escapeHtml(item.thumbnail || '')}"
-          data-playlist-channel="${escapeHtml(typeof channelName === 'string' ? channelName : '')}"
-          data-playlist-duration="${escapeHtml(item.durationText || '')}">+ Lista</button>` : ""}
-        ${channelBtn}
-        ${channelId(item) && ["home","recom","search","shorts"].includes(state.view) ? `<details><summary>Más</summary><button type="button" class="btn btn-ghost" data-content="hide" data-channel="${escapeHtml(channelId(item))}">Ocultar canal de recomendaciones</button></details>` : ""}
+        ${isArtist
+          ? `<button class="btn btn-subtle btn-sm" type="button" data-open-artist="${escapeHtml(item.id || "")}" data-open-artist-name="${escapeHtml(item.title || "")}">Ver artista</button>`
+          : (isAlbum && item.url)
+            ? `<button class="btn btn-primary btn-sm btn-with-ico" type="button" data-album-play="${escapeHtml(item.url)}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>`
+            : `<button class="btn btn-primary btn-sm btn-with-ico" type="button" data-play-default data-id="${id}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button><button class="btn btn-subtle btn-sm" type="button" data-add-to-queue data-id="${id}" title="Añadir al final de la cola">+ Cola</button>`}
+        ${hasMenu ? `<button class="pz-menu-trigger" type="button" data-card-menu="1" data-id="${id}" data-is-playlist="${isPlaylist ? "1" : "0"}" data-is-mix="${_isMixUrlOrItem(item) ? "1" : "0"}" data-channel-id="${escapeHtml(channelId(item) || "")}" data-source-channel-id="${escapeHtml(item.sourceChannelId || "")}" data-channel-url="${escapeHtml(item.channelUrl || "")}" data-channel-name="${escapeHtml(typeof channelName === "string" ? channelName : "")}" aria-label="Más acciones" aria-haspopup="menu" aria-expanded="false">⋯</button>` : ""}
       </div>
     </article>
   `;
@@ -1258,7 +1219,7 @@ export function libraryCard(item) {
         </div>
       </div>
       <div class="card-actions library-card-actions">
-        <button class="btn btn-primary btn-sm" type="button" data-local-play-default data-library-id="${escapeHtml(item.id)}" data-path="${escapeHtml(item.path)}"${missing ? " disabled" : ""}>▶ Reproducir</button>
+        <button class="btn btn-primary btn-sm btn-with-ico" type="button" data-local-play-default data-library-id="${escapeHtml(item.id)}" data-path="${escapeHtml(item.path)}"${missing ? " disabled" : ""}>${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>
         ${IS_TAURI ? `<button class="btn btn-ghost btn-sm" type="button" data-reveal-path="${escapeHtml(item.path)}" title="Mostrar en carpeta"${missing ? " disabled" : ""}>Carpeta</button>` : ""}
         <button class="btn btn-danger btn-sm" type="button" data-delete-library="${escapeHtml(item.id)}" title="Eliminar de la biblioteca">Eliminar</button>
       </div>
@@ -1285,12 +1246,12 @@ function downloadItem(item) {
       </div>
       <div class="track"><div class="fill" style="width:${Number(item.progress || 0)}%"></div></div>
       <div class="prog-labels"><span>${Math.round(item.progress || 0)}%</span><span>${escapeHtml(item.speed || "")} ${escapeHtml(item.eta || "")}</span></div>
-      ${failed ? (membersErr ? `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px"><span class="tag tag-members">★ Solo miembros</span><span>Este video es exclusivo para miembros del canal.</span></div>` : `<div class="error-text">${escapeHtml(item.error)}</div>`) : ""}
+      ${failed ? (membersErr ? `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px"><span class="tag tag-members">${UI_ICONS.star(12)}<span>Solo miembros</span></span><span>Este video es exclusivo para miembros del canal.</span></div>` : `<div class="error-text">${escapeHtml(item.error)}</div>`) : ""}
       <div style="display:flex;gap:7px;margin-top:8px;flex-wrap:wrap">
         ${active ? `<button class="btn btn-ghost btn-sm" type="button" data-cancel-download="${escapeHtml(item.id)}">Cancelar</button>` : ""}
-        ${done && item.path ? `<button class="btn btn-primary btn-sm" type="button" data-local-play-default data-library-id="${escapeHtml(item.id)}" data-path="${escapeHtml(item.path)}">▶ Reproducir</button>` : ""}
+        ${done && item.path ? `<button class="btn btn-primary btn-sm btn-with-ico" type="button" data-local-play-default data-library-id="${escapeHtml(item.id)}" data-path="${escapeHtml(item.path)}">${PLAYER_ICONS.play(14)}<span>Reproducir</span></button>` : ""}
         ${done && item.path && IS_TAURI ? `<button class="btn btn-ghost btn-sm" type="button" data-reveal-path="${escapeHtml(item.path)}">Abrir carpeta</button>` : ""}
-        ${(failed || cancelled) ? `<button class="btn btn-subtle btn-sm" type="button" data-retry-download="${escapeHtml(item.id)}">↻ Reintentar</button>` : ""}
+        ${(failed || cancelled) ? `<button class="btn btn-subtle btn-sm btn-with-ico" type="button" data-retry-download="${escapeHtml(item.id)}">${PLAYER_ICONS.replay(14)}<span>Reintentar</span></button>` : ""}
         ${(done || failed || cancelled) ? `<button class="btn btn-danger btn-sm" type="button" data-delete-download="${escapeHtml(item.id)}">Eliminar</button>` : ""}
       </div>
     </div>
@@ -1302,36 +1263,38 @@ export function _renderPlaylistDetail(plId) {
   if (!pl) { renderCollections(); return; }
   if (state.view !== "collections") setView("collections");
   const root = $("#view-collections");
+  const itemCount = pl.items?.length || 0;
   root.innerHTML = `
-    <div class="section-hdr">
-      <span class="section-title">▶ ${escapeHtml(pl.name)}</span>
+    <div class="section-hdr" style="gap:10px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        <button class="btn btn-ghost btn-sm btn-with-ico" type="button" data-action="render-collections">${PLAYER_ICONS.back(14)}<span>Volver</span></button>
+        <h1 class="section-title btn-with-ico">${UI_ICONS.playlist(18)}<span>${escapeHtml(pl.name)}</span></h1>
+      </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <button class="btn btn-ghost" type="button" data-rename-playlist="${escapeHtml(pl.id)}" title="Cambiar nombre">✎ Renombrar</button>
-        <button class="btn btn-ghost" type="button" data-add-song-to-playlist="${escapeHtml(pl.id)}">＋ Agregar</button>
-        ${pl.importMode === "linked" ? `<button class="btn btn-ghost" type="button" data-sync-playlist="${escapeHtml(pl.id)}">↺ Sync</button>` : ""}
-        <button class="btn ${pl.offlineSync ? "btn-primary" : "btn-ghost"}" type="button" data-toggle-playlist-offline="${escapeHtml(pl.id)}" data-offline-enabled="${pl.offlineSync ? "1" : "0"}" title="Mantener esta playlist descargada automáticamente respetando el límite de disco">
-          ${pl.offlineSync ? "✓ Auto-Cache Offline" : "○ Auto-Cache Offline"}
-        </button>
-        <button class="btn btn-ghost" type="button" data-download-playlist-id="${escapeHtml(pl.id)}" title="Descargar todas las canciones">⬇ Descargar</button>
-        <button class="btn btn-primary" type="button" data-play-playlist-id="${escapeHtml(pl.id)}">▶ Reproducir todo</button>
-        <button class="btn btn-ghost" type="button" data-action="render-collections">← Volver</button>
+        <button class="btn btn-subtle btn-sm btn-with-ico" type="button" data-add-song-to-playlist="${escapeHtml(pl.id)}">${UI_ICONS.plus(14)}<span>Agregar</span></button>
+        <button class="btn btn-primary btn-sm btn-with-ico" type="button" data-play-playlist-id="${escapeHtml(pl.id)}">${PLAYER_ICONS.play(14)}<span>Reproducir todo</span></button>
+        <button class="pz-menu-trigger" type="button" data-playlist-menu="${escapeHtml(pl.id)}" aria-label="Opciones de playlist" aria-haspopup="menu" aria-expanded="false">⋯</button>
       </div>
     </div>
-    ${pl.items?.length ? `
-      <p class="meta" style="padding:4px 0 10px;font-size:11px">Arrastra ⠿ para reordenar · ${pl.items.length} canciones</p>
+    ${itemCount ? `
+      <p class="meta" style="padding:4px 0 10px;font-size:11px">Arrastra ⠿ o usa ↑/↓ para reordenar · ${itemCount} canciones${pl.offlineSync ? " · Auto-Cache Offline activo" : ""}</p>
       <div class="playlist-item-list" id="plDetailList">
         ${pl.items.map((item, idx) => `
           <div class="queue-item pl-draggable" draggable="true" data-drag-idx="${idx}" data-drag-pl="${escapeHtml(plId)}">
-            <span class="drag-handle" title="Arrastrar para reordenar">⠿</span>
+            <span class="drag-handle" title="Arrastrar para reordenar" aria-hidden="true">⠿</span>
             <span class="queue-idx">${idx + 1}</span>
             ${item.thumbnail ? `<img class="queue-thumb" src="${escapeHtml(thumbSrc(item.thumbnail))}" alt="" loading="lazy">` : `<div class="queue-thumb"></div>`}
             <div class="queue-info">
               <div class="queue-title">${escapeHtml(item.title || item.url)}</div>
               <div class="queue-meta">${escapeHtml(item.channel || "")}${item.durationText ? ` · ${escapeHtml(item.durationText)}` : ""}</div>
             </div>
-            <button class="btn btn-ghost" type="button" style="padding:3px 8px;font-size:11px;flex-shrink:0"
-              data-remove-from-playlist="${escapeHtml(plId)}"
-              data-remove-item-url="${escapeHtml(item.url || '')}">✕</button>
+            <div style="display:flex;align-items:center;gap:2px;flex-shrink:0">
+              <button class="icon-btn" type="button" data-pl-move-up="${idx}" data-pl-id="${escapeHtml(plId)}" aria-label="Subir canción"${idx === 0 ? " disabled" : ""} title="Subir">↑</button>
+              <button class="icon-btn" type="button" data-pl-move-down="${idx}" data-pl-id="${escapeHtml(plId)}" aria-label="Bajar canción"${idx === itemCount - 1 ? " disabled" : ""} title="Bajar">↓</button>
+              <button class="icon-btn" type="button"
+                data-remove-from-playlist="${escapeHtml(plId)}"
+                data-remove-item-url="${escapeHtml(item.url || '')}" title="Quitar de la playlist" aria-label="Quitar de la playlist">${UI_ICONS.close(13)}</button>
+            </div>
           </div>
         `).join("")}
       </div>
@@ -1400,7 +1363,7 @@ function _localServerInfoBodyHtml() {
     return `<div class="config-field-hint">Guarda la configuración para iniciar el servidor local.</div>`;
   }
   const errHtml = ls.lastError
-    ? `<div class="muted" style="font-size:.78rem;color:#fbbf24;margin-bottom:8px">${escapeHtml(ls.lastError)}</div>`
+    ? `<div class="muted" style="font-size:.78rem;color:var(--warn-fg);margin-bottom:8px">${escapeHtml(ls.lastError)}</div>`
     : "";
   if (!ls.running) {
     return `${errHtml}<div class="config-field-hint">Apagado por defecto. Actívalo y pulsa Guardar cambios para exponer OBS Overlay y Control Remoto.</div>`;
@@ -1416,7 +1379,7 @@ function _localServerInfoBodyHtml() {
     </div>`;
   return `
     ${errHtml}
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--bg2);border:1px solid var(--bd);margin-bottom:8px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--bg2);border:1px solid var(--br);margin-bottom:8px">
       <div>
         <div style="font-size:11px;color:var(--tx2)">PIN de seguridad (6 dígitos)</div>
         <div style="font-size:16px;font-weight:700;letter-spacing:3px;font-variant-numeric:tabular-nums">${escapeHtml(ls.pin || "------")}</div>
@@ -1428,7 +1391,7 @@ function _localServerInfoBodyHtml() {
     ${urlRow("API JSON (Tuna / Bots)", ls.nowPlayingUrl || "")}
     ${urlRow(ls.lanEnabled ? "Control Remoto LAN (con PIN)" : "Control Remoto Local (solo este PC)", ls.remoteUrl || "")}
     ${qrSvg ? `
-      <div style="margin-top:12px;display:flex;align-items:center;gap:12px;padding:10px;border-radius:12px;background:var(--bg2);border:1px solid var(--bd)">
+      <div style="margin-top:12px;display:flex;align-items:center;gap:12px;padding:10px;border-radius:12px;background:var(--bg2);border:1px solid var(--br)">
         <div style="flex-shrink:0;border-radius:8px;overflow:hidden;line-height:0">${qrSvg}</div>
         <div style="font-size:12px;color:var(--tx2);line-height:1.4">
           <div style="font-weight:600;color:var(--tx);margin-bottom:4px">Escanea con tu móvil</div>
@@ -1450,7 +1413,7 @@ function _connectV2PanelHtml(ls) {
     <div style="margin-top:12px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--accent)">
       <div style="font-size:12px;font-weight:700;margin-bottom:6px">Solicitudes pendientes (${pending.length})</div>
       ${pending.map((p) => `
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--bd)">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--br)">
           <div style="min-width:0;flex:1">
             <div style="font-size:12.5px;font-weight:600">${escapeHtml(p.name || "Dispositivo")}</div>
             <div style="font-size:11px;color:var(--tx2)">${escapeHtml(p.peerIp || "LAN")}</div>
@@ -1467,13 +1430,13 @@ function _connectV2PanelHtml(ls) {
     </div>` : "";
 
   const devicesHtml = `
-    <div style="margin-top:12px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--bd)">
+    <div style="margin-top:12px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--br)">
       <div style="font-size:12px;font-weight:700;margin-bottom:6px">Dispositivos vinculados (${devices.length})</div>
       ${devices.length ? devices.map((d) => {
         const pillClass = d.revoked ? "party-pill" : (d.connected ? "party-pill party-pill--ok" : "party-pill");
         const pillText = d.revoked ? "Revocado" : (d.connected ? "Conectado" : "Vinculado");
         return `
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--bd)">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--br)">
           <div style="min-width:0;flex:1">
             <div style="display:flex;align-items:center;gap:6px">
               <span style="font-size:12.5px;font-weight:600">${escapeHtml(d.name || d.deviceId)}</span>
@@ -1494,7 +1457,7 @@ function _connectV2PanelHtml(ls) {
     </div>`;
 
   const discoveryHtml = ls.discoveryEnabled ? `
-    <div style="margin-top:10px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--bd)">
+    <div style="margin-top:10px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--br)">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
         <div style="font-size:12px;font-weight:700">Equipos descubiertos en LAN</div>
         <button class="btn btn-ghost btn-sm" type="button" data-connect-discovery-scan="1">Buscar equipos en LAN</button>
@@ -1507,7 +1470,7 @@ function _connectV2PanelHtml(ls) {
     </div>` : "";
 
   const transferHtml = `
-    <div style="margin-top:10px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--bd)">
+    <div style="margin-top:10px;padding:10px;border-radius:10px;background:var(--bg2);border:1px solid var(--br)">
       <div style="font-size:12px;font-weight:700;margin-bottom:6px">Continuar aquí desde otro Playzi</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px">
         <input class="form-input" id="connectTransferPeerUrl" placeholder="http://192.168.1.10:38421" style="flex:2;min-width:160px;font-size:12px">

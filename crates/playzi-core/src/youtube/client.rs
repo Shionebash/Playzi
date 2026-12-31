@@ -6,7 +6,7 @@ pub struct YouTubeClient {
     base_url: String,
     hl: String,
     gl: String,
-    search_cache: Arc<TtlCache<Vec<MediaItem>>>,
+    search_cache: Arc<TtlCache<YouTubeSearchPage>>,
     metadata_cache: Arc<TtlCache<MediaItem>>,
     browse_cache: Arc<TtlCache<ChannelBrowseResult>>,
     tracking_cache: Arc<TtlCache<PlaybackTrackingUrls>>,
@@ -100,45 +100,190 @@ impl YouTubeClient {
 
     /// Searches YouTube via InnerTube `/youtubei/v1/search` (or fetches metadata if `query` is a YouTube URL).
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<MediaItem>> {
-        self.search_candidates(query, limit, |_| false).await
+        self.search_candidates_with_recency(query, limit, None, |_| false).await
     }
 
     pub async fn search_candidates(&self, query: &str, limit: usize, needs_more: impl Fn(&[MediaItem]) -> bool) -> Result<Vec<MediaItem>> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let limit = limit.clamp(1, 50);
-        let cache_key = format!("{query}|{limit}");
-        if let Some(cached) = self.search_cache.get(&cache_key) {
-            if !needs_more(&cached) { return Ok(cached); }
-        }
+        self.search_candidates_with_recency(query, limit, None, needs_more).await
+    }
 
-        let items = if is_youtube_url(query) {
-            vec![self.metadata_for_url(query).await?]
-        } else {
-            let data = self
-                .post_innertube("search", json!({ "query": query }))
+    pub async fn search_candidates_with_recency(
+        &self,
+        query: &str,
+        limit: usize,
+        recency: Option<&str>,
+        needs_more: impl Fn(&[MediaItem]) -> bool,
+    ) -> Result<Vec<MediaItem>> {
+        self.search_page_with_options(query, limit, recency, None, None, 0, needs_more)
+            .await
+            .map(|page| page.items)
+    }
+
+    async fn post_search_with_optional_cookies(
+        &self,
+        body: Value,
+        cookies: Option<&CookieJar>,
+        auth_user: u8,
+    ) -> Result<Value> {
+        if cookies.is_some() {
+            if let Ok(data) = self
+                .post_innertube_with_cookies_and_user("search", body.clone(), cookies, auth_user)
+                .await
+            {
+                return Ok(data);
+            }
+        }
+        self.post_innertube("search", body).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_page_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        recency: Option<&str>,
+        continuation: Option<&str>,
+        cookies: Option<&CookieJar>,
+        auth_user: u8,
+        needs_more: impl Fn(&[MediaItem]) -> bool,
+    ) -> Result<YouTubeSearchPage> {
+        let query = query.trim();
+        let limit = limit.clamp(1, 100);
+        let cont_token = continuation.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(tok) = cont_token {
+            let mut last_page = self
+                .post_search_with_optional_cookies(
+                    json!({ "continuation": tok }),
+                    cookies,
+                    auth_user,
+                )
                 .await?;
-            let mut items = parse_search_items(&data, limit);
-            if needs_more(&items) {
-                items = parse_search_items(&data, usize::MAX);
-                let mut page = data;
-                for _ in 0..2 {
-                    if !needs_more(&items) { break; }
-                    let Some(token) = extract_yt_continuation(&page) else { break; };
-                    let Ok(next) = self.post_innertube("search", json!({"continuation":token})).await else { break; };
-                    page = next;
-                    for item in parse_search_items(&page, usize::MAX) {
-                        if !items.iter().any(|old| old.id == item.id) { items.push(item); }
+            let mut items = parse_search_items(&last_page, usize::MAX);
+            for _ in 0..2 {
+                if !needs_more(&items) {
+                    break;
+                }
+                let Some(next_tok) = extract_yt_continuation(&last_page) else {
+                    break;
+                };
+                let Ok(next) = self
+                    .post_search_with_optional_cookies(
+                        json!({ "continuation": next_tok }),
+                        cookies,
+                        auth_user,
+                    )
+                    .await
+                else {
+                    break;
+                };
+                last_page = next;
+                for item in parse_search_items(&last_page, usize::MAX) {
+                    if !items.iter().any(|old| old.id == item.id) {
+                        items.push(item);
                     }
                 }
             }
-            items
+            let next_continuation = extract_yt_continuation(&last_page);
+            return Ok(YouTubeSearchPage {
+                items,
+                next_continuation,
+            });
+        }
+
+        if query.is_empty() {
+            return Ok(YouTubeSearchPage::default());
+        }
+        let recency_key = recency
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| search_recency_params(Some(s.as_str())).is_some());
+        let auth_flag = if cookies.is_some() {
+            format!("auth:{auth_user}")
+        } else {
+            "anon".to_string()
+        };
+        let cache_key = format!(
+            "{query}|{limit}|{}|{auth_flag}",
+            recency_key.as_deref().unwrap_or("")
+        );
+        if let Some(cached) = self.search_cache.get(&cache_key) {
+            if !needs_more(&cached.items) {
+                return Ok(cached);
+            }
+        }
+
+        let page_result = if is_youtube_url(query) {
+            YouTubeSearchPage {
+                items: vec![self.metadata_for_url(query).await?],
+                next_continuation: None,
+            }
+        } else {
+            let mut body = json!({ "query": query });
+            if let Some(sp) = search_recency_params(recency_key.as_deref()) {
+                body["params"] = Value::String(sp.to_string());
+            }
+            let mut last_page = self
+                .post_search_with_optional_cookies(body, cookies, auth_user)
+                .await?;
+            let mut items = parse_search_items(&last_page, usize::MAX);
+            for _ in 0..3 {
+                if !needs_more(&items) {
+                    break;
+                }
+                let Some(token) = extract_yt_continuation(&last_page) else {
+                    break;
+                };
+                let Ok(next) = self
+                    .post_search_with_optional_cookies(
+                        json!({ "continuation": token }),
+                        cookies,
+                        auth_user,
+                    )
+                    .await
+                else {
+                    break;
+                };
+                last_page = next;
+                for item in parse_search_items(&last_page, usize::MAX) {
+                    if !items.iter().any(|old| old.id == item.id) {
+                        items.push(item);
+                    }
+                }
+            }
+            // If a "today" filter yields too few videos (e.g. recap uploaded ~26h ago), widen once to "week".
+            if recency_key.as_deref().is_some_and(|r| r == "today" || r == "day") && items.len() < 2 {
+                if let Some(week_sp) = search_recency_params(Some("week")) {
+                    if let Ok(week_data) = self
+                        .post_search_with_optional_cookies(
+                            json!({ "query": query, "params": week_sp }),
+                            cookies,
+                            auth_user,
+                        )
+                        .await
+                    {
+                        for item in parse_search_items(&week_data, limit) {
+                            if !items.iter().any(|old| old.id == item.id) {
+                                items.push(item);
+                                if items.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        last_page = week_data;
+                    }
+                }
+            }
+            let next_continuation = extract_yt_continuation(&last_page);
+            YouTubeSearchPage {
+                items,
+                next_continuation,
+            }
         };
 
-        if items.len() <= limit { self.search_cache.set(cache_key, items.clone()); }
-        Ok(items)
+        if !page_result.items.is_empty() {
+            self.search_cache.set(cache_key, page_result.clone());
+        }
+        Ok(page_result)
     }
 
     /// Fetches video metadata for a YouTube URL or 11-char video ID via `/youtubei/v1/player`.
@@ -215,6 +360,8 @@ impl YouTubeClient {
             members_only: is_members_only_playability(&data),
             result_type: if is_short { Some("short".into()) } else { None },
             watched_percent: None,
+            published_time_text: None,
+            description_snippet: None,
         };
 
         self.metadata_cache.set(trimmed.to_string(), item.clone());
@@ -669,6 +816,8 @@ impl YouTubeClient {
                 members_only: is_members_only_renderer(renderer),
                 result_type: None,
                 watched_percent: extract_watched_percent(renderer),
+                published_time_text: text_from_node(renderer.get("publishedTimeText")),
+                description_snippet: None,
             });
             if items.len() >= limit.max(1) {
                 break;

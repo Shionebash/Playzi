@@ -1,7 +1,21 @@
-import { getMascotAudioLevels } from "./audio.js";
 import { normalizeMascotAudioInput } from "./mascot_reactions.js";
+import { MascotEmotionEngine } from "./mascot_emotion.js";
+import { normalizeLipPulse } from "../assistant_voice.js";
+import { normalizeGesture, normalizeMood } from "../bridge/contract.js";
+import { buildCapabilityProfile } from "../bridge/rig_capabilities.js";
 
-const DEFAULT_RIG_BASE = new URL("../../assets/mascot-rig/", import.meta.url).href;
+const _IDLE_AUDIO_LEVELS = Object.freeze({ bass: 0, mid: 0, high: 0, energy: 0, active: false, mode: "idle" });
+let _defaultAudioProvider = null;
+
+export function setDefaultMascotAudioProvider(fn) {
+  _defaultAudioProvider = typeof fn === "function" ? fn : null;
+}
+
+export function getDefaultMascotAudioLevels() {
+  return _defaultAudioProvider ? _defaultAudioProvider() : _IDLE_AUDIO_LEVELS;
+}
+
+const DEFAULT_RIG_BASE = new URL("../../../assets/mascot-rig/", import.meta.url).href;
 let _activePackId = "default";
 let _activeRigBase = DEFAULT_RIG_BASE;
 let _fallbackUsedForPack = false;
@@ -143,8 +157,26 @@ export function drawRigLayerWithTransform(ctx, img, id, size, config) {
 }
 
 // Shared pointer position normalized to [-1, 1] relative to viewport
-const _pointer = { x: 0, y: 0, active: false };
+const _pointer = { x: 0, y: 0, active: false, externalAt: 0 };
 let _pointerBound = false;
+
+function _nowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function _isPointerActive() {
+  return _pointer.active && (_pointer.externalAt === 0 || (_nowMs() - _pointer.externalAt) < 4000);
+}
+
+export function setExternalPointer(x, y, active = true) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  _pointer.x = Math.max(-1, Math.min(1, Number(x)));
+  _pointer.y = Math.max(-1, Math.min(1, Number(y)));
+  _pointer.active = Boolean(active);
+  _pointer.externalAt = active ? _nowMs() : 0;
+}
 
 function _bindPointerOnce() {
   if (_pointerBound || typeof window === "undefined") return;
@@ -152,6 +184,7 @@ function _bindPointerOnce() {
   window.addEventListener(
     "pointermove",
     (ev) => {
+      if (_pointer.externalAt > 0 && (_nowMs() - _pointer.externalAt) < 250) return;
       const w = Math.max(1, window.innerWidth);
       const h = Math.max(1, window.innerHeight);
       _pointer.x = Math.max(-1, Math.min(1, (ev.clientX / w) * 2 - 1));
@@ -163,6 +196,7 @@ function _bindPointerOnce() {
   window.addEventListener(
     "pointerleave",
     () => {
+      if (_pointer.externalAt > 0 && (_nowMs() - _pointer.externalAt) < 4000) return;
       _pointer.active = false;
     },
     { passive: true },
@@ -332,6 +366,14 @@ export class MascotRigController {
     this.ctx = canvas.getContext("2d");
     this.getState = getStateFn;
     this.cropMode = options.cropMode || "bust"; // "bust" | "full"
+    this.viewScope = options.viewScope ? `:${options.viewScope}` : "";
+    this._paused = false;
+    this.onReady = typeof options.onReady === "function" ? options.onReady : null;
+    this.onError = typeof options.onError === "function" ? options.onError : null;
+    this._readyNotified = false;
+    this._viewKey = `playzi.rig2d.view${this.viewScope}:${this.cropMode}`;
+    this._defaultZoom = 1.0;
+    this._view = this._readSavedView();
     this.hiddenGroups = new Set();
     this.demoBeat = false;
     this._running = false;
@@ -360,11 +402,29 @@ export class MascotRigController {
 
     // Interactive click / headpat burst & expression smoothing
     this._reactionTimer = 0;
+    this._reactionKind = "tap";
+    this._reactionDuration = 1.45;
     this._happyEyesHold = 0;
     this._happyEyesCooldown = 0;
     this._mouthHold = 0;
     this._mouthState = "mouth_closed";
+    this._emotion = new MascotEmotionEngine();
+    this._emotionInput = {
+      preset: "auto",
+      mood: "dj",
+      isPlaying: false,
+      energy: 0,
+      bass: 0,
+      mid: 0,
+      high: 0,
+      pointerActive: false,
+      reactionActive: false,
+      behavior: null,
+    };
+    this._idleSeconds = 0;
     this._resizeObserver = null;
+    this._cssW = 0;
+    this._cssH = 0;
     this._intersection = null;
     this._visible = true;
     this._active = false;
@@ -378,11 +438,131 @@ export class MascotRigController {
     this.getAudioLevels = typeof fn === "function" ? fn : null;
   }
 
-  triggerReaction(duration = 1.45) {
-    this._reactionTimer = Math.max(this._reactionTimer, duration);
-    const impulse = _accessibility.reducedMotion ? 0.35 : 1.4;
+  getCapabilityProfile() {
+    return buildCapabilityProfile({ engine: "rig2d", packId: _activePackId || "default" });
+  }
+
+  _readSavedView() {
+    const fallback = { zoom: this._defaultZoom, x: 0, y: 0 };
+    try {
+      if (typeof localStorage === "undefined") return fallback;
+      const raw = JSON.parse(localStorage.getItem(this._viewKey));
+      if (
+        raw &&
+        Number.isFinite(raw.zoom) &&
+        Number.isFinite(raw.x) &&
+        Number.isFinite(raw.y) &&
+        raw.zoom >= 0.5 &&
+        raw.zoom <= 3.5
+      ) {
+        return {
+          zoom: Math.max(0.5, Math.min(3.5, raw.zoom)),
+          x: Math.max(-0.9, Math.min(0.9, raw.x)),
+          y: Math.max(-0.9, Math.min(0.9, raw.y)),
+        };
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  _saveView() {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.setItem(this._viewKey, JSON.stringify(this._view));
+    } catch (_) {}
+  }
+
+  getView() {
+    return { ...this._view, cropMode: this.cropMode, defaultZoom: this._defaultZoom };
+  }
+
+  setCropMode(mode) {
+    const next = mode === "full" ? "full" : "bust";
+    if (this.cropMode === next) return this.getView();
+    this.cropMode = next;
+    this._viewKey = `playzi.rig2d.view${this.viewScope}:${this.cropMode}`;
+    this._view = this._readSavedView();
+    if (this._active && _rigAssets) {
+      this._render();
+    }
+    return this.getView();
+  }
+
+  adjustView({ zoomDelta = 0, zoom = null, dx = 0, dy = 0, reset = false } = {}) {
+    if (reset) {
+      this._view = { zoom: this._defaultZoom, x: 0, y: 0 };
+    } else {
+      if (typeof zoom === "number" && Number.isFinite(zoom)) {
+        this._view.zoom = Math.max(0.5, Math.min(3.5, zoom));
+      } else if (zoomDelta) {
+        this._view.zoom = Math.max(0.5, Math.min(3.5, Math.round((this._view.zoom + zoomDelta) * 100) / 100));
+      }
+      if (dx) {
+        this._view.x = Math.max(-0.9, Math.min(0.9, this._view.x + dx));
+      }
+      if (dy) {
+        this._view.y = Math.max(-0.9, Math.min(0.9, this._view.y + dy));
+      }
+    }
+    this._saveView();
+    if (this._active && _rigAssets) {
+      this._render();
+    }
+    return this.getView();
+  }
+
+  triggerReaction(duration = 1.45, kind = "tap", options = null) {
+    let cleanKind = normalizeGesture(kind, "tap");
+    const complexEmotion = options?.complexEmotion ? String(options.complexEmotion).trim().toLowerCase() : "";
+    if (cleanKind === "none" && complexEmotion) {
+      const complexFallback = {
+        flustered: "shy",
+        scared: "surprised",
+        starstruck: "surprised",
+        awkward: "thinking",
+        smug: "wink",
+        nervous_hype: "hype",
+        melancholic: "sleep",
+        deadpan: "nod",
+      };
+      cleanKind = complexFallback[complexEmotion] || "none";
+    }
+    if (cleanKind === "none") {
+      return {
+        engine: "rig2d",
+        gesture: "none",
+        complexEmotion: complexEmotion || null,
+        matchedExpression: null,
+        matchedMotion: null,
+        proceduralUsed: false,
+      };
+    }
+    const dur = Math.max(0.3, Number(duration) || 1.45);
+    this._reactionKind = cleanKind;
+    this._reactionDuration = dur;
+    this._reactionTimer = Math.max(this._reactionTimer, dur);
+    const scale = _accessibility.reducedMotion ? 0.35 : 1.0;
+    const impulseMap = {
+      hype: 2.1,
+      surprised: 2.3,
+      nod: 1.1,
+      wink: 1.3,
+      pet: 0.9,
+      shy: 0.7,
+      thinking: 0.45,
+      sleep: 0.2,
+      tap: 1.4,
+    };
+    const impulse = (impulseMap[cleanKind] ?? 1.4) * scale;
     this._tailL.vel -= impulse;
     this._tailR.vel += impulse;
+    return {
+      engine: "rig2d",
+      gesture: cleanKind,
+      matchedExpression: null,
+      matchedMotion: null,
+      proceduralUsed: true,
+    };
   }
 
   setGroupVisible(groupId, visible) {
@@ -413,8 +593,18 @@ export class MascotRigController {
     this._syncActivity();
   }
 
+  setPaused(paused) {
+    const next = Boolean(paused);
+    if (this._paused === next) return;
+    this._paused = next;
+    if (!next && this.canvas?.isConnected) {
+      this._visible = true;
+    }
+    this._syncActivity();
+  }
+
   _syncActivity() {
-    const active = this._running && this._visible && !document.hidden;
+    const active = this._running && this._visible && !document.hidden && !this._paused;
     if (active === this._active) return;
     this._active = active;
     const activation = ++this._activation;
@@ -439,13 +629,24 @@ export class MascotRigController {
     this._attachResizeObserver();
     loadMascotRigAssets()
       .then(() => {
-        if (activation === this._activation) this._loop(performance.now());
+        if (activation !== this._activation) return;
+        this._render();
+        if (!this._readyNotified) {
+          this._readyNotified = true;
+          this.onReady?.(this);
+        }
+        this._loop(performance.now());
       })
       .catch((err) => {
         if (activation !== this._activation) return;
         console.warn("Mascot rig unavailable", err);
+        this.onError?.(err);
         this.stop();
       });
+  }
+
+  isReady() {
+    return Boolean(this._readyNotified && this._running);
   }
 
   stop() {
@@ -459,7 +660,18 @@ export class MascotRigController {
   _attachResizeObserver() {
     if (this._resizeObserver || typeof ResizeObserver === "undefined") return;
     const target = this.canvas.parentElement || this.canvas;
-    this._resizeObserver = new ResizeObserver(() => {
+    this._resizeObserver = new ResizeObserver((entries) => {
+      const cr = entries?.[0]?.contentRect;
+      if (cr && cr.width >= 2 && cr.height >= 2) {
+        this._cssW = Math.round(cr.width);
+        this._cssH = Math.round(cr.height);
+      } else {
+        const rect = target.getBoundingClientRect?.();
+        if (rect && rect.width >= 2 && rect.height >= 2) {
+          this._cssW = Math.round(rect.width);
+          this._cssH = Math.round(rect.height);
+        }
+      }
       if (this._active && _rigAssets) {
         this._render();
       }
@@ -471,15 +683,17 @@ export class MascotRigController {
     const perfProfile = typeof document !== "undefined" ? document.body?.dataset?.perfProfile || "balanced" : "balanced";
     const maxDpr = perfProfile === "quality" ? 2 : perfProfile === "lite" ? 1 : 1.5;
     const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
-    const host = this.canvas.parentElement || this.canvas;
-    const rect = host.getBoundingClientRect();
-    if (!rect || rect.width < 2 || rect.height < 2) {
-      return null;
+    if (this._cssW < 2 || this._cssH < 2) {
+      const host = this.canvas.parentElement || this.canvas;
+      const rect = host.getBoundingClientRect();
+      if (!rect || rect.width < 2 || rect.height < 2) {
+        return null;
+      }
+      this._cssW = Math.round(rect.width);
+      this._cssH = Math.round(rect.height);
     }
-    const cssW = Math.round(rect.width);
-    const cssH = Math.round(rect.height);
-    const targetW = Math.max(2, Math.round(cssW * dpr));
-    const targetH = Math.max(2, Math.round(cssH * dpr));
+    const targetW = Math.max(2, Math.round(this._cssW * dpr));
+    const targetH = Math.max(2, Math.round(this._cssH * dpr));
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
@@ -516,11 +730,22 @@ export class MascotRigController {
   }
 
   _update(dt) {
-    const state = this.getState ? this.getState() : { mood: "dj", isPlaying: false };
-    const mood = state.mood || "dj";
+    const state = this.getState ? this.getState() : null;
+    const mood = normalizeMood(state?.mood, "dj");
+    const isPlaying = Boolean(state?.isPlaying);
+    const behavior = state?.behavior && typeof state.behavior === "object" ? state.behavior : null;
+    const assistantState = behavior && typeof behavior.assistantState === "string" ? behavior.assistantState : "idle";
     const reduced = Boolean(_accessibility.reducedMotion) || Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
     const perfProfile = typeof document !== "undefined" ? document.body?.dataset?.perfProfile || "balanced" : "balanced";
-    const moving = state.isPlaying || this.demoBeat || this._reactionTimer > 0;
+    const moving = isPlaying || this.demoBeat || this._reactionTimer > 0;
+
+    const pointerActive = _isPointerActive();
+    if (!moving && !pointerActive && assistantState === "idle") {
+      this._idleSeconds += dt;
+    } else {
+      this._idleSeconds = 0;
+    }
+
     let targetFps = 30;
     if (reduced || perfProfile === "lite") {
       targetFps = moving ? 15 : 8;
@@ -532,17 +757,26 @@ export class MascotRigController {
     if (_accessibility.maxFps > 0) {
       targetFps = Math.min(targetFps, _accessibility.maxFps);
     }
+    if (!moving && !pointerActive && assistantState === "idle" && this._idleSeconds > 5) {
+      targetFps = Math.min(targetFps, 9);
+    }
     this._frameMs = 1000 / Math.max(8, targetFps);
-    const motionScale = reduced ? 0.28 : 1.0;
 
     if (this._reactionTimer > 0) {
       this._reactionTimer = Math.max(0, this._reactionTimer - dt);
     }
 
+    const reactActive = this._reactionTimer > 0;
+    const reactKind = reactActive ? this._reactionKind : "none";
+    const reactProgress = reactActive
+      ? 1 - Math.min(1, this._reactionTimer / Math.max(0.3, this._reactionDuration))
+      : 0;
+    const reactWave = reactActive ? Math.sin(reactProgress * Math.PI) : 0;
+
     // Audio reactivity: Web Audio / Rust PCM (`bands`), libmpv (`energy`), or clean `idle`
-    const rawAudio = this.getAudioLevels ? this.getAudioLevels() : getMascotAudioLevels();
+    const rawAudio = this.getAudioLevels ? this.getAudioLevels() : getDefaultMascotAudioLevels();
     const audio = normalizeMascotAudioInput(rawAudio, {
-      isPlaying: Boolean(state.isPlaying),
+      isPlaying,
       demoBeat: this.demoBeat,
       time: this._time,
     });
@@ -554,14 +788,35 @@ export class MascotRigController {
     this._bassSmooth += (targetBass - this._bassSmooth) * (targetBass > this._bassSmooth ? attack : release);
     this._vocalSmooth += (targetMid - this._vocalSmooth) * (targetMid > this._vocalSmooth ? attack : release);
 
-    // Pointer / idle gaze tracking
-    const idleX = Math.sin(this._time * 0.65) * 0.35;
-    const idleY = Math.sin(this._time * 0.43) * 0.2;
-    let targetLookX = _pointer.active ? _pointer.x : idleX;
-    let targetLookY = _pointer.active ? _pointer.y : idleY;
-    if (mood === "sleep") {
+    // Emotion & dynamics engine (zero allocations per frame)
+    const ein = this._emotionInput;
+    ein.preset = state?.personalityPreset || "auto";
+    ein.mood = mood;
+    ein.isPlaying = isPlaying || this.demoBeat;
+    ein.energy = audio.energy;
+    ein.bass = audio.bass;
+    ein.mid = audio.mid;
+    ein.high = audio.high;
+    ein.pointerActive = pointerActive;
+    ein.reactionActive = reactActive;
+    ein.behavior = behavior;
+    const emo = this._emotion.step(dt, ein);
+
+    const motionScale = (reduced ? 0.28 : 1.0) * emo.headAmp;
+    const dropScale = 1 + emo.dropBoost * 0.35 - emo.calmBridge * 0.16;
+
+    // Pointer / organic saccade gaze tracking (with gesture overrides)
+    let targetLookX = pointerActive ? _pointer.x : emo.saccadeX;
+    let targetLookY = pointerActive ? _pointer.y : emo.saccadeY;
+    if (mood === "sleep" || reactKind === "sleep") {
       targetLookX = 0;
-      targetLookY = 0.25;
+      targetLookY = 0.28;
+    } else if (reactKind === "thinking") {
+      targetLookX = 0.55;
+      targetLookY = -0.32;
+    } else if (reactKind === "shy") {
+      targetLookX = -0.38;
+      targetLookY = 0.34;
     } else if (mood === "loading") {
       targetLookX = Math.sin(this._time * 1.9) * 0.6;
       targetLookY = -0.15;
@@ -570,36 +825,70 @@ export class MascotRigController {
     this._lookX += (targetLookX - this._lookX) * lookLerp;
     this._lookY += (targetLookY - this._lookY) * lookLerp;
 
-    // Head rotation & musical nod (gentle, natural amplitudes)
-    const GrooveSpeed = mood === "party" ? 3.2 : mood === "hype" ? 2.8 : mood === "dj" ? 2.4 : 1.05;
-    const grooveAmp = state.isPlaying || this.demoBeat
+    // Differentiated gesture motion impulses
+    let gestureTilt = 0;
+    let gestureBob = 0;
+    let gestureBounce = 0;
+    if (reactActive) {
+      if (reactKind === "nod") {
+        gestureBob = Math.sin(reactProgress * Math.PI * 4) * reactWave * 9.5;
+        gestureBounce = Math.sin(reactProgress * Math.PI * 4) * reactWave * 2.2;
+      } else if (reactKind === "wink") {
+        gestureTilt = 0.055 * reactWave;
+        gestureBob = -3.0 * reactWave;
+      } else if (reactKind === "hype") {
+        gestureTilt = Math.sin(reactProgress * Math.PI * 4) * reactWave * 0.04;
+        gestureBob = -Math.abs(Math.sin(reactProgress * Math.PI * 4)) * reactWave * 8.0;
+        gestureBounce = -Math.abs(Math.sin(reactProgress * Math.PI * 4)) * reactWave * 4.5;
+      } else if (reactKind === "pet" || reactKind === "shy") {
+        gestureTilt = Math.sin(reactProgress * Math.PI * 3) * reactWave * (reactKind === "shy" ? 0.032 : 0.048);
+        gestureBob = (reactKind === "shy" ? 2.5 : -2.2) * reactWave;
+      } else if (reactKind === "thinking") {
+        gestureTilt = 0.068 * reactWave;
+        gestureBob = -1.5 * reactWave;
+      } else if (reactKind === "surprised") {
+        const pop = Math.sin(Math.min(1, reactProgress * 2.5) * Math.PI * 0.5) * (1 - reactProgress * 0.65);
+        gestureBob = -10.5 * pop;
+        gestureBounce = -5.5 * pop;
+      } else if (reactKind === "sleep") {
+        gestureTilt = 0.04 * reactWave;
+        gestureBob = 5.0 * reactWave;
+        gestureBounce = 2.0 * reactWave;
+      } else {
+        gestureTilt = Math.sin(this._time * 7.5) * 0.026;
+        gestureBob = -3.5;
+      }
+    }
+
+    // Head rotation & musical nod (gentle, natural amplitudes modulated by emotion)
+    const GrooveSpeed = (mood === "party" ? 3.2 : mood === "hype" ? 2.8 : mood === "dj" ? 2.4 : 1.05) * emo.energyBias;
+    const grooveAmp = (isPlaying || this.demoBeat
       ? (mood === "party" ? 0.032 : mood === "sleep" ? 0.012 : 0.024)
-      : 0.011;
-    const confusedTilt = mood === "confused" ? 0.038 : 0;
-    const reactionTilt = this._reactionTimer > 0 ? Math.sin(this._time * 7.5) * 0.026 : 0;
+      : 0.011) * dropScale;
+    const emotionTiltRad = emo.tiltZ * 0.0065;
     const targetHeadRot =
-      (Math.sin(this._time * GrooveSpeed) * grooveAmp + this._lookX * 0.032 + confusedTilt + reactionTilt) *
+      (Math.sin(this._time * GrooveSpeed) * grooveAmp + this._lookX * 0.032 + emotionTiltRad + gestureTilt) *
       motionScale;
     this._headRot += (targetHeadRot - this._headRot) * (1 - Math.exp(-8 * dt));
 
-    const breath = Math.sin(this._time * 2.0);
-    const targetBodyBounce = (breath * 2.6 + this._bassSmooth * 6.5) * motionScale;
+    const breath = Math.sin(this._time * emo.breathRate * 1.45);
+    const targetBodyBounce = (breath * 2.6 + this._bassSmooth * 6.5 * dropScale + gestureBounce) * motionScale;
     this._bodyBounce += (targetBodyBounce - this._bodyBounce) * (1 - Math.exp(-10 * dt));
 
     const targetHeadBob =
-      (Math.sin(this._time * 2.0 - 0.35) * 1.6 + this._bassSmooth * 7.2 + (this._reactionTimer > 0 ? -3.5 : 0)) *
+      (Math.sin(this._time * emo.breathRate * 1.45 - 0.35) * 1.6 + this._bassSmooth * 7.2 * dropScale + gestureBob) *
       motionScale;
     this._headBob += (targetHeadBob - this._headBob) * (1 - Math.exp(-12 * dt));
 
-    // Twin-tail spring physics (follow head tilt + bass bounce + gentle breeze)
+    // Twin-tail spring physics (follow head tilt + bass bounce + drop flare + gentle breeze)
     const breeze = Math.sin(this._time * 1.5) * 0.014;
-    const flare = this._bassSmooth * 0.062 * motionScale;
+    const flare = (this._bassSmooth * 0.062 + emo.dropBoost * 0.032) * motionScale;
     const tailTargetL = (-this._headRot * 1.2 - flare + breeze) * motionScale;
     const tailTargetR = (-this._headRot * 1.2 + flare - breeze) * motionScale;
     this._stepSpring(this._tailL, tailTargetL, 46, 5.6, dt);
     this._stepSpring(this._tailR, tailTargetR, 46, 5.6, dt);
 
-    // Natural blink timer
+    // Natural blink timer (with gaze-shift blink trigger)
     if (this._blinkPhase > 0) {
       this._blinkPhase += dt / 0.15;
       if (this._blinkPhase >= 1) {
@@ -608,7 +897,7 @@ export class MascotRigController {
       }
     } else {
       this._blinkTimer -= dt;
-      if (this._blinkTimer <= 0) {
+      if (this._blinkTimer <= 0 || emo.gazeShiftBlink) {
         this._blinkPhase = 0.001;
       }
     }
@@ -619,24 +908,46 @@ export class MascotRigController {
     if (this._happyEyesHold <= 0 && this._happyEyesCooldown <= 0) {
       const peakHappy =
         (mood === "party" && this._bassSmooth > 0.64) ||
-        (mood === "hype" && this._bassSmooth > 0.78);
+        (mood === "hype" && this._bassSmooth > 0.78) ||
+        emo.dropBoost > 0.55;
       if (peakHappy) {
         this._happyEyesHold = 0.55;
         this._happyEyesCooldown = 1.6;
       }
     }
 
-    // Lip-sync mouth selection: synced lyrics phoneme cadence + vocal energy fallback
+    // Lip-sync mouth selection: speaking ALWAYS takes priority over reaction smile so
+    // TTS and silent reply cadence visibly animate the mouth.
     this._mouthHold = Math.max(0, this._mouthHold - dt);
-    const activeAudio = Boolean(state.isPlaying || this.demoBeat);
-    if (this._reactionTimer > 0) {
-      this._mouthState = "mouth_smile";
+    const activeAudio = isPlaying || this.demoBeat;
+    if (assistantState === "speaking") {
+      const lipFrame = normalizeLipPulse(behavior?.assistantLip);
+      if (this._mouthHold <= 0) {
+        if (lipFrame) {
+          if (lipFrame.viseme === "a") this._mouthState = "mouth_open_a";
+          else if (lipFrame.viseme === "o" || lipFrame.viseme === "u") this._mouthState = "mouth_open_o";
+          else if (lipFrame.viseme === "e" || lipFrame.viseme === "i") this._mouthState = "mouth_open_e";
+          else this._mouthState = "mouth_closed";
+          this._mouthHold = 0.045;
+        } else {
+          const al = emo.assistantLip;
+          if (al > 0.52) this._mouthState = "mouth_open_a";
+          else if (al > 0.36) this._mouthState = "mouth_open_o";
+          else if (al > 0.18) this._mouthState = "mouth_open_e";
+          else this._mouthState = "mouth_closed";
+          this._mouthHold = 0.09;
+        }
+      }
+    } else if (reactActive) {
+      if (reactKind === "surprised") this._mouthState = "mouth_open_o";
+      else if (reactKind === "thinking" || reactKind === "sleep") this._mouthState = "mouth_closed";
+      else this._mouthState = "mouth_smile";
     } else if (mood === "sleep" || mood === "loading" || mood === "confused" || !activeAudio) {
       this._mouthState = "mouth_closed";
     } else if (this._mouthHold <= 0) {
       const v = this._vocalSmooth;
-      const lyricText = typeof state.lyricText === "string" ? state.lyricText.trim() : "";
-      const singingSynced = Boolean(state.hasSyncedLyric && lyricText && lyricText !== "♪");
+      const lyricText = typeof state?.lyricText === "string" ? state.lyricText.trim() : "";
+      const singingSynced = Boolean(state?.hasSyncedLyric && lyricText && lyricText !== "♪");
       if (singingSynced && v > 0.24) {
         const vowels = lyricText.toLowerCase().match(/[aeiouáéíóúü]/g);
         if (vowels && vowels.length) {
@@ -670,6 +981,46 @@ export class MascotRigController {
     }
   }
 
+  getMouthAnchor() {
+    const cssW = Math.max(64, Math.round(this.canvas?.clientWidth || this.canvas?.width || 240));
+    const cssH = Math.max(64, Math.round(this.canvas?.clientHeight || this.canvas?.height || 280));
+    if (!_rigAssets?.config?.pivots) {
+      return {
+        x: cssW * 0.5,
+        y: cssH * 0.42,
+        headTopY: cssH * 0.18,
+        headHalfW: Math.min(cssW * 0.18, 46),
+        width: cssW,
+        height: cssH,
+        ready: false,
+      };
+    }
+    const S = 768;
+    const zoom = Math.max(0.5, Math.min(3.5, Number(this._view?.zoom) || 1));
+    const panX = Number(this._view?.x) || 0;
+    const panY = Number(this._view?.y) || 0;
+    const scale = this.cropMode === "bust"
+      ? Math.min(cssW / (S * 0.76), cssH / (S * 0.58)) * zoom
+      : Math.min(cssW / S, cssH / S) * 1.02 * zoom;
+    const offsetX = cssW * (0.5 + panX) - S * 0.5 * scale;
+    const offsetY = this.cropMode === "bust"
+      ? cssH * (0.5 + panY) - S * 0.355 * scale
+      : cssH * (0.5 + panY) - S * 0.5 * scale;
+    const pivots = _rigAssets.config.pivots;
+    const mouthPx = (pivots.mouth?.[0] ?? 0.5) * S;
+    const mouthPy = (pivots.mouth?.[1] ?? 0.425) * S + (this._headBob || 0) * 0.6;
+    const headTopPy = (pivots.headTop?.[1] ?? 0.13) * S + (this._headBob || 0) * 0.6;
+    return {
+      x: Math.max(16, Math.min(cssW - 16, offsetX + mouthPx * scale)),
+      y: Math.max(16, Math.min(cssH - 16, offsetY + mouthPy * scale)),
+      headTopY: Math.max(8, Math.min(cssH - 24, offsetY + headTopPy * scale)),
+      headHalfW: Math.max(24, Math.min(cssW * 0.24, S * scale * 0.17)),
+      width: cssW,
+      height: cssH,
+      ready: true,
+    };
+  }
+
   _drawLayer(ctx, id, size, groupId) {
     if (this.hiddenGroups.has(groupId)) return;
     const img = _rigAssets?.images?.[id];
@@ -685,21 +1036,24 @@ export class MascotRigController {
     ctx.clearRect(0, 0, w, h);
 
     const state = this.getState ? this.getState() : { mood: "dj", isPlaying: false };
-    const mood = state.mood || "dj";
+    const mood = normalizeMood(state.mood, "dj");
     const S = 768; // canonical internal coordinate space
 
     // Framing: contain-fit "bust" keeps head + headphones + upper bust consistently framed at any stage ratio
+    const zoom = Math.max(0.5, Math.min(3.5, Number(this._view?.zoom) || 1));
+    const panX = Number(this._view?.x) || 0;
+    const panY = Number(this._view?.y) || 0;
     ctx.save();
     if (this.cropMode === "bust") {
-      const scale = Math.min(w / (S * 0.76), h / (S * 0.58));
-      const offsetX = (w - S * scale) * 0.5;
-      const offsetY = h * 0.5 - S * 0.355 * scale;
+      const scale = Math.min(w / (S * 0.76), h / (S * 0.58)) * zoom;
+      const offsetX = w * (0.5 + panX) - S * 0.5 * scale;
+      const offsetY = h * (0.5 + panY) - S * 0.355 * scale;
       ctx.translate(offsetX, offsetY);
       ctx.scale(scale, scale);
     } else {
-      const scale = Math.min(w / S, h / S) * 1.02;
-      const offsetX = (w - S * scale) * 0.5;
-      const offsetY = h - S * scale * 0.99;
+      const scale = Math.min(w / S, h / S) * 1.02 * zoom;
+      const offsetX = w * (0.5 + panX) - S * 0.5 * scale;
+      const offsetY = h * (0.5 + panY) - S * 0.5 * scale;
       ctx.translate(offsetX, offsetY);
       ctx.scale(scale, scale);
     }
@@ -767,8 +1121,12 @@ export class MascotRigController {
     ctx.translate(parallaxX * 0.55, parallaxY * 0.5);
 
     // Eyes selection
-    const isHappyEyes = this._reactionTimer > 0 || this._happyEyesHold > 0;
-    const isSleepEyes = mood === "sleep";
+    const reactActive = this._reactionTimer > 0;
+    const isSleepEyes = mood === "sleep" || (reactActive && this._reactionKind === "sleep");
+    const isHappyEyes = !isSleepEyes && (
+      (reactActive && this._reactionKind !== "surprised" && this._reactionKind !== "thinking") ||
+      this._happyEyesHold > 0
+    );
 
     if (isSleepEyes) {
       this._drawLayer(ctx, "eyes_sleep", S, "eyes");
@@ -820,7 +1178,7 @@ export class MascotRigController {
       if (glowImg) {
         ctx.save();
         ctx.globalCompositeOperation = "lighter";
-        ctx.globalAlpha = Math.min(1, 0.22 + this._bassSmooth * 0.85 + (this._reactionTimer > 0 ? 0.35 : 0));
+        ctx.globalAlpha = Math.min(1, 0.22 + this._bassSmooth * 0.85 + (reactActive ? 0.35 : 0));
         drawRigLayerWithTransform(ctx, glowImg, "headphones_glow", S, _rigAssets?.config);
         ctx.restore();
       }

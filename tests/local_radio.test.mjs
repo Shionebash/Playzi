@@ -5,10 +5,23 @@ import assert from "node:assert/strict";
 function setupDom() {
   const musicView = { innerHTML: "" };
   const radioRoot = { innerHTML: "" };
+  const _mkEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    className: "",
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    addEventListener() {},
+    appendChild() {},
+    remove() {},
+  });
   const toastElement = {
     classList: { add() {}, remove() {} },
     style: {},
     textContent: "",
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    appendChild() {},
     insertAdjacentHTML() {},
   };
   const elements = new Map();
@@ -16,6 +29,7 @@ function setupDom() {
   globalThis.window = new EventTarget();
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   globalThis.document = Object.assign(new EventTarget(), {
+    createElement: _mkEl,
     querySelector: (s) => {
       if (s === "#view-music") return musicView;
       if (s === "#local-radio-root") return radioRoot;
@@ -297,4 +311,16 @@ test("stats tracker reports exact endReason values without duplicates", async ()
     stopPlayEventTracker();
     clearTimeout(toast.timer);
   }
+});
+
+test("queue entries preserve and format durationText from durationSecs", async () => {
+  const { readFileSync } = await import("node:fs");
+  const localRadioSrc = readFileSync(new URL("../static/js/views/local_radio.js", import.meta.url), "utf8");
+  const engineSrc = readFileSync(new URL("../static/js/player/engine.js", import.meta.url), "utf8");
+  const watchUiSrc = readFileSync(new URL("../static/js/player/watch_ui.js", import.meta.url), "utf8");
+
+  assert.match(localRadioSrc, /durationText:\s*\(rawText && rawText !== "--:--"\)\s*\?\s*rawText\s*:\s*\(hasDur \? _formatTime\(durSecs\) : ""\)/);
+  assert.match(engineSrc, /durationSecs:\s*hasDur \? rawDur : 0/);
+  assert.match(engineSrc, /state\.player\.current\.durationText = _formatTime\(pos\.duration\);\s*_updateWatchQueue\(\);/);
+  assert.match(watchUiSrc, /const durSecs = Number\(item\.duration \|\| item\.durationSecs \|\| 0\);/);
 });

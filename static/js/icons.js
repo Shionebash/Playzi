@@ -51,6 +51,33 @@ export const PLAYZI_SPINNER_SVG = svg(
   "pz-ico pz-spinner-svg",
 );
 
+export const COMPANION_SPINNER_SVG = svg(
+  48,
+  `<circle class="pz-spinner-track" cx="24" cy="24" r="20.5" stroke="currentColor" stroke-opacity="0.16" stroke-width="2.2"/>` +
+    `<circle class="pz-spinner-groove" cx="24" cy="24" r="16.4" stroke="currentColor" stroke-opacity="0.09" stroke-width="1"/>` +
+    `<g class="pz-spinner-orbit">` +
+    `<circle class="pz-ico-accent pz-spinner-arc-glow" cx="24" cy="24" r="20.5" stroke="var(--accent)" stroke-opacity="0.26" stroke-width="5.2" stroke-linecap="round" stroke-dasharray="40 92" stroke-dashoffset="0"/>` +
+    `<circle class="pz-ico-accent pz-spinner-arc" cx="24" cy="24" r="20.5" stroke="var(--accent)" stroke-width="2.8" stroke-linecap="round" stroke-dasharray="40 92" stroke-dashoffset="0"/>` +
+    `<circle class="pz-ico-accent pz-spinner-inner-arc" cx="24" cy="24" r="16.4" stroke="var(--accent)" stroke-opacity="0.48" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="20 86" stroke-dashoffset="-52"/>` +
+    `</g>` +
+    `<g class="pz-spinner-emblem">` +
+    `<g transform="translate(11.96 11.4) scale(0.86)">` +
+    `<path class="pz-ico-accent" d="M8.4 9.2C5.2 10.2 3.3 13.8 2.8 18.8c-.3 2.5-.7 4.4-1.2 5.7 1.7-.4 3.1-1.6 3.9-3.2.1 1.1-.1 2.2-.6 3.1 1.6-.9 2.6-2.8 3.1-5.4.5-2.5.8-5.6 1-8.4Z" fill="var(--accent)"/>` +
+    `<path class="pz-ico-accent" d="M19.6 9.2c3.2 1 5.1 4.6 5.6 9.6.3 2.5.7 4.4 1.2 5.7-1.7-.4-3.1-1.6-3.9-3.2-.1 1.1.1 2.2.6 3.1-1.6-.9-2.6-2.8-3.1-5.4-.5-2.5-.8-5.6-1-8.4Z" fill="var(--accent)"/>` +
+    `<path d="M8.6 11.8a5.4 5.8 0 0 1 10.8 0c0 3.3-1.2 5.8-3.4 7.1q-2 1.2-4 0c-2.2-1.3-3.4-3.8-3.4-7.1Z" fill="var(--bg2, #181822)"/>` +
+    `<path d="M12.2 18.6v2.7c-1.8.6-3.2 1.8-4 3.4h11.6c-.8-1.6-2.2-2.8-4-3.4v-2.7Z" fill="var(--bg2, #181822)"/>` +
+    `<path class="pz-ico-accent" d="M8.3 13.8c-.2-4.6 2.1-8.8 5.7-8.8s5.9 4.2 5.7 8.8c-.5-1.5-1.2-2.7-1.9-3.4.2 1.4-.1 2.7-.6 3.6-.5-1.4-1.2-2.5-2.1-3.2-.3 1.3-.9 2.3-1.1 2.7-.2-.4-.8-1.4-1.1-2.7-.9.7-1.6 1.8-2.1 3.2-.5-.9-.8-2.2-.6-3.6-.7.7-1.4 1.9-1.9 3.4Z" fill="var(--accent)"/>` +
+    `<path d="M8.8 12.2c0 3.2 1.2 5.6 3.5 6.9 1.1.6 2.3.6 3.4 0 2.3-1.3 3.5-3.7 3.5-6.9" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `<path d="M12.3 19.2v2.2c-1.6.5-2.9 1.6-3.7 3.1M15.7 19.2v2.2c1.6.5 2.9 1.6 3.7 3.1" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `<path d="M7.2 11.4v-.8a6.8 6.8 0 0 1 13.6 0v.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>` +
+    `<rect x="6.1" y="10.4" width="2.5" height="5.4" rx="1.25" fill="currentColor"/>` +
+    `<rect x="19.4" y="10.4" width="2.5" height="5.4" rx="1.25" fill="currentColor"/>` +
+    `</g>` +
+    `</g>`,
+  "0 0 48 48",
+  "pz-ico pz-spinner-svg",
+);
+
 export const NAV_ICONS = {
   home: (s = 20) =>
     svg(
@@ -365,6 +392,86 @@ export const UI_ICONS = {
         `<path class="pz-ico-accent" d="M12 11.2v5.1" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>` +
         `<circle class="pz-ico-accent" cx="12" cy="7.9" r="1.4" fill="var(--accent)"/>`,
     ),
+  plus: (s = 16) =>
+    svg(
+      s,
+      `<path d="M5.5 12h13" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>` +
+        `<path class="pz-ico-accent" d="M12 5.5v13" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>`,
+    ),
+  minus: (s = 16) =>
+    svg(
+      s,
+      `<path d="M5.5 12h13" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>` +
+        `<path class="pz-ico-accent" d="M9.2 12h5.6" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>`,
+    ),
+  popout: (s = 16) =>
+    svg(
+      s,
+      `<rect x="3.5" y="4.5" width="12.5" height="10.5" rx="2.4" stroke="currentColor" stroke-width="2"/>` +
+        `<rect class="pz-ico-accent" x="9.5" y="9.5" width="11" height="10" rx="2.4" fill="var(--accent)" fill-opacity="0.22" stroke="var(--accent)" stroke-width="2"/>`,
+    ),
+  chevronRight: (s = 16) =>
+    svg(
+      s,
+      `<path d="M9.5 6.2l5.8 5.8-5.8 5.8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>` +
+        `<circle class="pz-ico-accent" cx="15.3" cy="12" r="1.4" fill="var(--accent)"/>`,
+    ),
+  star: (s = 14) =>
+    svg(
+      s,
+      `<path class="pz-ico-accent" d="M12 3.4l2.5 5.1 5.6.8-4.1 4 .96 5.6L12 16.2l-4.96 2.7.96-5.6-4.1-4 5.6-.8L12 3.4Z" fill="var(--accent)" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>`,
+    ),
+  edit: (s = 15) =>
+    svg(
+      s,
+      `<path d="M4.5 19.5h4.2l9.8-9.8a2.1 2.1 0 0 0 0-3l-1.2-1.2a2.1 2.1 0 0 0-3 0L4.5 15.3v4.2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>` +
+        `<path class="pz-ico-accent" d="M13.2 6.8l4 4" stroke="var(--accent)" stroke-width="2.1" stroke-linecap="round"/>`,
+    ),
+  thumbUp: (s = 14) =>
+    svg(
+      s,
+      `<path d="M7 10.5V20H4.5A1.5 1.5 0 0 1 3 18.5v-6.5A1.5 1.5 0 0 1 4.5 10.5H7Z" fill="currentColor"/>` +
+        `<path class="pz-ico-accent" d="M7 10.5l3.1-6.2a1.7 1.7 0 0 1 3.2.8V9h4.6a2 2 0 0 1 1.96 2.38l-1.1 5.8A2.2 2.2 0 0 1 16.6 19H7v-8.5Z" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`,
+    ),
+  frameFull: (s = 15) =>
+    svg(
+      s,
+      `<path d="M4.5 9V5.5A1 1 0 0 1 5.5 4.5H9M15 4.5h3.5a1 1 0 0 1 1 1V9M19.5 15v3.5a1 1 0 0 1-1 1H15M9 19.5H5.5a1 1 0 0 1-1-1V15" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>` +
+        `<circle class="pz-ico-accent" cx="12" cy="9.5" r="2.2" fill="var(--accent)"/>` +
+        `<path class="pz-ico-accent" d="M8.8 16.5a3.2 3.2 0 0 1 6.4 0" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/>`,
+    ),
+  frameBust: (s = 15) =>
+    svg(
+      s,
+      `<rect x="4" y="4" width="16" height="16" rx="3.2" stroke="currentColor" stroke-width="2"/>` +
+        `<circle class="pz-ico-accent" cx="12" cy="10" r="2.7" fill="var(--accent)"/>` +
+        `<path class="pz-ico-accent" d="M7.6 18.2a4.6 4.6 0 0 1 8.8 0" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/>`,
+    ),
+  clickThrough: (s = 15) =>
+    svg(
+      s,
+      `<path d="M6.2 4.5l11.2 6.8-4.7 1.5-2.1 4.6-4.4-12.9Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>` +
+        `<path class="pz-ico-accent" d="M14.5 14.5l5 5M19.5 14.5l-5 5" stroke="var(--accent)" stroke-width="2.1" stroke-linecap="round"/>`,
+    ),
+  mic: (s = 16) =>
+    svg(
+      s,
+      `<rect class="pz-ico-accent" x="9" y="3.5" width="6" height="10.5" rx="3" fill="var(--accent)" stroke="currentColor" stroke-width="1.6"/>` +
+        `<path d="M6.2 11a5.8 5.8 0 0 0 11.6 0M12 16.8V20.5M9 20.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>`,
+    ),
+  micOff: (s = 16) =>
+    svg(
+      s,
+      `<rect x="9" y="3.5" width="6" height="10.5" rx="3" stroke="currentColor" stroke-width="1.8"/>` +
+        `<path d="M6.2 11a5.8 5.8 0 0 0 11.6 0M12 16.8V20.5M9 20.5h6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>` +
+        `<path class="pz-ico-accent" d="M4.5 4.5l15 15" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round"/>`,
+    ),
+  send: (s = 16) =>
+    svg(
+      s,
+      `<path class="pz-ico-accent" d="M4.2 5.2l16.2 6.8-16.2 6.8 3.2-6.8-3.2-6.8Z" fill="var(--accent)" fill-opacity="0.28" stroke="var(--accent)" stroke-width="1.9" stroke-linejoin="round"/>` +
+        `<path d="M7.4 12h6.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>`,
+    ),
 };
 
 export const PLAYER_ICONS = {
@@ -487,6 +594,12 @@ export const PLAYER_ICONS = {
       `<path d="M3.5 14v-2.6a8.5 8.5 0 0 1 17 0V14" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>` +
         `<rect class="pz-ico-accent" x="2.5" y="13" width="4.4" height="6.8" rx="2" fill="var(--accent)"/>` +
         `<rect class="pz-ico-accent" x="17.1" y="13" width="4.4" height="6.8" rx="2" fill="var(--accent)"/>`,
+    ),
+  video: (s = 14) =>
+    svg(
+      s,
+      `<rect x="2.5" y="5" width="19" height="14" rx="2.8" stroke="currentColor" stroke-width="2"/>` +
+        `<path class="pz-ico-accent" d="M10.2 9.2c0-.62.68-1 1.2-.67l4.3 2.8a.8.8 0 0 1 0 1.34l-4.3 2.8c-.52.33-1.2-.05-1.2-.67V9.2Z" fill="var(--accent)"/>`,
     ),
   external: (s = 14) => UI_ICONS.external(s),
   back: (s = 14) =>

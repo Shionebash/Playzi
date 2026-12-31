@@ -253,7 +253,7 @@ impl AppConfig {
                 .cloned()
                 .or_else(|| std::env::var(key).ok())
                 .map(|v| v.trim().trim_matches('"').to_string())
-                .filter(|v| !v.is_empty() || key == "COOKIES_BROWSER" || key == "COOKIES_FILE")
+                .filter(|v| !v.is_empty() || key == "COOKIES_BROWSER" || key == "COOKIES_FILE" || key == "SPONSORBLOCK_CATEGORIES")
                 .unwrap_or_else(|| default.to_string())
         };
 
@@ -284,9 +284,9 @@ impl AppConfig {
         let vlc_path = get("VLC_PATH", "vlc");
         let ffmpeg_path = get("FFMPEG_PATH", "ffmpeg");
         let audio_format = get("AUDIO_FORMAT", "opus").to_lowercase();
-        let ytdlp_search_limit = get("YTDLP_SEARCH_LIMIT", "12")
+        let ytdlp_search_limit = get("YTDLP_SEARCH_LIMIT", "24")
             .parse::<usize>()
-            .unwrap_or(12)
+            .unwrap_or(24)
             .clamp(1, 100);
         let playback_quality = get("PLAYBACK_QUALITY", "auto");
         let queue_prefetch_count = get("QUEUE_PREFETCH_COUNT", "1")
@@ -1154,5 +1154,23 @@ mod tests {
             PathBuf::from(&reset.audio_download_dir),
             PathBuf::from(&reset.media_root).join("Musica")
         );
+    }
+
+    #[test]
+    fn empty_sponsorblock_categories_persists_across_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::load_from_root(dir.path());
+        assert!(!store.public_config().sponsorblock_categories.is_empty());
+
+        let updated = store
+            .update(ConfigUpdate {
+                sponsorblock_categories: Some(Vec::new()),
+                ..Default::default()
+            })
+            .expect("config update");
+        assert!(updated.sponsorblock_categories.is_empty());
+
+        let reloaded = AppConfig::load_from_root(dir.path());
+        assert!(reloaded.sponsorblock_categories.is_empty());
     }
 }

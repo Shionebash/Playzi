@@ -15,7 +15,7 @@ $tauriConfPath = Join-Path $repoRoot "crates\playzi-desktop\tauri.conf.json"
 $cargoLockPath = Join-Path $repoRoot "Cargo.lock"
 $activityAppPath = Join-Path $repoRoot "vercel-hub\public\activity\app.js"
 
-$cargoContent = Get-Content -LiteralPath $cargoTomlPath -Raw
+$cargoContent = Get-Content -LiteralPath $cargoTomlPath -Raw -Encoding UTF8
 $versionMatch = [regex]::Match($cargoContent, '(?ms)(\[workspace\.package\][^\[]*?version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")')
 if (-not $versionMatch.Success) {
     throw "Could not locate [workspace.package] version in $cargoTomlPath"
@@ -29,14 +29,14 @@ $oldVersion = "$curMajor.$curMinor.$curPatch"
 if ($Check) {
     $mismatches = @()
     if (Test-Path -LiteralPath $tauriConfPath) {
-        $tauriMatch = [regex]::Match((Get-Content -LiteralPath $tauriConfPath -Raw), '"version"\s*:\s*"(\d+\.\d+\.\d+)"')
+        $tauriMatch = [regex]::Match((Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8), '"version"\s*:\s*"(\d+\.\d+\.\d+)"')
         if (-not $tauriMatch.Success -or $tauriMatch.Groups[1].Value -ne $oldVersion) {
             $found = if ($tauriMatch.Success) { $tauriMatch.Groups[1].Value } else { "<missing>" }
             $mismatches += "crates/playzi-desktop/tauri.conf.json: $found (expected $oldVersion)"
         }
     }
     if (Test-Path -LiteralPath $cargoLockPath) {
-        $lockMatches = [regex]::Matches((Get-Content -LiteralPath $cargoLockPath -Raw), '(?m)name\s*=\s*"(playzi-core|playzi-desktop|playzi-discord-bot)"\r?\nversion\s*=\s*"(\d+\.\d+\.\d+)"')
+        $lockMatches = [regex]::Matches((Get-Content -LiteralPath $cargoLockPath -Raw -Encoding UTF8), '(?m)name\s*=\s*"(playzi-core|playzi-desktop|playzi-native|playzi-discord-bot)"\r?\nversion\s*=\s*"(\d+\.\d+\.\d+)"')
         foreach ($m in $lockMatches) {
             if ($m.Groups[2].Value -ne $oldVersion) {
                 $mismatches += "Cargo.lock ($($m.Groups[1].Value)): $($m.Groups[2].Value) (expected $oldVersion)"
@@ -44,7 +44,7 @@ if ($Check) {
         }
     }
     if (Test-Path -LiteralPath $activityAppPath) {
-        $actMatch = [regex]::Match((Get-Content -LiteralPath $activityAppPath -Raw), 'const\s+ACTIVITY_VERSION\s*=\s*"v(\d+\.\d+\.\d+)"')
+        $actMatch = [regex]::Match((Get-Content -LiteralPath $activityAppPath -Raw -Encoding UTF8), 'const\s+ACTIVITY_VERSION\s*=\s*"v(\d+\.\d+\.\d+)"')
         if (-not $actMatch.Success -or $actMatch.Groups[1].Value -ne $oldVersion) {
             $found = if ($actMatch.Success) { $actMatch.Groups[1].Value } else { "<missing>" }
             $mismatches += "vercel-hub/public/activity/app.js: $found (expected $oldVersion)"
@@ -87,7 +87,7 @@ $updatedCargo = [regex]::Replace(
 
 # 2. Update crates/playzi-desktop/tauri.conf.json
 if (Test-Path -LiteralPath $tauriConfPath) {
-    $tauriContent = Get-Content -LiteralPath $tauriConfPath -Raw
+    $tauriContent = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8
     $updatedTauri = [regex]::Replace(
         $tauriContent,
         '("version"\s*:\s*")\d+\.\d+\.\d+(")',
@@ -97,12 +97,12 @@ if (Test-Path -LiteralPath $tauriConfPath) {
     [System.IO.File]::WriteAllText($tauriConfPath, $updatedTauri, [System.Text.UTF8Encoding]::new($false))
 }
 
-# 3. Update Cargo.lock entries for workspace crates (playzi-core, playzi-desktop, playzi-discord-bot)
+# 3. Update Cargo.lock entries for workspace crates (playzi-core, playzi-desktop, playzi-native, playzi-discord-bot)
 if (Test-Path -LiteralPath $cargoLockPath) {
-    $lockContent = Get-Content -LiteralPath $cargoLockPath -Raw
+    $lockContent = Get-Content -LiteralPath $cargoLockPath -Raw -Encoding UTF8
     $updatedLock = [regex]::Replace(
         $lockContent,
-        '(?m)(name\s*=\s*"(?:playzi-core|playzi-desktop|playzi-discord-bot)"\r?\nversion\s*=\s*")\d+\.\d+\.\d+(")',
+        '(?m)(name\s*=\s*"(?:playzi-core|playzi-desktop|playzi-native|playzi-discord-bot)"\r?\nversion\s*=\s*")\d+\.\d+\.\d+(")',
         ('${1}' + $newVersion + '${2}')
     )
     [System.IO.File]::WriteAllText($cargoLockPath, $updatedLock, [System.Text.UTF8Encoding]::new($false))
@@ -110,7 +110,7 @@ if (Test-Path -LiteralPath $cargoLockPath) {
 
 # 4. Update Discord Activity version in vercel-hub/public/activity/app.js
 if (Test-Path -LiteralPath $activityAppPath) {
-    $activityContent = Get-Content -LiteralPath $activityAppPath -Raw
+    $activityContent = Get-Content -LiteralPath $activityAppPath -Raw -Encoding UTF8
     $updatedActivity = [regex]::Replace(
         $activityContent,
         '(const\s+ACTIVITY_VERSION\s*=\s*"v)\d+\.\d+\.\d+(")',

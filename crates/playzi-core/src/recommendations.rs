@@ -170,6 +170,10 @@ pub struct LocalRadioPayload {
     pub title: String,
     pub time_slot: String,
     pub learning_paused: bool,
+    #[serde(default)]
+    pub dj_affinity: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub dj_feedback: Vec<RadioFeedback>,
     pub items: Vec<RadioItem>,
     pub rediscovery: WeeklyRediscoveryPayload,
 }
@@ -266,7 +270,7 @@ fn is_early_skip(ev: &StoredPlayEvent, fallback_duration: f64) -> bool {
 
 fn is_event_ignored_for_learning(ev: &StoredPlayEvent, learning: &RadioLearningState) -> bool {
     if let Some(reset_dt) = learning.reset_at.as_deref().and_then(parse_timestamp) {
-        if ev.played_at < reset_dt {
+        if ev.played_at <= reset_dt {
             return true;
         }
     }
@@ -700,8 +704,14 @@ pub fn reset_inferred_preferences(
     profile_id: &str,
     now: NaiveDateTime,
 ) -> Result<RadioLearningState> {
-    let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
     db.clear_radio_feedback(profile_id)?;
+    reset_listening_signals(db, profile_id, now)
+}
+
+pub fn reset_listening_signals(
+    db: &PlayziDb, profile_id: &str, now: NaiveDateTime,
+) -> Result<RadioLearningState> {
+    let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
     let paused = db
         .get_kv_json(&paused_kv_key(profile_id))?
         .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
@@ -1050,7 +1060,8 @@ pub fn get_or_build_weekly_rediscovery_at(
 ) -> Result<WeeklyRediscoveryPayload> {
     let week_key = iso_week_key(now);
     if let Some(existing) = db.load_weekly_rediscovery(profile_id, &week_key)? {
-        if let Ok(items) = serde_json::from_str::<Vec<RediscoveryItem>>(&existing.items_json) {
+        if learning.reset_at.as_deref().is_none_or(|reset| existing.generated_at.as_str() > reset)
+            && let Ok(items) = serde_json::from_str::<Vec<RediscoveryItem>>(&existing.items_json) {
             return Ok(WeeklyRediscoveryPayload {
                 week_key,
                 generated_at: existing.generated_at,
@@ -1069,6 +1080,28 @@ pub fn get_or_build_weekly_rediscovery_at(
         generated_at,
         items,
     })
+}
+
+// Derive bounded per-creator weights from existing events. Never persist a second history.
+fn dj_affinity(events: &[StoredPlayEvent], learning: &RadioLearningState, now: NaiveDateTime) -> BTreeMap<String, i32> {
+    let mut weights = BTreeMap::new();
+    for ev in events {
+        let age = (now - ev.played_at).num_days();
+        if ev.artist_key.is_empty() || ev.played_at > now || age >= 90 || is_event_ignored_for_learning(ev, learning) {
+            continue;
+        }
+        let points = if is_good_listen(ev, 0.0) {
+            1 + i32::from(age < 30) + i32::from(TimeSlot::from_naive(now) == TimeSlot::from_naive(ev.played_at))
+        } else if is_early_skip(ev, 0.0) {
+            if age < 30 { -2 } else { -1 }
+        } else { continue };
+        *weights.entry(ev.artist_key.clone()).or_insert(0i32) += points;
+    }
+    weights.retain(|_, score| {
+        *score = (*score).clamp(-8, 8);
+        *score != 0
+    });
+    weights
 }
 
 pub fn compute_local_radio_payload(
@@ -1111,6 +1144,8 @@ pub fn compute_local_radio_payload_at(
         title: slot.title().to_string(),
         time_slot: slot.as_str().to_string(),
         learning_paused: learning.paused,
+        dj_affinity: dj_affinity(&events, &learning, now),
+        dj_feedback: feedback,
         items,
         rediscovery,
     })
@@ -1207,6 +1242,32 @@ mod tests {
             completed,
             end_reason: end_reason.into(),
         }
+    }
+
+    #[test]
+    fn dj_respects_pause_reset_skip_and_time_slot() {
+        let now = dt(2026, 12, 19, 22, 0);
+        let mut events = vec![
+            ev("a","A",now,200.0,true,"natural"),
+            ev("b","B",now,4.0,false,"skip"),
+            ev("c","C",now,2.0,false,"network_error"),
+            ev("d","D",now - Duration::days(91),200.0,true,"natural"),
+        ];
+        let weights = dj_affinity(&events, &RadioLearningState::default(), now);
+        assert_eq!(weights["a"], 3);
+        assert_eq!(weights["b"], -2);
+        assert_eq!(weights.len(), 2);
+        events.extend(vec![events[0].clone(); 10]);
+        assert_eq!(dj_affinity(&events, &Default::default(), now)["a"], 8);
+        let dir = TempDir::new().unwrap();
+        let db = PlayziDb::open(dir.path().join("dj.db")).unwrap();
+        set_radio_feedback(&db, "p", "vid:a", "", "exclude", now).unwrap();
+        let paused = set_radio_learning_paused(&db, "p", true, now).unwrap();
+        assert!(dj_affinity(&events, &paused, now).is_empty());
+        let reset = reset_listening_signals(&db, "p", now + Duration::seconds(1)).unwrap();
+        assert!(reset.paused);
+        assert!(dj_affinity(&events, &reset, now).is_empty());
+        assert_eq!(db.load_radio_feedback("p").unwrap().len(), 1);
     }
 
     #[test]

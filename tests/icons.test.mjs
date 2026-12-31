@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  COMPANION_SPINNER_SVG,
   MASCOT_SCRUBBER_SVG,
   MOON_SVG,
   NAV_ICONS,
@@ -79,6 +80,7 @@ const REQUIRED_PLAYER_KEYS = [
   "close",
   "download",
   "headphones",
+  "video",
   "external",
   "back",
   "ambient",
@@ -136,7 +138,7 @@ test("UI_ICONS contains all required UI icons", () => {
   }
 });
 
-test("PLAYER_ICONS contains all 33 required keys as valid duotone SVGs", () => {
+test("PLAYER_ICONS contains all 34 required keys as valid duotone SVGs", () => {
   assert.equal(Object.keys(PLAYER_ICONS).length, REQUIRED_PLAYER_KEYS.length);
   for (const key of REQUIRED_PLAYER_KEYS) {
     assert.equal(typeof PLAYER_ICONS[key], "function", `PLAYER_ICONS.${key} must be a function`);
@@ -283,4 +285,12 @@ test("_mountVjsDuotoneIcons mounts PLAYZI_SPINNER_SVG idempotently without remov
     if (prevDocument === undefined) delete globalThis.document;
     else globalThis.document = prevDocument;
   }
+});
+
+test("COMPANION_SPINNER_SVG uses the shared spinner classes and mascot emblem", () => {
+  assertValidDuotoneSvg(COMPANION_SPINNER_SVG, "COMPANION_SPINNER_SVG", "0 0 48 48");
+  assert.match(COMPANION_SPINNER_SVG, /pz-spinner-svg/);
+  assert.match(COMPANION_SPINNER_SVG, /pz-spinner-orbit/);
+  assert.match(COMPANION_SPINNER_SVG, /pz-spinner-emblem/);
+  assert.doesNotMatch(COMPANION_SPINNER_SVG, /--scrubber-face/);
 });

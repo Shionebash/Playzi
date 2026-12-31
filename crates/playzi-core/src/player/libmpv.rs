@@ -86,6 +86,17 @@ pub struct LibmpvConfig {
     pub keep_open: bool,
 }
 
+impl LibmpvConfig {
+    fn limit_embedded_pool(&self) -> bool {
+        cfg!(windows)
+            && !self.compact_video
+            && !self.audio_only
+            && self.wid.is_some()
+            && self.vo == "gpu-next"
+            && self.hwdec == "auto-safe"
+    }
+}
+
 impl Default for LibmpvConfig {
     fn default() -> Self {
         Self {
@@ -313,6 +324,7 @@ impl LibmpvApi {
 pub struct LibmpvEngine {
     handle: *mut MpvHandle,
     api: Arc<LibmpvApi>,
+    audio_only: bool,
 }
 
 // SAFETY: libmpv client API functions are documented thread-safe for concurrent use.
@@ -329,7 +341,11 @@ impl LibmpvEngine {
         if handle.is_null() {
             return Err(LibmpvError::CreateFailed);
         }
-        let engine = Self { handle, api };
+        let engine = Self {
+            handle,
+            api,
+            audio_only: config.audio_only,
+        };
 
         // Apply lean defaults before `mpv_initialize`.
         engine.set_option_string("config", "no")?;
@@ -358,6 +374,10 @@ impl LibmpvEngine {
             ] {
                 engine.set_option_string(key, value)?;
             }
+        } else if config.limit_embedded_pool() {
+            // Keep the codec's required reference surfaces plus four spare frames.
+            // Older libmpv builds can fall back to their own pool size.
+            let _ = engine.set_option_string("hwdec-extra-frames", "4");
         }
         engine.set_option_string("hwdec", &config.hwdec)?;
         engine.set_option_string(
@@ -515,6 +535,11 @@ impl LibmpvEngine {
         audio_url: Option<&str>,
         headers: &HashMap<String, String>,
     ) -> Result<(), LibmpvError> {
+        // A reused engine may switch between local downloads and network streams.
+        // Let mpv handle disk read-ahead without forcing a second network cache.
+        if !self.audio_only {
+            self.set_property_string("cache", playback_cache_mode(url, audio_url))?;
+        }
         let (ua, header_fields) = format_http_header_fields(headers);
         if let Some(ua) = ua {
             let _ = self.set_property_string("user-agent", &ua);
@@ -937,6 +962,18 @@ pub mod loopback_proxy {
     }
 }
 
+#[cfg(any(windows, test))]
+fn playback_cache_mode(url: &str, audio_url: Option<&str>) -> &'static str {
+    let disk_path = |path: &str| {
+        Path::new(path).is_absolute() && !path.starts_with(r"\\") && !path.starts_with("//")
+    };
+    if disk_path(url) && audio_url.is_none_or(|s| s.is_empty() || disk_path(s)) {
+        "auto"
+    } else {
+        "yes"
+    }
+}
+
 fn cstring(value: &str) -> Result<CString, LibmpvError> {
     CString::new(value).map_err(|_| LibmpvError::InvalidArgument(value.to_string()))
 }
@@ -944,6 +981,45 @@ fn cstring(value: &str) -> Result<CString, LibmpvError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_surface_limit_only_applies_to_standard_embedded_video() {
+        let mut cfg = LibmpvConfig {
+            vo: "gpu-next".into(),
+            ..Default::default()
+        };
+        assert!(!cfg.limit_embedded_pool());
+        cfg.wid = Some(1);
+        assert_eq!(cfg.limit_embedded_pool(), cfg!(windows));
+        cfg.compact_video = true;
+        assert!(!cfg.limit_embedded_pool());
+        cfg.compact_video = false;
+        cfg.audio_only = true;
+        assert!(!cfg.limit_embedded_pool());
+        cfg.audio_only = false;
+        cfg.vo = "gpu".into();
+        assert!(!cfg.limit_embedded_pool());
+        cfg.vo = "gpu-next".into();
+        cfg.hwdec = "no".into();
+        assert!(!cfg.limit_embedded_pool());
+    }
+
+    #[test]
+    fn forced_cache_is_reserved_for_streams_and_unknown_sources() {
+        let file = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(playback_cache_mode(file, None), "auto");
+        assert_eq!(playback_cache_mode(file, Some(file)), "auto");
+        assert_eq!(playback_cache_mode(file, Some("https://example.org/a")), "yes");
+        for url in [
+            "http://127.0.0.1/stream",
+            "https://example.org/v",
+            r"\\server\share\v",
+            "//server/share",
+            "relative.mp4",
+        ] {
+            assert_eq!(playback_cache_mode(url, None), "yes");
+        }
+    }
 
     #[test]
     fn missing_library_returns_clean_error() {
@@ -995,6 +1071,10 @@ mod tests {
         assert!(engine.api_version() > 0);
         let snap = engine.snapshot();
         assert!(snap.idle_active);
+        for mode in ["auto", "yes"] {
+            engine.set_property_string("cache", mode).unwrap();
+            assert_eq!(engine.get_property_string("cache").as_deref(), Some(mode));
+        }
     }
 }
 

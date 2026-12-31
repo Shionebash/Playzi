@@ -24,7 +24,13 @@ pub(super) async fn dispatch_music_routes(
         }
         ("POST", "/api/playlists") => {
             let name = body.get("name").and_then(Value::as_str).unwrap_or("");
-            let created = create_playlist(&runtime.state, name).map_err(|e| e.to_string())?;
+            let created = match body.get("items") {
+                None => create_playlist(&runtime.state, name),
+                Some(Value::Array(items)) if items.len() <= 50 && items.iter().all(|item| {
+                    item.get("url").and_then(Value::as_str).is_some_and(|url| !url.trim().is_empty())
+                }) => playzi_core::playlists::create_playlist_with_items(&runtime.state, name, items.clone()),
+                Some(_) => return Err("Lista de elementos no válida".into()),
+            }.map_err(|e| e.to_string())?;
             serde_json::to_value(created).map_err(|e| e.to_string())
         }
         ("POST", "/api/playlists/import") => {

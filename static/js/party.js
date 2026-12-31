@@ -45,18 +45,28 @@ export async function _refreshDiscordStatus() {
   } catch (_) {}
 }
 
+function _sanitizeDuration(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function _getCurrentMediaDuration() {
-  const isAudio = state.player.sourceContext === "music" || state.player.audioOnly;
-  if (isAudio) {
-    if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
-      return Number(state.player.audioVjs.duration() || 0);
-    }
-    const audio = _getAudioEl();
-    if (audio) return Number(audio.duration || 0);
-  } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
-    return Number(state.player.vjs.duration() || 0);
+  if (state.player.libmpvActive) {
+    return _sanitizeDuration(state.player.libmpvState?.durationSecs);
   }
-  return 0;
+  if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
+    return _sanitizeDuration(state.player.audioVjs.duration());
+  }
+  const isAudio = Boolean(state.player.audioOnly);
+  if (isAudio) {
+    const audio = _getAudioEl();
+    if (audio) return _sanitizeDuration(audio.duration);
+  }
+  if (state.player.vjs && !state.player.vjs.isDisposed()) {
+    return _sanitizeDuration(state.player.vjs.duration());
+  }
+  const webVideo = typeof document !== "undefined" ? document.getElementById?.("webPlayerVideo") : null;
+  return webVideo ? _sanitizeDuration(webVideo.duration) : 0;
 }
 
 export function _syncDiscordMediaPresence(immediate = false) {
@@ -71,7 +81,7 @@ export function _syncDiscordMediaPresence(immediate = false) {
     }
     const media = _getCurrentMediaState();
     const duration = _getCurrentMediaDuration();
-    const isAudio = state.player.sourceContext === "music" || state.player.audioOnly;
+    const isAudio = Boolean(state.player.audioOnly);
     const thumb = normalizeThumbUrl(item.thumbnail || "");
     const payload = {
       active: true,
@@ -389,28 +399,55 @@ export function _updateWatchPartyBar() {
 }
 
 function _getCurrentMediaState() {
-  const isAudio = state.player.sourceContext === "music" || state.player.audioOnly;
+  if (state.player.libmpvActive) {
+    const st = state.player.libmpvState || {};
+    const pos = Number(st.positionSecs);
+    const rate = Number(st.speed || st.playbackRate || 1);
+    return {
+      isPlaying: !Boolean(st.paused),
+      positionSecs: Number.isFinite(pos) && pos >= 0 ? pos : 0,
+      playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+    };
+  }
+  if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
+    const pos = Number(state.player.audioVjs.currentTime());
+    const rate = Number(state.player.audioVjs.playbackRate());
+    return {
+      isPlaying: !state.player.audioVjs.paused(),
+      positionSecs: Number.isFinite(pos) && pos >= 0 ? pos : 0,
+      playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+    };
+  }
+  const isAudio = Boolean(state.player.audioOnly);
   if (isAudio) {
-    if (state.player.audioVjs && !state.player.audioVjs.isDisposed()) {
-      return {
-        isPlaying: !state.player.audioVjs.paused(),
-        positionSecs: Number(state.player.audioVjs.currentTime() || 0),
-        playbackRate: Number(state.player.audioVjs.playbackRate() || 1),
-      };
-    }
     const audio = _getAudioEl();
     if (audio) {
+      const pos = Number(audio.currentTime);
+      const rate = Number(audio.playbackRate);
       return {
         isPlaying: !audio.paused,
-        positionSecs: Number(audio.currentTime || 0),
-        playbackRate: Number(audio.playbackRate || 1),
+        positionSecs: Number.isFinite(pos) && pos >= 0 ? pos : 0,
+        playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
       };
     }
-  } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+  }
+  if (state.player.vjs && !state.player.vjs.isDisposed()) {
+    const pos = Number(state.player.vjs.currentTime());
+    const rate = Number(state.player.vjs.playbackRate());
     return {
       isPlaying: !state.player.vjs.paused(),
-      positionSecs: Number(state.player.vjs.currentTime() || 0),
-      playbackRate: Number(state.player.vjs.playbackRate() || 1),
+      positionSecs: Number.isFinite(pos) && pos >= 0 ? pos : 0,
+      playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+    };
+  }
+  const webVideo = typeof document !== "undefined" ? document.getElementById?.("webPlayerVideo") : null;
+  if (webVideo) {
+    const pos = Number(webVideo.currentTime);
+    const rate = Number(webVideo.playbackRate);
+    return {
+      isPlaying: !webVideo.paused,
+      positionSecs: Number.isFinite(pos) && pos >= 0 ? pos : 0,
+      playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
     };
   }
   return { isPlaying: false, positionSecs: 0, playbackRate: 1 };
@@ -419,30 +456,43 @@ function _getCurrentMediaState() {
 export function _applyMediaSync(targetPlaying, targetPosSecs, targetRate = 1) {
   _lockPartySync(1000);
   try {
-    const isAudio = state.player.sourceContext === "music" || state.player.audioOnly;
-    if (isAudio) {
-      const vjs = state.player.audioVjs && !state.player.audioVjs.isDisposed() ? state.player.audioVjs : null;
-      const audio = !vjs ? _getAudioEl() : null;
-      if (vjs) {
-        const cur = Number(vjs.currentTime() || 0);
+    if (state.player.libmpvActive) {
+      const cur = Number(state.player.libmpvState?.positionSecs || 0);
+      void import("./player/libmpv_bridge.js").then(async (m) => {
         if (Math.abs(cur - targetPosSecs) > 1.8) {
           _lockPartySync(1500);
-          vjs.one("seeked", () => _lockPartySync(450));
-          vjs.currentTime(targetPosSecs);
+          await m.libmpvControl({ action: "seek", seconds: targetPosSecs, relative: false });
         }
-        if (targetPlaying && vjs.paused()) vjs.play().catch(() => {});
-        else if (!targetPlaying && !vjs.paused()) vjs.pause();
-      } else if (audio) {
-        const cur = Number(audio.currentTime || 0);
-        if (Math.abs(cur - targetPosSecs) > 1.8) {
-          _lockPartySync(1500);
-          audio.addEventListener("seeked", () => _lockPartySync(450), { once: true });
-          audio.currentTime = targetPosSecs;
-        }
-        if (targetPlaying && audio.paused) audio.play().catch(() => {});
-        else if (!targetPlaying && !audio.paused) audio.pause();
+        await m.libmpvControl({ action: "setPause", paused: !targetPlaying });
+      }).catch(() => {});
+      return;
+    }
+    const audioVjs = state.player.audioVjs && !state.player.audioVjs.isDisposed() ? state.player.audioVjs : null;
+    if (audioVjs) {
+      const cur = Number(audioVjs.currentTime() || 0);
+      if (Math.abs(cur - targetPosSecs) > 1.8) {
+        _lockPartySync(1500);
+        audioVjs.one("seeked", () => _lockPartySync(450));
+        audioVjs.currentTime(targetPosSecs);
       }
-    } else if (state.player.vjs && !state.player.vjs.isDisposed()) {
+      if (targetPlaying && audioVjs.paused()) audioVjs.play().catch(() => {});
+      else if (!targetPlaying && !audioVjs.paused()) audioVjs.pause();
+      return;
+    }
+    const isAudio = Boolean(state.player.audioOnly);
+    const audio = isAudio ? _getAudioEl() : null;
+    if (audio) {
+      const cur = Number(audio.currentTime || 0);
+      if (Math.abs(cur - targetPosSecs) > 1.8) {
+        _lockPartySync(1500);
+        audio.addEventListener("seeked", () => _lockPartySync(450), { once: true });
+        audio.currentTime = targetPosSecs;
+      }
+      if (targetPlaying && audio.paused) audio.play().catch(() => {});
+      else if (!targetPlaying && !audio.paused) audio.pause();
+      return;
+    }
+    if (state.player.vjs && !state.player.vjs.isDisposed()) {
       const vjs = state.player.vjs;
       const cur = Number(vjs.currentTime() || 0);
       if (Math.abs(cur - targetPosSecs) > 1.8) {
@@ -455,6 +505,17 @@ export function _applyMediaSync(targetPlaying, targetPosSecs, targetRate = 1) {
       }
       if (targetPlaying && vjs.paused()) vjs.play().catch(() => {});
       else if (!targetPlaying && !vjs.paused()) vjs.pause();
+      return;
+    }
+    const webVideo = typeof document !== "undefined" ? document.getElementById?.("webPlayerVideo") : null;
+    if (webVideo) {
+      const cur = Number(webVideo.currentTime || 0);
+      if (Math.abs(cur - targetPosSecs) > 1.8) {
+        _lockPartySync(1500);
+        webVideo.currentTime = targetPosSecs;
+      }
+      if (targetPlaying && webVideo.paused) webVideo.play?.().catch?.(() => {});
+      else if (!targetPlaying && !webVideo.paused) webVideo.pause?.();
     }
   } catch (_) {}
 }
@@ -638,6 +699,7 @@ export function _onPartyStateUpdate(snapshot, opts = {}) {
       runtime._partyLastSyncedUrl = targetItem.url;
       _partyLastAppliedVersion = pbVersion;
       state.player.sourceContext = targetItem.sourceContext || "search";
+      state.player.audioOnly = state.player.sourceContext === "music";
       loadWebPlayerItem(expectedIdx, {
         fromPartySync: true,
         targetPos,

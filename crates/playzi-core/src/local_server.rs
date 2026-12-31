@@ -1551,11 +1551,53 @@ async fn handle_connection(mgr: LocalServerManager, mut stream: TcpStream, peer:
             )
             .await;
         }
+        ("GET", "/obs/assistant_voice.js") => {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/assistant_voice.js") {
+                let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
+            } else {
+                let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"assistant_voice.js not found", None).await;
+            }
+        }
         ("GET", "/obs/js/mascot_rig.js") => {
-            if let Some((bytes, mime)) = mgr.load_asset("js/player/mascot_rig.js") {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/rig/mascot_rig.js") {
                 let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
             } else {
                 let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"mascot_rig.js not found", None).await;
+            }
+        }
+        ("GET", "/obs/js/mascot_reactions.js") => {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/rig/mascot_reactions.js") {
+                let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
+            } else {
+                let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"mascot_reactions.js not found", None).await;
+            }
+        }
+        ("GET", "/obs/js/mascot_emotion.js") => {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/rig/mascot_emotion.js") {
+                let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
+            } else {
+                let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"mascot_emotion.js not found", None).await;
+            }
+        }
+        ("GET", "/obs/bridge/contract.js") => {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/bridge/contract.js") {
+                let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
+            } else {
+                let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"contract.js not found", None).await;
+            }
+        }
+        ("GET", "/obs/bridge/rig_capabilities.js") => {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/bridge/rig_capabilities.js") {
+                let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
+            } else {
+                let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"rig_capabilities.js not found", None).await;
+            }
+        }
+        ("GET", "/obs/rig/complex_emotions.js") => {
+            if let Some((bytes, mime)) = mgr.load_asset("js/companion/rig/complex_emotions.js") {
+                let _ = write_response(&mut stream, 200, "OK", &mime, &bytes, None).await;
+            } else {
+                let _ = write_response(&mut stream, 404, "Not Found", "text/plain", b"complex_emotions.js not found", None).await;
             }
         }
         ("GET", p) if p.starts_with("/assets/mascot-rig/") => {

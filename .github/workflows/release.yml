@@ -84,8 +84,11 @@ jobs:
             Write-Host "Verified workspace version format: v$wsVer"
           }
 
+      - name: Run frontend regression tests
+        run: node --test "tests/*.test.mjs"
+
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Import PFX code signing certificate (optional)
         id: import_pfx
@@ -151,6 +154,13 @@ jobs:
             Write-Host "Generated $shaFile ($hash)"
           }
 
+      - name: Validate NSIS installation and upgrade on disposable Windows runner
+        shell: pwsh
+        timeout-minutes: 12
+        env:
+          PLAYZI_RUNNER: ${{ runner.environment }}
+        run: ./scripts/windows/test-release.ps1
+
       # SignPath Foundation (free for open-source):
       # This artifact is ready to be consumed by SignPath's GitHub Actions integration.
       # Once approved at https://signpath.org, add a signing job or step using
@@ -169,6 +179,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
           draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
           generate_release_notes: true
           files: |

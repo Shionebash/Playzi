@@ -9,6 +9,11 @@ export const SESSION_REACTION_DEFAULTS = {
   queue_end: { mood: "sleep", emoji: "✓", caption: "Cola finalizada.", durationSecs: 2.2, priority: 2 },
   party_reaction: { mood: "party", emoji: "🎉", caption: "¡Reacción en Party!", durationSecs: 2.2, priority: 4 },
   click: { mood: "hype", emoji: "✦", caption: "¡Hola!", durationSecs: 1.7, priority: 3 },
+  skip_streak: { mood: "confused", emoji: "⏭", caption: "¿Buscamos otra vibra?", durationSecs: 1.9, priority: 2 },
+  replay: { mood: "hype", emoji: "↺", caption: "¡De nuevo esta!", durationSecs: 1.8, priority: 2 },
+  mode_switch: { mood: "dj", emoji: "⇄", caption: "Modo actualizado.", durationSecs: 1.4, priority: 2 },
+  radio_start: { mood: "dj", emoji: "◉", caption: "Radio en marcha.", durationSecs: 1.9, priority: 2 },
+  assistant_reply: { mood: "hype", emoji: "💬", caption: "Listo.", durationSecs: 2.1, priority: 4 },
 };
 
 export const DEFAULT_REACTION_COOLDOWN_MS = 1500;
@@ -57,21 +62,33 @@ export class MascotReactionScheduler {
     if (!base) return null;
 
     const nowMs = this._now();
+    const active = this.getActive(nowMs);
+    const priority = Number(detail.priority ?? base.priority) || 1;
+    const directiveId = typeof detail.directiveId === "string" ? detail.directiveId.trim() : "";
+    const gesture = typeof detail.gesture === "string" ? detail.gesture.trim().toLowerCase() : "";
+    const canSupersedeDirective = Boolean(
+      directiveId &&
+      active &&
+      directiveId !== active.directiveId &&
+      priority >= active.priority,
+    );
+    const isExplicitAssistant = key === "assistant_reply" && Boolean(directiveId);
+
     const lastSame = this._lastEventAt.get(key) || 0;
-    if (lastSame > 0 && nowMs - lastSame < this._cooldownMs) {
+    if (!isExplicitAssistant && !canSupersedeDirective && lastSame > 0 && nowMs - lastSame < this._cooldownMs) {
       return null;
     }
 
-    const active = this.getActive(nowMs);
-    const priority = Number(detail.priority ?? base.priority) || 1;
     if (active) {
-      if (nowMs - this._lastTriggeredAt < MIN_INTERRUPT_FLOOR_MS) {
-        return null;
+      if (!isExplicitAssistant && !canSupersedeDirective) {
+        if (nowMs - this._lastTriggeredAt < MIN_INTERRUPT_FLOOR_MS) {
+          return null;
+        }
+        if (priority <= active.priority && nowMs - this._lastTriggeredAt < this._cooldownMs) {
+          return null;
+        }
       }
-      if (priority <= active.priority && nowMs - this._lastTriggeredAt < this._cooldownMs) {
-        return null;
-      }
-    } else if (this._lastTriggeredAt > 0 && nowMs - this._lastTriggeredAt < Math.min(this._cooldownMs, 600)) {
+    } else if (!isExplicitAssistant && this._lastTriggeredAt > 0 && nowMs - this._lastTriggeredAt < Math.min(this._cooldownMs, 600)) {
       return null;
     }
 
@@ -92,6 +109,8 @@ export class MascotReactionScheduler {
       startedAt: nowMs,
       until: nowMs + Math.round(durationSecs * 1000),
       fromName: detail.fromName ? String(detail.fromName).slice(0, 28) : "",
+      gesture,
+      directiveId,
     };
 
     this._active = reaction;

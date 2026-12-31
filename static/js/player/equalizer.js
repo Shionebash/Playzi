@@ -167,6 +167,7 @@ export function setEqBandGain(index, db) {
 export function openEqualizerModal() {
   const root = $("#modalRoot");
   if (!root) return;
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const crossfade = Number(state.config?.crossfadeSecs || 0);
   const normOn = state.config?.volumeNormalization !== false;
   const curDb = state.player.currentLoudnessDb;
@@ -187,9 +188,9 @@ export function openEqualizerModal() {
 
     return `
       <div class="modal-backdrop" id="eqModal">
-        <div class="modal" style="max-width:650px;max-height:90vh;overflow-y:auto">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="eqModalTitle" style="max-width:650px;max-height:90vh;overflow-y:auto">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
-            <h3 style="margin:0">Audio Pro, DSP y Ecualizador</h3>
+            <h3 id="eqModalTitle" style="margin:0">Audio Pro, DSP y Ecualizador</h3>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
               <input type="checkbox" id="eqEnabledToggle" ${_eqState.enabled ? "checked" : ""}>
               <span>Activar EQ</span>
@@ -206,7 +207,7 @@ export function openEqualizerModal() {
             ${EQ_BANDS.map((b, i) => `
               <div class="eq-band-col">
                 <span class="eq-val" data-eq-val="${i}">${_eqState.gains[i] > 0 ? "+" : ""}${_eqState.gains[i]}</span>
-                <input class="eq-slider" type="range" min="-12" max="12" step="0.5" value="${_eqState.gains[i]}" data-eq-band="${i}" orient="vertical" aria-label="${b.label} Hz">
+                <input class="eq-slider" type="range" min="-12" max="12" step="0.5" value="${_eqState.gains[i]}" data-eq-band="${i}" orient="vertical" aria-label="${b.label} Hz" aria-valuetext="${_eqState.gains[i] > 0 ? "+" : ""}${_eqState.gains[i]} dB">
                 <span class="eq-freq">${b.label}</span>
               </div>
             `).join("")}
@@ -238,17 +239,17 @@ export function openEqualizerModal() {
               ${partyActive ? `<div class="meta" style="color:var(--warn,#f59e0b);margin-bottom:8px">Velocidad y Skip Silence se pausan automáticamente durante Watch Party.</div>` : ""}
 
               <div class="eq-extra-row" style="margin-top:6px">
-                <div class="meta">Velocidad de reproducción</div>
+                <label for="dspRateRange" class="meta">Velocidad de reproducción</label>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <input type="range" id="dspRateRange" min="0.6" max="1.5" step="0.05" value="${dsp.playbackRate}" style="width:120px" ${partyActive ? "disabled" : ""}>
+                  <input type="range" id="dspRateRange" min="0.6" max="1.5" step="0.05" value="${dsp.playbackRate}" aria-label="Velocidad de reproducción" style="width:120px" ${partyActive ? "disabled" : ""}>
                   <span id="dspRateVal" class="meta" style="min-width:42px;text-align:right">${dsp.playbackRate.toFixed(2)}x</span>
                 </div>
               </div>
 
               <div class="eq-extra-row" style="margin-top:6px">
-                <div class="meta">Reverb estéreo (Convolver)</div>
+                <label for="dspReverbRange" class="meta">Reverb estéreo (Convolver)</label>
                 <div style="display:flex;align-items:center;gap:8px">
-                  <input type="range" id="dspReverbRange" min="0" max="60" step="2" value="${Math.round(dsp.reverbWet * 100)}" style="width:120px">
+                  <input type="range" id="dspReverbRange" min="0" max="60" step="2" value="${Math.round(dsp.reverbWet * 100)}" aria-label="Reverb estéreo" style="width:120px">
                   <span id="dspReverbVal" class="meta" style="min-width:42px;text-align:right">${Math.round(dsp.reverbWet * 100)}%</span>
                 </div>
               </div>
@@ -271,11 +272,11 @@ export function openEqualizerModal() {
           <div class="eq-extra-box" style="margin-top:12px">
             <div class="eq-extra-row">
               <div>
-                <div style="font-weight:600;font-size:13px">Crossfade Dual-Deck (Música)</div>
+                <label for="eqCrossfadeRange" style="font-weight:600;font-size:13px">Crossfade Dual-Deck (Música)</label>
                 <div class="meta">Mezcla equal-power sin cortes entre pistas (0 = modo Gapless).</div>
               </div>
               <div style="display:flex;align-items:center;gap:8px">
-                <input type="range" id="eqCrossfadeRange" min="0" max="12" step="1" value="${crossfade}" style="width:110px">
+                <input type="range" id="eqCrossfadeRange" min="0" max="12" step="1" value="${crossfade}" aria-label="Crossfade Dual-Deck en segundos" style="width:110px">
                 <span id="eqCrossfadeVal" class="meta" style="min-width:34px;text-align:right">${crossfade}s</span>
               </div>
             </div>
@@ -303,9 +304,57 @@ export function openEqualizerModal() {
   };
 
   root.innerHTML = renderInner();
-  const close = () => { root.innerHTML = ""; };
+  const backdrop = $("#eqModal");
+  const dialog = backdrop?.querySelector(".modal");
+  let closing = false;
+  const getFocusable = () => Array.from(dialog?.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+  ) || []).filter((el) => el.offsetParent !== null);
+
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      close();
+      return;
+    }
+    if (ev.key === "Tab" && dialog) {
+      const focusable = getFocusable();
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  };
+  document.addEventListener("keydown", onKeyDown, true);
+
+  const close = () => {
+    if (closing) return;
+    closing = true;
+    document.removeEventListener("keydown", onKeyDown, true);
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+      || document.body.classList.contains("no-animations");
+    const finish = () => {
+      if (root.querySelector("#eqModal") === backdrop) {
+        root.innerHTML = "";
+      }
+      prevFocus?.focus?.();
+    };
+    if (!backdrop || reduced) {
+      finish();
+    } else {
+      backdrop.classList.add("is-closing");
+      setTimeout(finish, 130);
+    }
+  };
   $("#eqCloseBtn").onclick = close;
-  $("#eqModal").onclick = (ev) => { if (ev.target.id === "eqModal") close(); };
+  if (backdrop) backdrop.onclick = (ev) => { if (ev.target.id === "eqModal") close(); };
 
   $("#eqEnabledToggle").onchange = (ev) => {
     setEqEnabled(ev.target.checked);
@@ -317,9 +366,12 @@ export function openEqualizerModal() {
       $("#eqEnabledToggle").checked = _eqState.enabled;
       root.querySelectorAll("[data-eq-band]").forEach((inp) => {
         const idx = Number(inp.dataset.eqBand);
-        inp.value = String(_eqState.gains[idx]);
+        const gain = _eqState.gains[idx];
+        const formatted = `${gain > 0 ? "+" : ""}${gain}`;
+        inp.value = String(gain);
+        inp.setAttribute("aria-valuetext", `${formatted} dB`);
         const lbl = root.querySelector(`[data-eq-val="${idx}"]`);
-        if (lbl) lbl.textContent = `${_eqState.gains[idx] > 0 ? "+" : ""}${_eqState.gains[idx]}`;
+        if (lbl) lbl.textContent = formatted;
       });
     }
   };
@@ -331,6 +383,7 @@ export function openEqualizerModal() {
     root.querySelectorAll("[data-eq-band]").forEach((inp) => {
       const idx = Number(inp.dataset.eqBand);
       inp.value = "0";
+      inp.setAttribute("aria-valuetext", "0 dB");
       const lbl = root.querySelector(`[data-eq-val="${idx}"]`);
       if (lbl) lbl.textContent = "0";
     });
@@ -339,11 +392,13 @@ export function openEqualizerModal() {
     inp.addEventListener("input", () => {
       const idx = Number(inp.dataset.eqBand);
       const val = Number(inp.value);
+      const formatted = `${val > 0 ? "+" : ""}${val}`;
       setEqBandGain(idx, val);
+      inp.setAttribute("aria-valuetext", `${formatted} dB`);
       $("#eqEnabledToggle").checked = true;
       $("#eqPresetSelect").value = "custom";
       const lbl = root.querySelector(`[data-eq-val="${idx}"]`);
-      if (lbl) lbl.textContent = `${val > 0 ? "+" : ""}${val}`;
+      if (lbl) lbl.textContent = formatted;
     });
   });
 
@@ -431,4 +486,5 @@ export function openEqualizerModal() {
       syncDspUi();
     });
   });
+  getFocusable()[0]?.focus?.();
 }
