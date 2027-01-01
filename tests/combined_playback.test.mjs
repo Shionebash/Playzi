@@ -11,6 +11,7 @@ test("66 ms audio ticks do not starve the 70 ms lyric swap or restore stale text
   const ctx = {
     _state: { mascot: { hasSyncedLyric: true, lyricText: "new" } },
     lyricMain, lyricSub: null, compRoot: null, playBtn: null, statusLabel: null,
+    _speechVisible: false, speechPopup: { hidden: true }, speechText: { textContent: "new" },
     _lyricSwapTimer: null, _pendingLyric: null, _isReducedMotion: () => false,
     _syncDockHeightVar() {},
     setTimeout(fn, delay) { assert.equal(delay, 70); pending.set(++seq, fn); return seq; },

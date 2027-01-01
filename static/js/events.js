@@ -823,11 +823,14 @@ export function bindEvents() {
       || ev.target?.id === "companionSpontaneousTtsToggle"
       || ev.target?.id === "companionMemoryEnabledToggle"
       || ev.target?.id === "companionVisionEnabledToggle"
+      || ev.target?.id === "companionSceneReactionsToggle"
       || ev.target?.id === "companionDjVoiceToggle"
     ) {
       const profileVal = String(document.getElementById("companionPresenceProfileSelect")?.value || "balanced");
       const visionToggle = document.getElementById("companionVisionEnabledToggle");
       if (visionToggle) visionToggle.disabled = profileVal !== "alive";
+      const sceneToggle = document.getElementById("companionSceneReactionsToggle");
+      if (sceneToggle) sceneToggle.disabled = profileVal !== "alive" || !visionToggle?.checked;
       const hintEl = document.getElementById("companionPresenceHint");
       if (hintEl) {
         hintEl.textContent = profileVal === "eco"
@@ -848,6 +851,7 @@ export function bindEvents() {
           spontaneousTtsEnabled: Boolean(document.getElementById("companionSpontaneousTtsToggle")?.checked),
           memoryEnabled: Boolean(document.getElementById("companionMemoryEnabledToggle")?.checked),
           visionEnabled: Boolean(visionToggle?.checked),
+          sceneReactionsEnabled: Boolean(sceneToggle?.checked),
           djVoiceEnabled: Boolean(document.getElementById("companionDjVoiceToggle")?.checked),
         });
         applyCompanionState(res);
@@ -945,6 +949,7 @@ export function bindEvents() {
       "companionSpontaneousTtsToggle",
       "companionMemoryEnabledToggle",
       "companionVisionEnabledToggle",
+      "companionSceneReactionsToggle",
       "companionDjVoiceToggle",
       "companionDjModeSelect", "companionDjQuietVideosToggle", "companionDjNoShortsToggle", "companionDjOriginalsToggle",
     ]);
@@ -1062,18 +1067,20 @@ export function bindEvents() {
           activePackId: state.companion?.settings?.activePackId || "default",
           packOverrides: state.companion?.settings?.packOverrides || {},
         });
-        toast(res?.active ? `Capa fijada: ${exprName}` : `Capa quitada: ${exprName}`);
+        if (res?.saved === false) toast("No se pudo guardar la capa para la próxima sesión", "err");
+        else toast(res?.active ? `Capa fijada: ${exprName}` : `Capa quitada: ${exprName}`);
       }
       return;
     }
     const clearLayersBtn = ev.target.closest("[data-audit-clear-layers]");
     if (clearLayersBtn) {
-      clearActiveRigLayers();
+      const cleared = clearActiveRigLayers();
       refreshCompanionDiagnosticsDom({
         activePackId: state.companion?.settings?.activePackId || "default",
         packOverrides: state.companion?.settings?.packOverrides || {},
       });
-      toast("Capas persistentes limpiadas");
+      if (cleared?.saved === false) toast("No se pudo guardar el cambio de capas", "err");
+      else toast("Capas persistentes limpiadas");
       return;
     }
     const saveOverridesBtn = ev.target.closest("[data-audit-save-overrides]");

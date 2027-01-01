@@ -1,4 +1,5 @@
 import test from "node:test";
+import { social } from "../static/js/companion/local_conversation/social.js";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { parseAssistantCommand } from "../static/js/companion/assistant_router.js";
@@ -93,6 +94,7 @@ test("chat bridge validates before queueing, cards, retry and clarification", as
   let items = [video("Minecraft con Ibai Live", sibling), video("Viaje a Madrid"),
     video("Minecraft antiguo",main,"hace 4 meses"),video("Minecraft reciente",main,"hace 2 días")];
   let llmReply = {};
+  const requests = [];
   const resets=[];
   const saved=[];
   let localHabits=null;
@@ -100,6 +102,7 @@ test("chat bridge validates before queueing, cards, retry and clarification", as
   const resumed=[];
   const api = {
     async get(path) {
+      if (path.startsWith("/api/companion/captions?")) return {captionWindow:"El presentador comenta una noticia"};
       if (path === "/api/companion/habits") return localHabits;
       calls.push(path);
       if (path.startsWith("/api/music/local-radio?")) return {items:[{title:"Sesión",url:"https://youtu.be/abcdefghijk",durationSecs:130}]};
@@ -112,6 +115,7 @@ test("chat bridge validates before queueing, cards, retry and clarification", as
       return {channelId:main,name:state.channels.find(c=>c.url===url(main)).name,handle:"@IbaiLive",tab:"videos",items};
     },
     async post(path,body) {
+      if (path === "/api/companion/assistant/chat") requests.push(body);
       if (path.endsWith("/local-radio/reset")) {resets.push(body);return {};}
       calls.push(path);
       if (path==="/api/playlists") {
@@ -124,7 +128,7 @@ test("chat bridge validates before queueing, cards, retry and clarification", as
   const directives=[];
   globalThis.videoTest = { state, api, directives };
   const hooks = registerHooks({resolve(spec, ctx, next) {
-    if (!ctx.parentURL?.endsWith("/assistant_actions.js") || /local_conversation|assistant_router|assistant_memory|personal_dj|media_tools|video_plan|presence_engine|habits_client/.test(spec)) return next(spec,ctx);
+    if (!ctx.parentURL?.endsWith("/assistant_actions.js") || /local_conversation|assistant_router|assistant_memory|personal_dj|media_tools|video_plan|scene_tracker|presence_engine|habits_client/.test(spec)) return next(spec,ctx);
     if (spec.endsWith("/engine.js")) return {shortCircuit:true,url:"data:text/javascript,export const _isWatchedVideo=it=>it.watchedPercent>=80,enqueueMediaBatch=()=>{},moveMediaQueueItem=()=>{},resumePersistedSession=()=>false,toggleShuffle=()=>{},cycleRepeat=()=>{},toggleAutoplay=()=>{}"};
     const exports = ["acceptDjRadioUpdate","applyCompanionState","clearActiveRigLayers","dispatchPerformanceDirective","getActiveRigCapabilities","initCompanionBridge","isFloatingCompanionActive","notifyMascotSessionEvent","recordMascotBehavior","sendCompanionAssistantAudio","sendCompanionAssistantReply","sendCompanionChatSync","setMascotAssistantLip","setMascotAssistantState","setPersonalizedIdleGreeting","setSustainedMoodProvider","toggleActiveRigLayer","libmpvControl","setEqEnabled","setEqPreset","cancelSleepTimer","setSleepTimerMinutes","getActiveLyricState","getMascotAudioLevels","playLocalRadioNow","playRediscoveryNow","$","setTheme","setView"];
     const code = "export const {state,api}=globalThis.videoTest, IS_TAURI=false;" +
@@ -132,7 +136,8 @@ test("chat bridge validates before queueing, cards, retry and clarification", as
     return {shortCircuit:true,url:"data:text/javascript,"+encodeURIComponent(code)};
   }});
   t.after(()=>{hooks.deregister();delete globalThis.videoTest;});
-  t.mock.method(globalThis,"setInterval",()=>1);
+  let watchTick;
+  t.mock.method(globalThis,"setInterval",fn=>{ watchTick=fn; return 1; });
   const bridge = await import("../static/js/companion/assistant_actions.js");
   bridge.initCompanionAssistantBridge({_itemToQueueEntry:it=>it,openWatchQueue:([it])=>played.push(it.title),
     _partyIsGuest:()=>false,loadWebPlayerItem:(idx,opts)=>resumed.push({idx,...opts})});
@@ -325,4 +330,180 @@ test("chat bridge validates before queueing, cards, retry and clarification", as
   llmReply={reply:"Respuesta externa", mood:"idle", action:null};
   assert.equal((await ask("Cuéntame un chiste")).reply,"Respuesta externa");
   assert.equal(calls.at(-1),"/api/companion/assistant/chat");
+
+  Object.assign(state.player, {audioOnly:false,currentTime:30,current:{
+    title:"Noticias sobre xQc",channel:"BaityLive",videoId:"baitylive01",
+  }});
+  state.companion.settings.presenceProfile="balanced";
+  await ask("¿Qué opinas de este asunto?");
+  const mc = requests.at(-1).context.mediaContext;
+  assert.equal(mc.videoFormat,"noticia o reportaje");
+  assert.equal(mc.captionWindow,"El presentador comenta una noticia");
+  await ask("¿Por qué lo dices?");
+  assert.deepEqual(requests.at(-1).context.mediaContext.previousComments,["Respuesta externa"]);
+  assert.equal(requests.at(-1).history.length,2);
+  state.player.current = {title:"Otro tema",videoId:"lmnopqrstuv"};
+  await ask("¿Qué opinas de este asunto?");
+  assert.deepEqual(requests.at(-1).history,[]);
+  assert.deepEqual(requests.at(-1).context.mediaContext.previousComments,[]);
+  state.companion.settings.assistant.llm.systemPrompt="Habla con humor seco.";
+  await ask("Cuéntame un chiste");
+  assert.deepEqual(requests.at(-1).history,[]);
+  assert.deepEqual(requests.at(-1).context.mediaContext.previousComments,[]);
+  await ask("Jajaja");
+  llmReply={reply:"Otro chiste",action:"search_music",args:{query:"otra"}};
+  assert.equal((await ask("Otra")).reply,"Otro chiste");
+  assert.equal(calls.at(-1),"/api/companion/assistant/chat");
+  llmReply={reply:"Respuesta externa", mood:"idle", action:null};
+  assert.equal(requests.at(-1).text,"Otra");
+  assert.equal(requests.at(-1).history.length,4);
+  for(let i=0;i<5;i++) await ask("¿Por qué lo dices?");
+  assert.equal(requests.at(-1).history.length,8);
+  state.companion.settings.presenceProfile="eco";
+  await ask("¿Por qué lo dices?");
+  assert.equal(requests.at(-1).history.length,4);
+  assert.equal(requests.at(-1).context.companionState.interaction,undefined);
+  let time = Date.now();
+  t.mock.method(Date,"now",()=>time);
+  Object.assign(state.player,{audioOnly:true,current:null});
+  Object.assign(state.companion.settings,{presenceProfile:"alive",enabled:true,dj:{mode:"companion"}});
+  llmReply={reply:"Gracias",action:null,complexEmotion:"flustered"};
+  await ask("Eres linda");
+  await ask("Te quiero");
+  const signal = requests.at(-1).context.companionState.interaction;
+  assert.equal(signal.signal,"warmth");
+  assert.equal(signal.strength,2);
+  assert.equal(signal.expression,"flustered");
+  time+=91000;
+  state.player.audioOnly=false;
+  state.player.current={title:"Vídeo"};
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("personal"),false);
+  state.player.current=null;
+  llmReply={reply:"[silencio]",action:null};
+  const beforePersonal = directives.length;
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("personal"),true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.at(-1).triggerKind,"spontaneous_personal");
+  assert.equal(directives.length,beforePersonal);
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("personal"),false);
+  time+=16*60000;
+  llmReply={reply:"Qué risa",action:null,complexEmotion:"smug"};
+  await ask("Jajaja");
+  await ask("Jajaja otra vez");
+  time+=91000;
+  llmReply={reply:"Todavía me hace gracia lo de antes.",action:null};
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("personal"),true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(bridge.getAssistantChatSnapshot().messages.at(-1).spontaneous,true);
+  llmReply={reply:"Me acordé de la broma.",action:null};
+  await ask("¿Por qué lo dices?");
+  assert.match(requests.at(-1).history.at(-1).content,/Todavía me hace gracia/);
+  const countBeforeQuiet=requests.length;
+  assert.match((await ask("No me interrumpas")).reply,/30 minutos/);
+  time+=180000;
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("radio_start"),false);
+  assert.match((await ask("Ya puedes hablar")).reply,/Quité la pausa/);
+  assert.equal(requests.length,countBeforeQuiet);
+  state.companion.settings.assistant.llm.enabled=false;
+  await ask("Cuéntame un chiste");
+  await ask("Jajaja");
+  const another = await ask("Otra");
+  assert.ok(social.joke[2].includes(another.reply));
+  await ask("Jajaja");
+  await ask("Jajaja");
+  time+=95000;
+  const localCount=bridge.getAssistantChatSnapshot().messages.length;
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("personal"),true);
+  assert.equal(directives.at(-1).complexEmotion,"smug");
+  assert.equal(directives.at(-1).speakCadenceMs,0);
+  assert.equal(bridge.getAssistantChatSnapshot().messages.length,localCount);
+  state.player.current={title:"Noticias sobre xQc",channel:"BaityLive",videoId:"baitylive01"};
+  state.player.currentTime=20;
+  state.player.details={chapters:[{start:0,title:"Introducción"},{start:90,title:"Final"}]};
+  const summary=await ask("¿De qué va este vídeo?");
+  assert.match(summary.reply,/BaityLive/);
+  assert.match((await ask("¿Y el capítulo?")).reply,/Introducción/);
+  assert.doesNotMatch(summary.reply,/Final/);
+  assert.equal(requests.length,countBeforeQuiet);
+  time+=180000;
+  const videoCount=bridge.getAssistantChatSnapshot().messages.length;
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("video_watch_intro",{trackKey:"baitylive01"}),true);
+  assert.equal(directives.at(-1).gesture,"thinking");
+  assert.equal(bridge.getAssistantChatSnapshot().messages.length,videoCount);
+  time+=180000;
+  state.companion.settings.assistant.llm.enabled=true;
+  llmReply={reply:"[silencio]",gesture:"nod",action:null};
+  assert.equal(bridge.triggerSpontaneousCompanionEvent("video_watch_milestone",{trackKey:"baitylive01"}),true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(directives.at(-1).gesture,"nod");
+  assert.equal(directives.at(-1).caption,"");
+  assert.equal(bridge.getAssistantChatSnapshot().messages.length,videoCount);
+
+  // Regression: uploader question while watching video must not trigger search_video.
+  state.companion.settings.assistant.llm.enabled = false;
+  state.player.audioOnly = false;
+  state.player.current = { title: "Análisis Rust", channel: "Midudev", videoId: "midu1234567" };
+  state.player.details = { chapters: [{ start: 0, title: "Poll y Future" }], description: "Una guía práctica sobre cómo funciona async en Rust." };
+  state.player.currentTime = 15;
+  const uploader = await ask("¿Quién lo subió?");
+  assert.notEqual(uploader.intent, "search_video");
+  assert.match(uploader.reply, /Midudev|Análisis Rust/);
+
+  // Regression: expanded local video & opinion queries work without unknown fallbacks.
+  assert.match((await ask("¿Qué parte es esta?")).reply, /Poll y Future/);
+  assert.match((await ask("¿Resúmelo?")).reply, /guía práctica/);
+  assert.match((await ask("¿Qué vibra tiene?")).reply, /Análisis Rust|contexto/);
+
+  // Regression: idle video question responds cleanly.
+  state.player.current = null;
+  assert.match((await ask("¿De qué trata el video?")).reply, /no hay ningún vídeo/i);
+
+  // Regression: "prefiero silencio" after sadness mutes audio instead of pausing comments.
+  state.player.audioOnly = true;
+  state.player.current = { title: "Canción", channel: "Artista" };
+  await ask("Estoy triste");
+  const muted = await ask("Prefiero silencio");
+  assert.doesNotMatch(muted.reply, /30 minutos/);
+
+  // Regression: "cállate" suppresses emoji; "ya puedes hablar" when unpaused reports active.
+  const quiet = await ask("Cállate");
+  assert.match(quiet.reply, /30 minutos/);
+  assert.equal(quiet.emoji, "");
+  await ask("Ya puedes hablar");
+  const alreadyActive = await ask("Ya puedes hablar");
+  assert.match(alreadyActive.reply, /ya estaban activos/);
+
+  // Regression: continueJoke does not suppress action on "Otra" after switching audio tracks.
+  state.companion.settings.assistant.llm.enabled = true;
+  state.player.current = { title: "Canción A", videoId: "aaaaaaaaaaa" };
+  llmReply = { reply: "Un chiste", action: null };
+  await ask("Cuéntame un chiste");
+  await ask("Jajaja");
+  state.player.current = { title: "Canción B", videoId: "bbbbbbbbbbb" };
+  const callsBeforeOtra = calls.length;
+  llmReply = { reply: "Cambio de pista", action: "search_music", args: { query: "otra cancion", autoPlay: true } };
+  await ask("Otra");
+  assert.ok(calls.slice(callsBeforeOtra).some((p) => p.includes("/api/search")), "search_music should not be blocked by continueJoke after track change");
+
+  // Exercise the actual timer, JPEG request and silent gesture dispatch.
+  Object.assign(state.companion.settings, {presenceProfile:"alive", enabled:true, reactionsEnabled:true,
+    sceneReactionsEnabled:true, visionEnabled:true, reducedMotion:false, dj:{mode:"companion"}});
+  Object.assign(state.player, {current:{videoId:"ccccccccccc",title:"Prueba visual"},audioOnly:false,
+    currentTime:3, paused:false, loading:false, buffering:false,libmpvActive:false});
+  const videoEl = {videoWidth:320,videoHeight:180,readyState:4,paused:false};
+  const oldDocument = globalThis.document;
+  t.after(()=>{ if(oldDocument) globalThis.document=oldDocument; else delete globalThis.document; });
+  globalThis.document = {
+    getElementById:id=>id==="webPlayerVideo_html5_api" ? videoEl : null,
+    createElement:()=>({getContext:()=>({drawImage(){},getImageData:()=>({data:[200,10,100,255]})}),
+      toDataURL:()=>"data:image/jpeg;base64,AAAA"}),
+  };
+  llmReply = {reply:"Una cara triste", mood:"chill", gesture:"none", complexEmotion:"melancholic"};
+  watchTick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(requests.at(-1).triggerKind,"spontaneous_scene");
+  assert.equal(requests.at(-1).imageSource,"video_frame");
+  assert.deepEqual(requests.at(-1).history,[]);
+  assert.equal(directives.at(-1).complexEmotion,"melancholic");
+  assert.equal(directives.at(-1).caption,"");
 });

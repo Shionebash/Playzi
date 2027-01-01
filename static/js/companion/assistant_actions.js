@@ -1,6 +1,7 @@
+import { createSceneTracker, sceneDifference, sceneReactionTimely, sceneStillCurrent } from "./scene_tracker.js";
 import { matchLocal, normalize as normalizeLocalText } from "./local_conversation/commands.js";
 import { social } from "./local_conversation/social.js";
-import { createLocalDialogue, localFacts } from "./local_conversation/engine.js";
+import { createLocalDialogue, localFacts, localVoice } from "./local_conversation/engine.js";
 import { createPersonalDj, applyDjPreferences, allowsComment, originalFirst, itemKey as djItemKey } from "./personal_dj.js";
 import { prepareMediaPlan, executeMediaPlan } from "./media_tools.js";
 import { conversationTurn, voiceTurn, SEARCH_TTL } from "./assistant_memory.js";
@@ -16,7 +17,12 @@ import {
 } from "./habits_client.js";
 import {
   buildCompanionContext,
+  classifyAudioVibe,
   createCompanionMoodTracker,
+  createSessionInteraction,
+  inferContentTone,
+  localVideoSummary,
+  createVideoMemory,
   createSpontaneousScheduler,
   getPresenceProfileConfig,
   normalizePresenceProfile,
@@ -66,6 +72,41 @@ import { setTheme, setView } from "../theme.js";
 const LOCAL_AUDIO_ONLY_EXT_RE = /\.(?:mp3|flac|opus|ogg|m4a|wav|aac|wma)(?:$|\?)/i;
 const chatHistory = [];
 let historyUpdated = 0;
+const recentRemarks = [];
+const interaction = createSessionInteraction();
+let dialogueVoice;
+const HISTORY_LIMIT = 12;
+
+function syncDialogueVoice(settings) {
+  const llm = settings?.assistant?.llm;
+  const custom = String(llm?.systemPrompt || "").trim();
+  const voice = JSON.stringify([Boolean(llm?.enabled), custom, custom ? "" : settings?.personalityPreset, llm?.language]);
+  if (dialogueVoice !== undefined && dialogueVoice !== voice) {
+    chatHistory.length = 0;
+    recentRemarks.length = 0;
+    videoMemory.clearComments();
+    interaction.reset(true);
+    localDialogue.reset();
+  }
+  dialogueVoice = voice;
+  return voice;
+}
+
+function historyForTurn(videoToken, profile, audioKey, opinion) {
+  const limit = profile === "eco" ? 4 : profile === "alive" ? HISTORY_LIMIT : 8;
+  return chatHistory.filter(turn => turn.videoToken === videoToken &&
+    (!opinion || videoToken !== null || turn.audioKey === audioKey))
+    .slice(-limit).map(({role, content}) => ({role, content}));
+}
+
+function remarkKey(text) {
+  return normalizeLocalText(text).replace(/[^\p{L}\p{N} ]/gu, "").trim();
+}
+
+function repeatedRemark(reply, now) {
+  const line = remarkKey(reply);
+  return recentRemarks.some(item => item.at > now - SEARCH_TTL && item.line === line);
+}
 let searchGeneration = 0;
 const MAX_SHARED_CHAT_MESSAGES = 40;
 
@@ -176,6 +217,13 @@ export function refreshAssistantChips() {
 const refreshLocalChips = refreshAssistantChips;
 let _getPlaybackPositionFn = null;
 let _watchAlongTimer = null;
+const videoMemory = createVideoMemory();
+function observeVideo() {
+  const cur = state.player?.current;
+  const id = !state.player?.audioOnly && cur && (_extractVideoId(cur) || cur.url || cur.id || cur.title);
+  return videoMemory.observe(id, _currentPosSecs());
+}
+
 let _captionCache = { videoId: "", atBucket: -1, text: "" };
 const _moodTracker = createCompanionMoodTracker();
 setSustainedMoodProvider(() => _moodTracker.getSnapshot());
@@ -244,12 +292,12 @@ async function _fetchCaptionWindowSafe(cur, posSecs, profile) {
   }
   const videoId = _extractVideoId(cur);
   if (!videoId) return "";
-  const atSecs = Number.isFinite(posSecs) ? Math.max(0, Math.round(posSecs)) : 0;
-  const atBucket = Math.floor(atSecs / 20);
-  if (_captionCache.videoId === videoId && _captionCache.atBucket === atBucket) {
+  const atSecs = Number.isFinite(posSecs) ? Math.max(0, Math.floor(posSecs)) : 0;
+  const lang = String(state.companion?.settings?.assistant?.llm?.language || "es").trim() || "es";
+  const atBucket = Math.floor(atSecs / 5);
+  if (_captionCache.videoId === videoId && _captionCache.lang === lang && _captionCache.atBucket === atBucket && _captionCache.atSecs <= atSecs) {
     return _captionCache.text;
   }
-  const lang = String(state.companion?.settings?.assistant?.llm?.language || "es").trim() || "es";
   const url = `/api/companion/captions?videoId=${encodeURIComponent(videoId)}&at=${atSecs}&lang=${encodeURIComponent(lang)}`;
   let timer = null;
   try {
@@ -260,7 +308,7 @@ async function _fetchCaptionWindowSafe(cur, posSecs, profile) {
       }),
     ]);
     const text = String(res?.captionWindow || "").trim();
-    _captionCache = { videoId, atBucket, text };
+    _captionCache = { videoId, lang, atBucket, atSecs, text };
     return text;
   } catch (_) {
     return "";
@@ -269,9 +317,9 @@ async function _fetchCaptionWindowSafe(cur, posSecs, profile) {
   }
 }
 
-function _canvasToVisionDataUrl(source, srcW, srcH) {
+function visionCanvas(source, srcW, srcH, maxDim = VISION_MAX_DIM) {
   if (typeof document === "undefined" || !srcW || !srcH) return null;
-  const scale = Math.min(1, VISION_MAX_DIM / Math.max(srcW, srcH));
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
   const w = Math.max(1, Math.round(srcW * scale));
   const h = Math.max(1, Math.round(srcH * scale));
   const canvas = document.createElement("canvas");
@@ -280,6 +328,12 @@ function _canvasToVisionDataUrl(source, srcW, srcH) {
   const ctx2d = canvas.getContext?.("2d");
   if (!ctx2d) return null;
   ctx2d.drawImage(source, 0, 0, w, h);
+  return canvas;
+}
+
+function _canvasToVisionDataUrl(source, srcW, srcH) {
+  const canvas = visionCanvas(source, srcW, srcH);
+  if (!canvas) return null;
   const dataUrl = canvas.toDataURL("image/jpeg", VISION_JPEG_QUALITY);
   if (
     typeof dataUrl === "string"
@@ -291,10 +345,15 @@ function _canvasToVisionDataUrl(source, srcW, srcH) {
   return null;
 }
 
-async function _captureVisualFrameDataUrl(cur) {
+async function _captureVisualFrame(cur) {
   if (typeof document === "undefined") return null;
   try {
-    const videoEl = document.getElementById("webPlayerVideo");
+    if (state.player.libmpvActive && !state.player.audioOnly && state.companion?.settings?.sceneReactionsEnabled) {
+      const source = await nativeSceneImage();
+      const dataUrl = _canvasToVisionDataUrl(source, source.naturalWidth, source.naturalHeight);
+      if (dataUrl) return { dataUrl, source: "video_frame" };
+    }
+    const videoEl = !state.player.libmpvActive && (document.getElementById("webPlayerVideo_html5_api") || document.getElementById("webPlayerVideo"));
     if (
       videoEl
       && !state.player.audioOnly
@@ -303,7 +362,7 @@ async function _captureVisualFrameDataUrl(cur) {
       && Number(videoEl.videoHeight) > 0
     ) {
       const frame = _canvasToVisionDataUrl(videoEl, videoEl.videoWidth, videoEl.videoHeight);
-      if (frame) return frame;
+      if (frame) return { dataUrl: frame, source: "video_frame" };
     }
   } catch (_) {
     // Tainted canvas or video unavailable; fall back to thumbnail.
@@ -311,6 +370,7 @@ async function _captureVisualFrameDataUrl(cur) {
 
   const thumbUrl = String(cur?.thumbnail || "").trim();
   if (!thumbUrl || typeof Image === "undefined") return null;
+  const fallbackSource = state.player.audioOnly ? "album_cover" : "thumbnail";
   return new Promise((resolve) => {
     let settled = false;
     const finish = (val) => {
@@ -325,7 +385,8 @@ async function _captureVisualFrameDataUrl(cur) {
       img.crossOrigin = "anonymous";
       img.onload = () => {
         try {
-          finish(_canvasToVisionDataUrl(img, img.naturalWidth || img.width, img.naturalHeight || img.height));
+          const dataUrl = _canvasToVisionDataUrl(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+          finish(dataUrl ? { dataUrl, source: fallbackSource } : null);
         } catch (_) {
           finish(null);
         }
@@ -336,6 +397,11 @@ async function _captureVisualFrameDataUrl(cur) {
       finish(null);
     }
   });
+}
+
+async function _captureVisualFrameDataUrl(cur) {
+  const visual = await _captureVisualFrame(cur);
+  return visual?.dataUrl || null;
 }
 
 let _recentRecommendedPlaylists = [];
@@ -424,6 +490,12 @@ function _buildCurrentRequestContext(ctx, cur, captionWindow = null, userText = 
     playlists: ctx.playlists,
     personalityPreset: ctx.personalityPreset,
   });
+  if (built.mediaContext && !ctx.audioOnly && cur) {
+    const mc = built.mediaContext;
+    delete mc.audioVibe;
+    Object.assign(mc, videoMemory.context(mc));
+    videoMemory.capture(videoMemory.current(), meta.currentTime, mc.captionWindow, mc.currentChapter);
+  }
   const channels = _prioritizeChannelsForPrompt(state.channels, userText, 30);
   if (channels.length > 0) built.channels = channels;
   built.companionState = _moodTracker.syncMediaContext({
@@ -434,6 +506,7 @@ function _buildCurrentRequestContext(ctx, cur, captionWindow = null, userText = 
     audioVibe: built.mediaContext?.audioVibe || null,
     captionWindow: captionWindow || "",
   });
+  if (profile !== "eco") built.companionState.interaction = interaction.snapshot();
   const caps = getActiveRigCapabilities?.() || null;
   if (caps) {
     const exprCatalog = Array.isArray(caps.expressionCatalog) ? caps.expressionCatalog : [];
@@ -493,38 +566,206 @@ function _spontaneousPromptFor(kind, meta = {}) {
   const cur = state.player.current || null;
   const title = cur?.title ? `"${cur.title}"` : "la pista actual";
   const channel = cur?.channel ? ` de ${cur.channel}` : "";
+  if (cur && !state.player.audioOnly && ["spontaneous_track_change", "spontaneous_replay", "spontaneous_skip"].includes(kind)) {
+    return "Comenta el vídeo actual solo a partir de lo que se sabe. No presupongas que es música.";
+  }
   switch (kind) {
+    case "spontaneous_personal":
+      return "Ha habido una pausa en el chat. Si encaja, retoma un detalle compartido en una frase sin pedir respuesta. Si no, usa [silencio].";
     case "spontaneous_skip":
-      return `El usuario acaba de saltar ${meta.count || 3} canciones seguidas. Comenta brevemente con cercanía y ofrece cambiar de vibra si quiere.`;
+      return `El usuario acaba de saltar ${meta.count || 3} canciones seguidas. Comenta el cambio solo si aporta algo nuevo.`;
     case "spontaneous_replay":
-      return `El usuario repitió ${title} ${meta.count || 2} veces seguidas. Haz un comentario breve y cálido.`;
+      return `El usuario repitió ${title} ${meta.count || 2} veces seguidas. Coméntalo brevemente.`;
     case "spontaneous_radio": {
       const top = Array.isArray(meta.upcoming) && meta.upcoming.length
         ? meta.upcoming.slice(0, 3).join(", ")
         : title;
-      return `Acabas de armar una radio con: ${top}. Haz una mini intro tipo DJ de una sola frase.`;
+      return `Acabas de armar una radio con: ${top}. Presenta la selección en una frase.`;
     }
     case "spontaneous_rediscovery":
       return `El usuario volvió a escuchar ${title} después de tiempo. Coméntalo en una frase natural.`;
     case "spontaneous_video_intro":
       return `El usuario lleva viendo ${title}${channel} desde hace unos segundos. Haz un comentario breve y natural (1 frase) reaccionando al video, usando su título, descripción o subtítulos si están disponibles.`;
     case "spontaneous_video_milestone":
-      return `El usuario sigue viendo ${title}${channel}. Comenta brevemente en una frase natural algo sobre el momento actual del video (capítulo o subtítulos si hay).`;
+      return `El usuario sigue viendo ${title}${channel}. Comenta un detalle nuevo del fragmento actual. Relaciónalo con lo anterior solo si hay evidencia.`;
     case "spontaneous_chapter":
       return `El video ${title} acaba de entrar al capítulo "${meta.chapterTitle || "siguiente sección"}". Reacciona con un comentario muy breve y natural.`;
     case "spontaneous_visual":
+      if (meta.imageSource === "thumbnail") {
+        return `Mira la miniatura del video ${title}${channel} en la imagen adjunta y haz un comentario breve y natural (1 frase) sobre lo que se ve.`;
+      }
+      if (meta.imageSource === "album_cover") {
+        return `Mira la portada de ${title}${channel} en la imagen adjunta y haz un comentario breve y natural (1 frase) sobre su estética o ambiente.`;
+      }
       return `Mira la escena actual del video ${title}${channel} en la imagen adjunta y haz un comentario breve y natural (1 frase) sobre lo que ves o está pasando.`;
     default:
       return `Ahora suena ${title}. Haz un comentario breve y natural si encaja con el ambiente.`;
   }
 }
 
+const scenes = createSceneTracker();
+
+function sceneEnabled() {
+  const s = state.companion?.settings;
+  return s?.sceneReactionsEnabled && s.visionEnabled && s.assistant?.llm?.enabled &&
+    s.presenceProfile === "alive" && s.enabled !== false && !s.reducedMotion &&
+    allowsComment(s, "spontaneous_visual", true) && !interaction.quiet() &&
+    !state.player.audioOnly && !state.player.loading && !state.player.buffering &&
+    !_sharedBusy && !_currentPlaybackMeta().paused;
+}
+
+async function sceneRequest(path, body, timeout) {
+  let timer;
+  try {
+    return await Promise.race([api.post(path, body), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("scene_timeout")), timeout);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function nativeSceneImage() {
+  const frame = await sceneRequest("/api/companion/scene-frame", {}, 2500);
+  const source = new Image();
+  source.src = "data:image/jpeg;base64," + frame.jpeg;
+  await source.decode();
+  return source;
+}
+
+async function captureScene() {
+  let source;
+  if (state.player.libmpvActive) {
+    source = await nativeSceneImage();
+  } else {
+    source = document.getElementById("webPlayerVideo_html5_api") || document.getElementById("webPlayerVideo");
+    if (!source?.videoWidth || source.readyState < 2 || source.seeking || source.paused) return null;
+  }
+  return { source, pixels: sampleScene(source) };
+}
+
+let sceneSampler;
+function sampleScene(source) {
+  if (!sceneSampler) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 16;
+    canvas.height = 9;
+    sceneSampler = canvas.getContext("2d", { willReadFrequently: true });
+  }
+  const ctx = sceneSampler;
+  ctx.drawImage(source, 0, 0, 16, 9);
+  return ctx.getImageData(0, 0, 16, 9).data;
+}
+
+async function encodeScene(src) {
+  const w = src.videoWidth || src.naturalWidth;
+  const h = src.videoHeight || src.naturalHeight;
+  const canvas = visionCanvas(src, w, h, localSceneModel() ? 384 : VISION_MAX_DIM);
+  if (!canvas) return null;
+  if (!canvas.toBlob) return _canvasToVisionDataUrl(src, w, h);
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", VISION_JPEG_QUALITY));
+  if (!blob || blob.type !== "image/jpeg" || blob.size > (VISION_MAX_DATA_URL_CHARS - 24) * 0.75) return null;
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+function localSceneModel() {
+  try {
+    const url = new URL(state.companion.settings.assistant.llm.baseUrl);
+    return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  } catch { return false; }
+}
+
+async function reactToScene(token, at) {
+  const start = Date.now();
+  if (_spontaneousInFlight || !Number.isFinite(at) || !sceneEnabled() || !scenes.ready(token, start)) return;
+  const revision = interaction.revision();
+  const current = () => sceneEnabled() && revision === interaction.revision() && observeVideo() === token &&
+    sceneStillCurrent(at, _currentPosSecs(), Date.now() - start);
+  _spontaneousInFlight = true;
+  try {
+    // Defer GPU readback until the browser has had a chance to paint.
+    if (typeof requestIdleCallback === "function") {
+      await new Promise(resolve => requestIdleCallback(resolve, {timeout: 120}));
+      if (!current()) return;
+    }
+    const frame = await captureScene();
+    if (!frame || !current()) return;
+    const text = scenes.submit(token, frame.pixels, start, localSceneModel());
+    if (!text) return;
+    const src = frame.source;
+    const imageDataUrl = await encodeScene(src);
+    if (!imageDataUrl || !current()) return;
+    const result = await sceneRequest("/api/companion/assistant/chat", {
+      triggerKind: "spontaneous_scene", text, imageDataUrl, imageSource: "video_frame",
+      history: [], context: { presenceProfile: "alive", isPlaying: true, audioOnly: false },
+    }, SPONTANEOUS_LLM_TIMEOUT_MS);
+    if (!current()) return;
+    // A cut can happen even during a fast inference. Reuse the live web
+    // element for a tiny local comparison without another model request.
+    if (src.videoWidth && !sceneReactionTimely(sceneDifference(frame.pixels, sampleScene(src)), Date.now() - start, result)) return;
+    if (scenes.accept(token, result, Date.now())) silentReaction(result, revision);
+  } catch {
+    scenes.fail(token, Date.now());
+  } finally {
+    _spontaneousInFlight = false;
+  }
+}
+
+function silentReaction(pose, revision) {
+  const settings = state.companion?.settings;
+  if (_sharedBusy || interaction.quiet() || revision !== interaction.revision() ||
+      settings?.enabled === false || settings?.reducedMotion || settings?.reactionsEnabled === false ||
+      (!pose.complexEmotion && !pose.expression && (!pose.gesture || pose.gesture === "none"))) return;
+  const dir = dispatchPerformanceDirective({
+    source:"spontaneous", gesture:pose.gesture || "none", mood:pose.mood || "idle",
+    complexEmotion:pose.complexEmotion, expression:pose.expression,
+    durationSecs:pose.complexEmotion ? 1.8 : 1.2,
+    intensity:pose.emotionIntensity ?? 0.45, caption:"", speakCadenceMs:0,
+  }, {silent:true});
+  if (!dir) return;
+  interaction.reacted(revision, dir.complexEmotion || dir.mood);
+  _moodTracker.recordAssistantTurn({mood:dir.mood, spontaneous:true});
+}
+
+function personalAllowed(settings) {
+  return normalizePresenceProfile(settings?.presenceProfile || "balanced") === "alive" &&
+    (settings.dj?.mode || "companion") === "companion" && settings.enabled !== false &&
+    (!state.player.current || state.player.audioOnly) && !state.player.loading &&
+    !_pendingQuestion && allowsComment(settings, "spontaneous_personal", false);
+}
+
 async function _runSpontaneousComment(kind, meta = {}) {
   if (_spontaneousInFlight || _sharedBusy) return;
   const settings=state.companion?.settings;
-  if (!allowsComment(settings,kind,!state.player.audioOnly)) return;
-  const intro=kind==="spontaneous_track_change" ? _personalDj?.transition(state.player.current) : "";
+  const voice = syncDialogueVoice(settings);
+  const personal = kind === "spontaneous_personal";
+  if (interaction.quiet() || (personal ? !personalAllowed(settings) || !interaction.ready()
+    : !allowsComment(settings,kind,!state.player.audioOnly))) return;
+  const revision = interaction.revision();
+  if (personal) interaction.consume();
+  const customVoice = settings?.assistant?.llm?.enabled && settings.assistant.llm.systemPrompt?.trim();
+  const intro = !customVoice && state.player.audioOnly && kind === "spontaneous_track_change"
+    ? _personalDj?.transition(state.player.current) : "";
   const localOnly = !settings?.assistant?.llm?.enabled;
+  if (localOnly && personal) {
+    const {signal} = interaction.snapshot();
+    const style = localVoice(settings).style;
+    const pose = style === "reserved" || style === "neutral" ? {gesture:"nod",mood:"focus"}
+      : signal === "humor" ? {gesture:"wink",mood:"hype",complexEmotion:"smug"}
+      : signal === "warmth" ? {gesture:"shy",mood:"chill",complexEmotion:"flustered"}
+      : {gesture:"nod",mood:"hype"};
+    return silentReaction(pose, revision);
+  }
+  if (localOnly && !state.player.audioOnly &&
+      ["spontaneous_video_intro","spontaneous_video_milestone","spontaneous_visual","spontaneous_track_change"].includes(kind)) {
+    if (!state.player.current || state.player.loading || _currentPlaybackMeta().paused) return;
+    return silentReaction({mood:"focus",gesture:kind === "spontaneous_video_intro" ? "thinking" : "nod"}, revision);
+  }
   const localComment = localOnly && !intro
     ? localDialogue.render(kind === "spontaneous_visual" ? "spontaneous_video_intro" : kind, {
         settings, ctx:{track:state.player.current}, chapter:meta.chapterTitle,
@@ -543,25 +784,37 @@ async function _runSpontaneousComment(kind, meta = {}) {
       playlists: Array.isArray(state.playlists) ? state.playlists : [],
       personalityPreset: String(state.companion?.settings?.personalityPreset || "auto"),
     };
+    const videoToken = !ctx.audioOnly && cur ? observeVideo() : null;
     let llmRes = intro ? {reply:intro,mood:"dj",gesture:"hype"} : localComment;
     if (!localOnly && !llmRes) {
-      const captionWindow = await _fetchCaptionWindowSafe(cur, _currentPosSecs(), profile);
+      const captionWindow = personal ? "" : await _fetchCaptionWindowSafe(cur, _currentPosSecs(), profile);
       const visionEnabled = Boolean(state.companion?.settings?.visionEnabled);
-      const imageDataUrl = shouldAttachVisionFrame("", {
+      let effectiveKind = kind;
+      let visual = shouldAttachVisionFrame("", {
         profile,
         visionEnabled,
         triggerKind: kind,
       })
-        ? await _captureVisualFrameDataUrl(cur)
+        ? await _captureVisualFrame(cur)
         : null;
+      if (videoToken !== null && (observeVideo() !== videoToken || state.player.audioOnly)) return;
+      if (kind === "spontaneous_visual" && visual?.source === "thumbnail" && Number(meta?.watchedSecs) > 0) {
+        effectiveKind = "spontaneous_video_milestone";
+        visual = null;
+      }
+      if (effectiveKind === "spontaneous_visual" && !visual?.dataUrl) return;
+      if (revision !== interaction.revision()) return;
       const chatBody = {
-        text: _spontaneousPromptFor(kind, meta),
-        triggerKind: kind,
-        history: [],
+        text: _spontaneousPromptFor(effectiveKind, { ...meta, imageSource: visual?.source }),
+        triggerKind: effectiveKind,
+        history: Date.now() - historyUpdated < SEARCH_TTL
+          ? historyForTurn(videoToken, profile, cur?.url || cur?.id || cur?.title, !personal).slice(personal ? -4 : -2)
+          : [],
         context: _buildCurrentRequestContext(ctx, cur, captionWindow, cur?.title || ""),
       };
-      if (imageDataUrl) {
-        chatBody.imageDataUrl = imageDataUrl;
+      if (visual?.dataUrl) {
+        chatBody.imageDataUrl = visual.dataUrl;
+        chatBody.imageSource = visual.source;
       }
       llmRes = await Promise.race([
         api.post("/api/companion/assistant/chat", chatBody),
@@ -571,8 +824,16 @@ async function _runSpontaneousComment(kind, meta = {}) {
       ]);
     }
     const reply = String(llmRes?.reply || "").trim();
-    if (!reply || _sharedBusy || cur?.url !== state.player.current?.url
-        || !allowsComment(state.companion?.settings,kind,!state.player.audioOnly)) return;
+    if (videoToken !== null && observeVideo() !== videoToken) return;
+    if (voice !== syncDialogueVoice(state.companion?.settings) || repeatedRemark(reply, Date.now())) return;
+    if (!reply || revision !== interaction.revision() ||
+        _sharedBusy || cur?.url !== state.player.current?.url || interaction.quiet() ||
+        (personal ? !personalAllowed(state.companion?.settings) || llmRes?.action
+          : !allowsComment(state.companion?.settings,kind,!state.player.audioOnly))) return;
+    if (/^\[silencio\][.!]?$/i.test(reply)) {
+      if (state.player.current && !ctx.audioOnly && (_currentPlaybackMeta().paused || state.player.loading)) return;
+      return silentReaction(llmRes, revision);
+    }
     const mood = String(llmRes?.mood || "idle");
     const emoji = llmRes?.emoji !== undefined ? String(llmRes.emoji) : "♪";
     const quickChips = Array.isArray(llmRes?.quickChips) ? llmRes.quickChips.slice(0, 3) : [];
@@ -590,13 +851,18 @@ async function _runSpontaneousComment(kind, meta = {}) {
       gesture: llmRes?.gesture,
       expression: llmRes?.expression || null,
       complexEmotion: llmRes?.complexEmotion || null,
-      intensity: llmRes?.emotionIntensity ?? undefined,
+      intensity: llmRes?.emotionIntensity ?? (localOnly ? undefined : interaction.intensity(llmRes?.complexEmotion)),
       emoji,
       caption: reply,
       ok: true,
       llmAudit: llmRes?.audit || null,
     }, { voiceActive: wantSpeak });
     _moodTracker.recordAssistantTurn({ mood: directive.mood, text: reply, spontaneous: true });
+    interaction.reacted(revision, llmRes?.complexEmotion || directive.mood);
+    if (personal && chatHistory.at(-1)?.role === "assistant" && chatHistory.at(-1).videoToken === null) {
+      const last = chatHistory.at(-1);
+      last.content = last.content.slice(0, 120) + "\n" + reply.slice(0, 155);
+    }
     _pushSharedMessage({
       id: reqId,
       role: "bot",
@@ -606,14 +872,9 @@ async function _runSpontaneousComment(kind, meta = {}) {
       emoji: directive.emoji,
       spontaneous: true,
     });
-    const histLine = reply.trim().slice(0, 280);
-    if (histLine && !localOnly) {
-      historyUpdated = Date.now();
-      chatHistory.push({ role: "assistant", content: histLine });
-      if (chatHistory.length > 6) {
-        chatHistory.splice(0, chatHistory.length - 6);
-      }
-    }
+    recentRemarks.push({line:remarkKey(reply), at:Date.now()});
+    if (recentRemarks.length > 6) recentRemarks.shift();
+    if (!localOnly && videoToken !== null) videoMemory.comment(videoToken, reply);
     const resolvedGesture = directive.gesture && directive.gesture !== "none" ? directive.gesture : "";
     sendCompanionAssistantReply({
       requestId: reqId,
@@ -677,7 +938,10 @@ const _SPONTANEOUS_EVENT_KINDS = {
 
 export function triggerSpontaneousCompanionEvent(eventType, meta = {}) {
   const canonicalKind = _SPONTANEOUS_EVENT_KINDS[eventType] || ("spontaneous_" + eventType);
-  if (!allowsComment(state.companion?.settings, canonicalKind, !state.player.audioOnly)) return false;
+  if (interaction.quiet()) return false;
+  if (eventType === "personal") {
+    if (!personalAllowed(state.companion?.settings) || !interaction.ready()) return false;
+  } else if (!allowsComment(state.companion?.settings, canonicalKind, !state.player.audioOnly)) return false;
   return _spontaneousScheduler.notifyEvent(eventType, meta);
 }
 
@@ -919,8 +1183,11 @@ export function clearAssistantChatHistory() {
   _lastSearch = _pendingQuestion = null;
   chatHistory.length = 0;
   historyUpdated = 0;
+  recentRemarks.length = 0;
   searchGeneration++;
   localDialogue.reset?.();
+  videoMemory.reset();
+  interaction.reset();
   _sharedChatLog = [];
   _notifySharedSubscribers();
   _syncChatToFloating();
@@ -1009,14 +1276,14 @@ export function initCompanionAssistantBridge({
     return false;
   };
 
-  const pushChatHistory = (userText, botReply) => {
+  const pushChatHistory = (userText, botReply, videoToken, audioKey) => {
     const u = String(userText || "").trim().slice(0, 280);
     const b = String(botReply || "").trim().slice(0, 280);
     if (!u || !b) return;
     historyUpdated = Date.now();
-    chatHistory.push({ role: "user", content: u }, { role: "assistant", content: b });
-    if (chatHistory.length > 6) {
-      chatHistory.splice(0, chatHistory.length - 6);
+    chatHistory.push({ role: "user", content: u, videoToken, audioKey }, { role: "assistant", content: b, videoToken, audioKey });
+    if (chatHistory.length > HISTORY_LIMIT) {
+      chatHistory.splice(0, chatHistory.length - HISTORY_LIMIT);
     }
   };
 
@@ -2173,7 +2440,28 @@ export function initCompanionAssistantBridge({
 
     const settings = state.companion?.settings || {};
     const localOnly = !settings.assistant?.llm?.enabled;
-    const rawLocalMatch = localOnly && !msg.intent ? matchLocal(rawText) : null;
+    const voice = syncDialogueVoice(settings);
+    const audioKey = cur?.url || cur?.id || cur?.title;
+    const videoToken = !localOnly && !ctx.audioOnly && cur ? observeVideo() : null;
+    const prevTurn = chatHistory.at(-1);
+    const hasThread = localOnly || (prevTurn?.videoToken === videoToken &&
+      (videoToken !== null || !prevTurn?.audioKey || prevTurn.audioKey === audioKey));
+    const cleanRaw = normalizeLocalText(rawText)
+      .replace(/^(?:oye |por favor |porfa |dime |me puedes decir |me podrias decir )+/, "")
+      .trim();
+    const socialTurn = hasThread && !msg.intent && !_pendingQuestion ? localDialogue.continuation(rawText) : null;
+    const laughingAgain = !msg.intent && !_pendingQuestion && hasThread &&
+      interaction.snapshot().signal === "humor" && /^(?:ja|je|ji){2,} otra vez$/.test(cleanRaw);
+    const continueJoke = !localOnly && (socialTurn?.localKey === "joke" || laughingAgain);
+    const videoQueryRe = /^(?:que estamos viendo|que estoy viendo|que video es este|de que va (?:este |el )?video|de que trata (?:este |el )?video|de que habla (?:este |el )?video|resumelo|resume (?:este |el )?video|en que capitulo (?:estamos|vamos)|que capitulo es(?: este)?|y el capitulo|que parte es esta)$/;
+    const explicitVideoOnlyRe = /^(?:que video es este|de que (?:va|trata|habla) (?:este |el )?video|en que capitulo (?:estamos|vamos)|que capitulo es(?: este)?|que parte es esta)$/;
+    const videoQuestion = localOnly && !msg.intent && !ctx.audioOnly && cur && !_pendingQuestion && videoQueryRe.test(cleanRaw);
+    const localVideoQueryNoVideo = localOnly && !msg.intent && (!cur || ctx.audioOnly) && !_pendingQuestion && explicitVideoOnlyRe.test(cleanRaw);
+    const localOpinionQuery = localOnly && !msg.intent && cur && !_pendingQuestion &&
+      (isConversationalTrackOpinion(rawText) || /^(?:que vibra tiene|que onda tiene|como suena|y que opinas|que opinas)$/.test(cleanRaw));
+    const rawLocalMatch = (videoQuestion || localVideoQueryNoVideo) ? {intent:"local_dialogue",args:{key:"videoSummary"},localKey:"videoSummary"}
+      : localOpinionQuery ? {intent:"local_dialogue",args:{key:"localOpinion"},localKey:"localOpinion"}
+      : localOnly && !msg.intent ? socialTurn || (laughingAgain ? matchLocal("jajaja") : matchLocal(rawText)) : null;
     const localMatch = rawLocalMatch && rawLocalMatch.localKey === "dislike" && _hasValidLastSearch() && normalizeLocalText(rawText) === "esa no"
       ? null
       : rawLocalMatch;
@@ -2186,12 +2474,12 @@ export function initCompanionAssistantBridge({
           },
           confidence: 1.0,
         }
-      : localMatch || parseAssistantCommand(rawText, ctx);
-    const followUp = !msg.intent && conversationTurn({
+      : continueJoke ? {intent:"unknown", args:{}} : localMatch || parseAssistantCommand(rawText, ctx);
+    const followUp = !msg.intent && !videoQuestion && !localVideoQueryNoVideo && !localOpinionQuery && !(localOnly && socialTurn) && !continueJoke && conversationTurn({
       text:rawText, parsed:parsedInput, pending:_pendingQuestion, last:_lastSearch, channels:ctx.channels,
     });
     const isVoice = msg.source === "voice" || msg.source === "hub_voice";
-    const chosen = followUp || localMatch || (!msg.intent && isVoice && !["media_plan","personal_dj"].includes(parsedInput.intent) && voiceTurn(
+    const chosen = continueJoke ? parsedInput : followUp || localMatch || (!msg.intent && isVoice && !["media_plan","personal_dj"].includes(parsedInput.intent) && voiceTurn(
       rawText, msg.alternatives, { ...ctx, recent:(state.history || []).slice(0,50) }, parseAssistantCommand
     )) || parsedInput;
     const localParsed = applyDjPreferences(chosen,state.companion?.settings,rawText);
@@ -2199,7 +2487,7 @@ export function initCompanionAssistantBridge({
 
     let parsed = localParsed;
     const _PRIVATE_LOCAL_KEYS = new Set(["memory","habits","pending","resume","routine"]);
-    const rawLocalKey = parsed.localKey || matchLocal(rawText)?.localKey || "";
+    const rawLocalKey = continueJoke ? (socialTurn?.localKey || "laugh") : (parsed.localKey || matchLocal(rawText)?.localKey || "");
     const privateTurn = _PRIVATE_LOCAL_KEYS.has(rawLocalKey)
       || (parsed.intent === "personal_dj" && parsed.args?.op === "summary");
     if (localOnly && (privateTurn || (parsed.intent === "play_playlist" && parsed.args?.preferFrequent))) {
@@ -2229,10 +2517,43 @@ export function initCompanionAssistantBridge({
       && !followUp && !["media_plan","personal_dj"].includes(localParsed.intent) && !localParsed.args?.structured
       && (localParsed.intent === "unknown" || Boolean(localParsed.preferLlm) || isOpinionQuery);
 
+    const interactionToken = interaction.user(rawLocalKey, msg.intent ? "" : rawText, shouldUseLlm || isConversationalLocalTurn);
     try {
-      if (localOnly && parsed.intent === "local_dialogue") {
+      if (interaction.notice() && !msg.intent) {
+        result = {ok:true, analyzedReply:interaction.notice(), pose:{mood:"idle",gesture:"none",emoji:""}};
+      } else if (localOnly && parsed.intent === "local_dialogue") {
         const key = parsed.args.key;
-        if (!parsed.localKey) {
+        if (key === "videoSummary" && localVideoQueryNoVideo) {
+          result = {ok:true, analyzedReply:"Ahora mismo no hay ningún vídeo reproduciéndose.", pose:{mood:"idle",gesture:"none",emoji:""}};
+        } else if (key === "videoSummary" && videoQuestion) {
+          const reply = localVideoSummary(cur, state.player.details || cur.details, _currentPosSecs(),
+            /(?:capitulo|parte)/.test(cleanRaw),
+            { preferDescription: /(?:resume|trata|va|habla)/.test(cleanRaw), explainGap: true });
+          result = {ok:true, analyzedReply:reply, pose:{mood:"focus",gesture:"thinking",emoji:""}};
+        } else if (key === "localOpinion" && localOpinionQuery) {
+          const meta = _currentPlaybackMeta();
+          let audioMetrics = null;
+          try {
+            audioMetrics = getMascotAudioLevels() || null;
+          } catch (_) {}
+          const audioVibe = ctx.audioOnly
+            ? classifyAudioVibe({ energy: audioMetrics?.energy, bass: audioMetrics?.bass, isPlaying: !meta.paused })
+            : null;
+          const tone = inferContentTone({
+            track: cur,
+            videoDetails: state.player.details || cur?.details || null,
+            audioOnly: ctx.audioOnly,
+            isPlaying: !meta.paused,
+            audioVibe,
+          });
+          const title = String(cur?.title || "").trim();
+          const reply = ctx.audioOnly
+            ? (title
+                ? `«${title}» tiene un aire ${tone.tone}. En modo local no analizo la letra, pero puedo poner algo parecido.`
+                : `Lo que suena tiene un aire ${tone.tone}. En modo local no analizo la letra.`)
+            : `${localVideoSummary(cur, state.player.details || cur.details, _currentPosSecs(), false, { preferDescription: true })} Sin modelo externo solo puedo darte el contexto, no opinar sobre el contenido.`;
+          result = {ok:true, analyzedReply:reply, pose:{mood:tone.mood || "focus",gesture:"nod",emoji:""}};
+        } else if (!parsed.localKey) {
           result = {ok:false, message:"Elige una de las opciones disponibles."};
         } else if (key === "later") {
           result = await saveCurrentItem(cur, "Ver más tarde");
@@ -2286,27 +2607,37 @@ export function initCompanionAssistantBridge({
           const activeProfile = normalizePresenceProfile(state.companion?.settings?.presenceProfile || "balanced");
           const visionEnabled = Boolean(state.companion?.settings?.visionEnabled);
           const captionWindow = await _fetchCaptionWindowSafe(cur, _currentPosSecs(), activeProfile);
-          const imageDataUrl = shouldAttachVisionFrame(rawText, {
+          const visual = shouldAttachVisionFrame(rawText, {
             profile: activeProfile,
             visionEnabled,
             triggerKind: "user_chat",
           })
-            ? await _captureVisualFrameDataUrl(cur)
+            ? await _captureVisualFrame(cur)
             : null;
+          if (videoToken !== null && observeVideo() !== videoToken) {
+            throw new Error("El vídeo cambió mientras leía el contexto.");
+          }
           const chatBody = {
             text: rawText,
             triggerKind: "user_chat",
-            history: isOpinionQuery ? [] : chatHistory.slice(-6),
+            history: historyForTurn(videoToken, activeProfile, audioKey, isOpinionQuery),
             context: _buildCurrentRequestContext(ctx, cur, captionWindow, rawText),
           };
-          if (imageDataUrl) {
-            chatBody.imageDataUrl = imageDataUrl;
+          if (visual?.dataUrl) {
+            chatBody.imageDataUrl = visual.dataUrl;
+            chatBody.imageSource = visual.source;
           }
           const llmRes = await api.post("/api/companion/assistant/chat", chatBody);
+          if (voice !== syncDialogueVoice(state.companion?.settings)) {
+            throw new Error("La configuración de la asistente cambió durante la respuesta.");
+          }
+          if (videoToken !== null && observeVideo() !== videoToken && !llmRes?.action) {
+            throw new Error("La reproducción cambió antes de recibir la respuesta.");
+          }
           if (Array.isArray(llmRes?.memoryNotes) && state.companion?.settings) {
             state.companion.settings.memoryNotes = llmRes.memoryNotes;
           }
-          const isUnwantedSearch = isOpinionQuery && ["search_music", "search_video", "track_radio"].includes(String(llmRes?.action || ""));
+          const ignoreAction = continueJoke || (isOpinionQuery && ["search_music", "search_video", "track_radio"].includes(String(llmRes?.action || "")));
           const wantsLocalFreqFallback = localParsed.intent === "play_playlist"
             && Boolean(localParsed.args?.preferFrequent)
             && _getAllPlayablePlaylists().length > 0
@@ -2315,7 +2646,7 @@ export function initCompanionAssistantBridge({
             llmOverride = null;
             parsed = localParsed;
             result = await executeAssistantIntent(localParsed, rawText);
-          } else if (llmRes?.action && !isUnwantedSearch) {
+          } else if (llmRes?.action && !ignoreAction) {
             llmOverride = llmRes;
             parsed = { intent: String(llmRes.action), args: llmRes.args || {}, confidence: 0.85, fromModel:true };
             if (parsed.intent === "search_video" && localParsed.intent === "search_video") {
@@ -2330,7 +2661,7 @@ export function initCompanionAssistantBridge({
             parsed = localParsed;
             result = await executeAssistantIntent(localParsed, rawText);
           } else {
-            llmOverride = isUnwantedSearch ? { ...llmRes, action: null } : (llmRes || null);
+            llmOverride = ignoreAction ? { ...llmRes, action: null } : (llmRes || null);
             result = { ok: true };
           }
         } catch (llmErr) {
@@ -2365,11 +2696,13 @@ export function initCompanionAssistantBridge({
     let formatted;
     let chips = [];
     try {
+      const localVoiceCfg = localOnly ? localVoice(settings) : null;
+      const suppressEmoji = Boolean(localOnly && (settings.dj?.mode === "silent" || localVoiceCfg?.noEmoji || localVoiceCfg?.style === "reserved"));
       formatted = result?.analyzedReply
         ? {
             reply: String(result.analyzedReply),
             mood: String(result.pose?.mood || llmOverride?.mood || (result.track || result.presentCards ? "hype" : "confused")),
-            emoji: String(result.pose ? (result.pose.gesture === "wink" ? "😉" : "✨") : llmOverride?.emoji || (result.track || result.presentCards ? "📺" : "🤔")),
+            emoji: suppressEmoji ? "" : String(result.pose?.emoji !== undefined ? result.pose.emoji : (result.pose ? (result.pose.gesture === "wink" ? "😉" : "✨") : llmOverride?.emoji || (result.track || result.presentCards ? "📺" : "🤔"))),
           }
         : ((parsed.intent === "search_video" || result?.presentCards || result?.noRelevantResults)
             ? formatDjReply(parsed, result, nextCtx)
@@ -2384,8 +2717,13 @@ export function initCompanionAssistantBridge({
         formatted = localDialogue.respond(parsed, result, nextCtx, settings, facts, formatted);
         chips = localDialogue.chips({...nextCtx,showHabits:privateTurn}, facts, formatted.suggestions);
       } else chips = buildContextualChips(nextCtx);
-      if (result.ok && !localOnly) {
-        pushChatHistory(rawText, formatted.reply);
+      if (result.ok && !localOnly && voice === syncDialogueVoice(state.companion?.settings)) {
+        if (videoToken !== null && llmOverride && !llmOverride.action && observeVideo() === videoToken) {
+          videoMemory.comment(videoToken, formatted.reply);
+        }
+        const key = llmOverride && !llmOverride.action ? (socialTurn || matchLocal(rawText))?.localKey : "";
+        localDialogue.remember(key, formatted.reply);
+        pushChatHistory(rawText, formatted.reply, videoToken, audioKey);
       }
     } catch (fmtErr) {
       console.error("[companion-assistant] reply formatting failed:", fmtErr);
@@ -2421,7 +2759,8 @@ export function initCompanionAssistantBridge({
       gesture: result.pose?.gesture || llmOverride?.gesture || formatted.gesture,
       expression: result.pose?.expression || llmOverride?.expression || null,
       complexEmotion: result.pose?.complexEmotion || llmOverride?.complexEmotion || formatted.complexEmotion || null,
-      intensity: llmOverride?.emotionIntensity ?? formatted.emotionIntensity,
+      intensity: llmOverride?.emotionIntensity ?? formatted.emotionIntensity ??
+        (settings.presenceProfile !== "eco" ? interaction.intensity(llmOverride?.complexEmotion) : undefined),
       emoji: formatted.emoji,
       caption: formatted.reply,
       action: parsed?.intent || null,
@@ -2429,6 +2768,9 @@ export function initCompanionAssistantBridge({
       llmAudit: llmOverride?.audit || null,
     }, { voiceActive: wantSpeak });
     _moodTracker.recordAssistantTurn({ mood: directive.mood, text: formatted.reply, spontaneous: false });
+    interaction.reacted(interactionToken, llmOverride?.complexEmotion || formatted.complexEmotion || directive.mood,
+      Boolean(result.ok && personalAllowed(settings) &&
+        (localOnly ? isConversationalLocalTurn : llmOverride && !llmOverride.action)));
     const replyGesture = directive.gesture && directive.gesture !== "none"
       ? String(directive.gesture)
       : "";
@@ -2499,13 +2841,20 @@ export function initCompanionAssistantBridge({
   };
 
   if (!_watchAlongTimer && typeof setInterval === "function") {
+    let lastSampleToken, lastSampleAt;
     let watchedKey = "";
     let watchedSecs = 0;
     let introSent = false;
     let lastMilestoneSecs = 0;
     let lastChapterTitle = "";
     _watchAlongTimer = setInterval(() => {
-      if (state.player?.audioOnly || !allowsComment(state.companion?.settings,"spontaneous_video_intro",true)) return;
+      if (interaction.ready()) {
+        syncDialogueVoice(state.companion?.settings);
+        triggerSpontaneousCompanionEvent("personal");
+      }
+      const token = observeVideo();
+      if (state.player?.audioOnly) return;
+      const canSpontaneousVideo = allowsComment(state.companion?.settings,"spontaneous_video_intro",true);
       const cur = state.player?.current || null;
       if (!cur) {
         watchedKey = "";
@@ -2534,6 +2883,19 @@ export function initCompanionAssistantBridge({
       const cfg = getPresenceProfileConfig(state.companion?.settings?.presenceProfile || "balanced");
       if (!cfg.watchAlongEnabled) return;
       const visionEnabled = Boolean(state.companion?.settings?.assistant?.llm?.enabled && state.companion.settings.visionEnabled);
+
+      // Reuse cached captions locally between turns. No extra LLM requests.
+      const at = meta.currentTime;
+      if (state.companion?.settings?.assistant?.llm?.enabled && Number.isFinite(at) && at >= 15 &&
+          (lastSampleToken !== token || at - lastSampleAt >= 35)) {
+        lastSampleToken = token;
+        lastSampleAt = at;
+        void _fetchCaptionWindowSafe(cur, at, cfg.id).then(text => {
+          if (observeVideo() === token) videoMemory.capture(token, at, text);
+        });
+      }
+
+      if (!canSpontaneousVideo) return;
 
       if (!introSent && cfg.watchIntroSecs > 0 && watchedSecs >= cfg.watchIntroSecs) {
         introSent = true;
@@ -2578,6 +2940,15 @@ export function initCompanionAssistantBridge({
         }
       }
     }, 5000);
+
+    // Keep the five-second watch/comment clock independent of visual sampling.
+    let lastProbe = -Infinity;
+    setInterval(() => {
+      if (!state.companion?.settings?.sceneReactionsEnabled || !state.player?.current ||
+          !sceneEnabled() || (state.player.libmpvActive && Date.now() - lastProbe < 1900)) return;
+      lastProbe = Date.now();
+      void reactToScene(observeVideo(), _currentPosSecs());
+    }, 1000);
   }
 
   _dispatchCmdFn = handleAssistantMessage;
@@ -2587,7 +2958,10 @@ export function initCompanionAssistantBridge({
       const d = ev?.detail || {};
       if (!d.eventType) return;
       const mapped = d.eventType === "track" ? "track_change" : d.eventType;
-      if (mapped === "track_change") refreshLocalChips();
+      if (mapped === "track_change") {
+        observeVideo();
+        refreshLocalChips();
+      }
       triggerSpontaneousCompanionEvent(mapped, d);
     });
   }

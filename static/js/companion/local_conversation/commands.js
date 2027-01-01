@@ -23,7 +23,7 @@ const commands = {
   similar: "más como esta|pon algo parecido|mix de esta canción|radio de esta canción|otra del mismo estilo|algo similar",
   favorites: "mis favoritos|pon mis favoritos|pon mis favoritas|reproduce favoritos|pon mi lista de favoritos",
   queue: "qué sigue|qué viene después|ver cola|qué hay en la cola|cuál es la siguiente",
-  info: "qué suena|qué estoy escuchando|qué estoy viendo|quién canta|qué canción es|qué está sonando|información de la pista",
+  info: "qué suena|qué estoy escuchando|qué estoy viendo|quién canta|qué canción es|qué está sonando|información de la pista|quién lo subió|quién subió esto|quién subió este vídeo|de qué canal es|de quién es este vídeo",
   resume: "continúa el vídeo pendiente|retoma el vídeo pendiente|sigue donde lo dejamos|volvamos a lo de antes|reanuda el vídeo pendiente",
   routine: "pon mi lista habitual|pon mi playlist habitual|pon la lista de siempre|mi lista de siempre|pon una de mis playlists|ponme una de mis playlists|pon una playlist que suelo escuchar|pon una de las playlists que más escucho|recomiéndame una playlist|pon uno de mis mixes|pon un mix que suelo escuchar|recomiéndame un mix|pon una de mis listas|ponme uno de mis mixes|ponme una playlist habitual",
   advance: "adelanta diez segundos|avanza diez segundos|adelanta 10 segundos|avanza 10 segundos",
@@ -58,9 +58,9 @@ Object.assign(prompts, { next:"Siguiente pista", favorite:"Guárdala en favorito
   blush:"Sonrójate", joke:"Cuéntame un chiste", dance:"Baila", faces:"¿Qué emociones tienes?", help:"Ayuda" });
 export function matchLocal(text) {
   const norm = normalize(text);
-  const bare = norm.replace(/^(?:oye |por favor |porfa |puedes |podrias |me puedes |me podrias )/,"")
-    .replace(/ (?:por favor|porfa|gracias)$/,"");
-  const key = aliases.get(norm) || aliases.get(bare);
+  const direct = norm.replace(/^(?:oye |por favor |porfa |puedes |podrias |me puedes |me podrias )/,"");
+  const bare = direct.replace(/ (?:por favor|porfa|gracias)$/,"");
+  const key = aliases.get(norm) || aliases.get(direct) || aliases.get(bare);
   if (!key) return null;
   const [intent, args] = social[key] || ["resume","routine","later","channel"].includes(key)
     ? ["local_dialogue", {key}] : actions[key] || ["playback_control", {action:key}];

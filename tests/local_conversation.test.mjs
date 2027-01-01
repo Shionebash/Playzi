@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { social } from "../static/js/companion/local_conversation/social.js";
 import { responses, followUps } from "../static/js/companion/local_conversation/responses.js";
 import { matchLocal, prompts, localChips } from "../static/js/companion/local_conversation/commands.js";
-import { createLocalDialogue, localFacts, groupFor } from "../static/js/companion/local_conversation/engine.js";
+import { createLocalDialogue, localFacts, localVoice, groupFor } from "../static/js/companion/local_conversation/engine.js";
 import { CANONICAL_COMPLEX_EMOTIONS, CANONICAL_GESTURES } from "../static/js/companion/bridge/contract.js";
 
 const ctx = {hourOfDay:10, audioOnly:true, hasCurrentTrack:true, track:{title:"Track",channel:"Band"},playlists:[{name:"Favoritos"}]};
@@ -153,4 +153,120 @@ test("routine aliases and localFacts expose topPlaylists from habits", () => {
   assert.equal(f.routine, "Supermix");
   assert.deepEqual(f.topPlaylists, ["Supermix", "Noche Chill"]);
   assert.match(f.habits, /Playlists o mixes frecuentes: Supermix, Noche Chill/);
+});
+test("social continuations expire, respect a topic change and avoid stacked questions", () => {
+  const bot = createLocalDialogue(() => 0);
+  const send = text => bot.respond(bot.continuation(text) || matchLocal(text), {ok:true}, ctx, {}, {}, {});
+  for (let i=0; i<6; i++) {
+    assert.ok((send("¿Cómo estás?").reply.match(/¿/g) || []).length <= 1);
+    assert.equal(bot.continuation("regular").localKey, "dayMixed");
+    send("regular");
+    assert.equal(bot.continuation("no sé").localKey, "noPressure");
+    send("no sé");
+  }
+  const jokes = new Set([send("cuéntame un chiste").reply]);
+  send("jajaja");
+  assert.equal(bot.continuation("otra").localKey, "joke");
+  assert.equal(bot.continuation("otra canción"), null);
+  for (let i=1; i<social.joke[2].length; i++) jokes.add(send("otro").reply);
+  assert.equal(jokes.size, social.joke[2].length);
+  assert.equal(bot.continuation("otro", Date.now()+121000), null);
+  send("gracias");
+  assert.equal(bot.continuation("otra"),null);
+  send("cuéntame un chiste");
+  bot.reset();
+  assert.equal(bot.continuation("otro"),null);
+});
+test("local timer needs a specific offer and yes only confirms it once",()=>{
+  const bot=createLocalDialogue(()=>0);
+  const send=text=>bot.respond(bot.continuation(text)||matchLocal(text),{ok:true,minutes:30},ctx,{}, {},{});
+  assert.equal(bot.continuation("sí"),null);
+  assert.match(send("tengo sueño").reply,/media hora/);
+  assert.equal(bot.continuation("sí").args.minutes,30);
+  send("sí");
+  assert.equal(bot.continuation("sí"),null);
+  send("bien gracias");
+  assert.equal(bot.continuation("¿Y tú?").localKey,"myDay");
+  assert.equal(bot.continuation("sí"),null);
+});
+test("personalidad local, conversación afectiva y límites sin modelo",()=>{
+  const bot=createLocalDialogue(()=>0);
+  const settings={assistant:{llm:{enabled:false,systemPrompt:"se cariñosa y amable"}}};
+  const send=text=>{
+    const turn=bot.continuation(text)||matchLocal(text);
+    assert.ok(turn,text);
+    return bot.respond(turn,{ok:true},ctx,settings,{},{});
+  };
+  const lines=["hola","cómo estás","regular","hoy me siento triste","necesito un abrazo","gracias por escucharme",
+    "te quiero mucho","yo también","me hiciste reír","cuéntame un chiste","jajaja","otro","tengo sueño","no gracias","hasta mañana"].map(send);
+  assert.match(lines[0].reply,/alegría/);
+  assert.match(lines[3].reply,/contigo/);
+  assert.match(lines[4].reply,/abrazo/);
+  assert.notEqual(lines[9].reply,lines[11].reply);
+  assert.ok(lines.every(x=>!x.reply.includes("comando")));
+  assert.equal(matchLocal("pon la canción necesito un abrazo"),null);
+  assert.equal(matchLocal("no quiero un abrazo"),null);
+  settings.assistant.llm.systemPrompt="formal, sin emojis";
+  assert.equal(send("hola").emoji,"");
+  assert.equal(send("te quiero mucho").complexEmotion,null);
+  settings.assistant.llm.systemPrompt="No seas cariñosa";
+  assert.doesNotMatch(send("hola").reply,/alegría|qué gusto/i);
+});
+
+test("localVoice handles mixed clauses, continuations across variants and reserved coverage", () => {
+  const voiceOf = (systemPrompt) => localVoice({ assistant: { llm: { systemPrompt } } }).style;
+  assert.equal(voiceOf("Sé cariñosa y amable, no seas formal"), "warm");
+  assert.equal(voiceOf("No seas fría ni formal, sé dulce"), "warm");
+  assert.equal(voiceOf("No seas formal"), "neutral");
+  assert.equal(voiceOf("Sé formal, nada de ser cariñosa"), "reserved");
+
+  // All 3 wellbeing variants ask about the user and arm day continuation.
+  const bot = createLocalDialogue(() => 0);
+  const send = (text, s = {}) => {
+    const turn = bot.continuation(text) || matchLocal(text);
+    assert.ok(turn, text);
+    return bot.respond(turn, { ok: true, minutes: 30 }, ctx, s, {}, {});
+  };
+  for (let i = 0; i < social.wellbeing[2].length; i++) {
+    const res = send("¿Cómo estás?");
+    assert.ok((res.reply.match(/¿/g) || []).length === 1, res.reply);
+    assert.equal(bot.continuation("bien")?.localKey, "dayGood");
+  }
+
+  // sleepy[1] mentions temporizador and arms 30-minute confirmation.
+  const bot2 = createLocalDialogue(() => 0.4);
+  const s2 = bot2.respond(matchLocal("tengo sueño"), { ok: true }, ctx, {}, {}, {});
+  assert.match(s2.reply, /temporizador/i);
+  assert.equal(bot2.continuation("sí")?.args?.minutes, 30);
+
+  // work[0] offers a 30-minute session and handles yes/no.
+  const bot3 = createLocalDialogue(() => 0);
+  const w = bot3.respond(matchLocal("voy a estudiar"), { ok: true }, ctx, {}, {}, {});
+  assert.match(w.reply, /30 minutos/);
+  assert.equal(bot3.continuation("sí")?.args?.minutes, 30);
+  assert.equal(bot3.continuation("no")?.localKey, "noPressure");
+
+  // warmReplies.sad[0] is not a question, so it must not arm offer.
+  const warmCfg = { assistant: { llm: { systemPrompt: "sé cariñosa" } } };
+  const bot4 = createLocalDialogue(() => 0);
+  const sadReply = bot4.respond(matchLocal("estoy triste"), { ok: true }, ctx, warmCfg, {}, {});
+  assert.equal(sadReply.reply.includes("?"), false);
+  assert.equal(bot4.continuation("no"), null);
+
+  // "jaja otra vez" matches laugh and preserves joke topic.
+  const bot5 = createLocalDialogue(() => 0);
+  bot5.respond(matchLocal("cuéntame un chiste"), { ok: true }, ctx, {}, {}, {});
+  const laugh = matchLocal("jaja otra vez");
+  assert.equal(laugh?.localKey, "laugh");
+  bot5.respond(laugh, { ok: true }, ctx, {}, {}, {});
+  assert.equal(bot5.continuation("otra")?.localKey, "joke");
+
+  // reservedReplies covers bye, laugh, myDay and unknown cleanly without exclamation spam.
+  const resCfg = { assistant: { llm: { systemPrompt: "formal y reservada" } } };
+  const bot6 = createLocalDialogue(() => 0);
+  for (const key of ["bye", "laugh", "myDay", "unknown"]) {
+    const out = bot6.render(key, { settings: resCfg, ctx });
+    assert.doesNotMatch(out.reply, /!/, key);
+    assert.equal(out.emoji, "", key);
+  }
 });

@@ -811,9 +811,10 @@ test("extractVideoQuerySlots, topic-gated video ranking, and card presentation",
   assert.match(s3.cleanQuery.toLowerCase(), /nikke/);
   assert.doesNotMatch(s3.cleanQuery.toLowerCase(), /youtuber|haya|subido|juego/);
 
-  const futureYear = extractVideoQuerySlots("no hay resumen de lo que viene a nikke en ano nuevo 2027", followed);
+  const nextYear = new Date().getFullYear() + 1;
+  const futureYear = extractVideoQuerySlots(`no hay resumen de lo que viene a nikke en ano nuevo ${nextYear}`, followed);
   assert.match(futureYear.cleanQuery.toLowerCase(), /nikke/);
-  assert.doesNotMatch(futureYear.coreQuery, /2027/);
+  assert.ok(!futureYear.coreQuery.includes(String(nextYear)));
 
   // Off-topic fresh spam ("Nike", "XRP", "Outer Wilds") must rank below genuine Nikke video from 5 days ago
   const ranked = rankSearchCandidates(

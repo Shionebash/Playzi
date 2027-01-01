@@ -552,6 +552,25 @@ mod subscription_tests {
         assert_eq!(cues[0].text, "Hola & bienvenidos");
         assert_eq!(cues[1].text, "Momento principal del video");
 
+        let past = [
+            CaptionCue { start_secs: 0., end_secs: 1., text: "inicio".into() },
+            CaptionCue { start_secs: 2., end_secs: 4., text: "ahora".into() },
+            CaptionCue { start_secs: 5., end_secs: 7., text: "futuro".into() },
+        ];
+        assert_eq!(recent_caption_window(&past, 6., 45., 5), "ahora");
+        assert_eq!(recent_caption_window(&past, 4., 45., 600), "inicio ahora");
+        assert_eq!(recent_caption_window(&[], 4., 45., 600), "");
+        assert_eq!(recent_caption_window(&past, 4., 45., 0), "");
+        assert_eq!(recent_caption_window(&past, f64::NAN, 45., 600), "");
+        assert_eq!(recent_caption_window(&past, 100., 10., 600), "");
+        let utf8_long = [CaptionCue { start_secs: 0., end_secs: 2., text: "áéíóúñ mundo".into() }];
+        assert_eq!(recent_caption_window(&utf8_long, 3., 45., 5), "mundo");
+        let rolling = [
+            CaptionCue { start_secs: 0., end_secs: 2., text: "Hola mundo".into() },
+            CaptionCue { start_secs: 2., end_secs: 4., text: "Hola mundo bonito".into() },
+            CaptionCue { start_secs: 4., end_secs: 6., text: "bonito".into() },
+        ];
+        assert_eq!(recent_caption_window(&rolling, 6., 45., 600), "Hola mundo bonito");
         let window = slice_caption_window(&cues, 55.0, 45.0, 600);
         assert!(window.contains("Hola & bienvenidos"));
         assert!(window.contains("Momento principal del video"));

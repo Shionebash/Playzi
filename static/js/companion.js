@@ -336,6 +336,7 @@ function _hideSpeechPopup() {
   _clearSpeechTimer();
   _speechVisible = false;
   _mouthBubble?.hide?.();
+  if (speechText) speechText.textContent = "";
   if (!speechPopup) return;
   speechPopup.classList?.remove?.("is-visible");
   speechPopup.classList?.remove?.("is-speaking");
@@ -475,7 +476,9 @@ function _renderAssistantChips(chips) {
 
 const avatarDirectives = floatingDirectives((directiveId, result) => {
   _send({type:"companion-rig-execution", directiveId, result});
-});
+}, Date.now, () => _state.assistantState === "idle" && !_state.reducedMotion &&
+  !document.body?.classList?.contains("no-animations") &&
+  !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
 let _speakCadenceTimer = null;
 
 function _clearSpeakCadenceTimer() {
@@ -991,7 +994,9 @@ function _renderOverlay() {
   const trackArtist = _state.track?.channel || "";
   let main, sub;
 
-  if (m.reactionEmoji) {
+  const duplicate = _speechVisible && !speechPopup?.hidden &&
+    m.caption && m.caption.trim() === speechText?.textContent?.trim();
+  if (m.reactionEmoji && !duplicate) {
     main = `${m.reactionEmoji} ${m.caption || ""}`.trim();
     sub = trackTitle || m.badge || "";
   } else if (m.hasSyncedLyric && m.lyricText) {
@@ -1002,7 +1007,7 @@ function _renderOverlay() {
     sub = trackArtist || m.badge || "";
   } else {
     main = "Playzi Compañera";
-    sub = m.caption || "Esperando música...";
+    sub = duplicate ? "" : m.caption || "Esperando música...";
   }
   // Audio levels arrive every 66 ms, much more often than the text changes.
   // The 66 ms audio update must not restart the 70 ms lyric transition.

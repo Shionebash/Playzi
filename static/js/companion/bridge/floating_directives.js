@@ -1,7 +1,7 @@
 import { normalizeComplexEmotion, normalizeGesture } from "./contract.js";
 
 // State sync and assistant replies carry the same directive through two paths.
-export function floatingDirectives(report, now = Date.now) {
+export function floatingDirectives(report, now = Date.now, canReactSilently = () => true) {
   let readyRig = null;
   let pending = null;
   const handled = new Set();
@@ -10,8 +10,9 @@ export function floatingDirectives(report, now = Date.now) {
     if (!readyRig || !pending) return;
     const dir = pending;
     pending = null;
+    if (dir.silent && (!canReactSilently() || now() - dir.ts > 1500)) return;
     if (now() - dir.ts > 10000 || (dir.gesture === "none" && !dir.expression && !dir.complexEmotion)) return;
-    const opts = {};
+    const opts = dir.silent ? {silent:true} : {};
     if (dir.expression) opts.expression = dir.expression;
     if (dir.complexEmotion) {
       opts.complexEmotion = dir.complexEmotion;
@@ -40,7 +41,9 @@ export function floatingDirectives(report, now = Date.now) {
       const rawIntensity = (intensityInput === null || intensityInput === undefined || intensityInput === "")
         ? NaN
         : Number(intensityInput);
+      if (input.silent && pending && !pending.silent && now() - pending.ts <= 10000) return;
       pending = {
+        silent: Boolean(input.silent),
         id,
         ts: Number.isFinite(input.ts) ? input.ts : now(),
         gesture: normalizeGesture(input.gesture, "none"),

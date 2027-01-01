@@ -326,6 +326,8 @@ pub struct CompanionSettings {
     #[serde(default)]
     pub vision_enabled: bool,
     #[serde(default)]
+    pub scene_reactions_enabled: bool,
+    #[serde(default)]
     pub dj_voice_enabled: bool,
     pub dj: DjPreferences,
     #[serde(default)]
@@ -352,6 +354,7 @@ impl Default for CompanionSettings {
             memory_enabled: true,
             memory_notes: Vec::new(),
             vision_enabled: false,
+            scene_reactions_enabled: false,
             dj_voice_enabled: false,
             dj: DjPreferences::default().normalized(),
             assistant: crate::assistant::AssistantSettings::default(),

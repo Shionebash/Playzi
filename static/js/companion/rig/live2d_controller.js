@@ -1,4 +1,4 @@
-import { getDefaultMascotAudioLevels, getMascotAccessibility } from "./mascot_rig.js";
+import { getDefaultMascotAudioLevels, getMascotAccessibility, avatarFrameInterval, nextAvatarFrame, AVATAR_FRAME_TOLERANCE_MS } from "./mascot_rig.js";
 import { MascotEmotionEngine, stepSpring } from "./mascot_emotion.js";
 import { createAdditivePerformanceRunner } from "./additive_performance.js";
 import { evaluateLayerEnvelope, fadeOutLayer, resolveComplexEmotionRecipe } from "./complex_emotions.js";
@@ -561,6 +561,8 @@ export class Live2DCompanionController {
     this._lastIdleMotionAt = 0;
     this._exprRestoreAt = 0;
     this._activeToggles = new Map();
+    this._actingSide = 1;
+    this._actingStrength = 1;
     this._activeLayeredExprs = [];
     this._additivePerf = createAdditivePerformanceRunner();
     this._exprRotation = new Map();
@@ -758,7 +760,38 @@ export class Live2DCompanionController {
     return Array.from(this._activeToggles.keys());
   }
 
-  togglePersistentExpression(name, enabled = null) {
+  _pinKey() {
+    return "playzi.live2d.pins.v1:" + JSON.stringify([this.packId, this.modelFile]);
+  }
+
+  _restorePins() {
+    let names;
+    try { names = JSON.parse(localStorage.getItem(this._pinKey()) || "[]"); }
+    catch { return; }
+    if (!Array.isArray(names)) return;
+    this._activeToggles.clear();
+    for (const name of names) {
+      if (typeof name === "string") this.togglePersistentExpression(name, true, false);
+    }
+    if (this._capabilityProfile) this._capabilityProfile.activeToggles = this.getActiveToggles();
+  }
+
+  _savePins() {
+    const key = this._pinKey();
+    const names = this.getActiveToggles();
+    if (this._capabilityProfile) this._capabilityProfile.activeToggles = names;
+    try {
+      if (names.length) localStorage.setItem(key, JSON.stringify(names));
+      else localStorage.removeItem(key);
+    } catch { return false; }
+    // Storage events reach other WebViews, but not sibling rigs in this one.
+    if (typeof window !== "undefined" && window.dispatchEvent) {
+      window.dispatchEvent(new CustomEvent("playzi-pins", {detail: {key, source: this}}));
+    }
+    return true;
+  }
+
+  togglePersistentExpression(name, enabled = null, save = true) {
     const query = String(name || "").trim();
     if (!query) return { active: false, activeToggles: this.getActiveToggles() };
     const catalog = Array.isArray(this._animations?.expressionCatalog)
@@ -775,7 +808,7 @@ export class Live2DCompanionController {
     const shouldEnable = enabled === null ? !alreadyActive : Boolean(enabled);
     if (!shouldEnable) {
       this._activeToggles.delete(entry.name);
-      return { active: false, matched: entry.name, label: entry.label, activeToggles: this.getActiveToggles() };
+      return { active: false, matched: entry.name, label: entry.label, saved: save && this._savePins(), activeToggles: this.getActiveToggles() };
     }
     // Mutual exclusion for poses and props so arms/weapons never overlap.
     if (entry.category === "pose" || entry.category === "prop") {
@@ -791,12 +824,12 @@ export class Live2DCompanionController {
       label: entry.label,
       params: entry.params,
     });
-    return { active: true, matched: entry.name, label: entry.label, activeToggles: this.getActiveToggles() };
+    return { active: true, matched: entry.name, label: entry.label, saved: save && this._savePins(), activeToggles: this.getActiveToggles() };
   }
 
   clearPersistentToggles() {
     this._activeToggles.clear();
-    return { activeToggles: [] };
+    return { saved: this._savePins(), activeToggles: [] };
   }
 
   _catalogModelAnimations() {
@@ -845,7 +878,7 @@ export class Live2DCompanionController {
     if (!pool.length && bucket !== "idle") {
       pool = m.allInteractive || [];
     }
-    if (!pool.length) return null;
+    if (!pool.length || (bucket !== "idle" && pool.every(group => m.idle?.includes(group)))) return null;
     try {
       const group = pool[Math.floor(Math.random() * pool.length)];
       Promise.resolve(model.motion(group, undefined, priority)).catch(() => {});
@@ -929,8 +962,12 @@ export class Live2DCompanionController {
   }
 
   triggerReaction(durationSecs = 2.0, kind = "tap", options = null) {
+    if (options?.silent && (this._reactionLeft > 0 || getMascotAccessibility().reducedMotion)) return null;
     const cleanKind = normalizeGesture(kind, "tap");
-    const requestedExpr = typeof options?.expression === "string" ? options.expression.trim() : "";
+    let requestedExpr = typeof options?.expression === "string" ? options.expression.trim() : "";
+    if (options?.silent && requestedExpr && !this._animations?.expressionCatalog?.some(
+      entry => entry.usagePolicy === "auto" && String(entry.name || "").toLowerCase() === requestedExpr.toLowerCase()
+    )) requestedExpr = "";
     const complexEmotion = normalizeComplexEmotion(options?.complexEmotion);
     const rawIntensity = Number(options?.intensity);
     const intensity = Number.isFinite(rawIntensity) ? Math.max(0.3, Math.min(1.0, rawIntensity)) : 0.85;
@@ -948,6 +985,9 @@ export class Live2DCompanionController {
     this._reactionDuration = Math.max(0.4, Number(durationSecs) || (complexEmotion ? 3.2 : 2.0));
     this._reactionLeft = this._reactionDuration;
     this._reactionKind = cleanKind;
+    this._reactionEmotion = complexEmotion;
+    this._actingSide *= -1;
+    this._actingStrength = 0.5 + intensity * 0.5;
     const model = this._model;
     if (!model) {
       return {
@@ -993,7 +1033,7 @@ export class Live2DCompanionController {
         proceduralUsed: Boolean(cleanKind !== "none" || complexEmotion),
       };
     }
-    const matchedMotion = cleanKind !== "none" ? this._playModelMotion(cleanKind, 3) : null;
+    const matchedMotion = cleanKind !== "none" && this._animations.motions.allInteractive?.length ? this._playModelMotion(cleanKind, 3) : null;
     if (complexEmotion) {
       const recipe = resolveComplexEmotionRecipe(
         complexEmotion,
@@ -1211,7 +1251,8 @@ export class Live2DCompanionController {
       autoDensity: false,
       backgroundAlpha: 0,
       transparent: true,
-      antialias: perfProfile !== "lite",
+      // Textured Cubism meshes already have alpha edges. Avoid MSAA at high frame rates.
+      antialias: perfProfile === "quality" || (perfProfile !== "lite" && getMascotAccessibility().maxFps !== 60),
       autoStart: false,
       preserveDrawingBuffer: false,
     });
@@ -1241,6 +1282,13 @@ export class Live2DCompanionController {
     model.internalModel?.on?.("beforeModelUpdate", this._beforeUpdateBound);
     this._app.stage.addChild(model);
     this._catalogModelAnimations();
+    this._restorePins();
+    window.addEventListener("storage", event => {
+      if (event.key === this._pinKey() || event.key === null) this._restorePins();
+    }, {signal});
+    window.addEventListener("playzi-pins", ({detail}) => {
+      if (detail?.source !== this && detail?.key === this._pinKey()) this._restorePins();
+    }, {signal});
     this._bindView();
     this._fitModel();
     if (this._animations.motions.idle?.length && !getMascotAccessibility().reducedMotion) {
@@ -1568,7 +1616,7 @@ export class Live2DCompanionController {
         poseMouthForm = -reactBoost * 0.28;
         break;
       case "surprised": {
-        const pop = Math.sin(Math.min(1, progress * 2.5) * Math.PI * 0.5) * (1 - progress * 0.55);
+        const pop = Math.sin(Math.PI * Math.sqrt(progress));
         poseHeadY = pop * 12;
         poseBodyY = pop * 4.5;
         poseEyeOpenBoost = pop * 0.22;
@@ -1591,6 +1639,98 @@ export class Live2DCompanionController {
         break;
       default:
         break;
+    }
+
+    // Let the torso follow the gaze with a slower spring than the head.
+    // The envelope returns to zero even when the pack only has idle motion.
+    let turn = 0, lean = 0;
+    const act = reduced ? 0 : reactBoost * this._actingStrength;
+    const beat = Math.sin(progress * Math.PI * 2);
+    if (act > 0) {
+      switch (this._reactionEmotion || gesture) {
+        case "scared":
+          poseBodyY -= act * (6 + 3 * beat);
+          turn = -act * 5;
+          poseEyeX += act * 0.24;
+          poseMouthForm -= act * 0.55;
+          poseEyeSmile -= act;
+          break;
+        case "starstruck":
+          poseBodyY += act * 5;
+          lean = act * 4;
+          poseMouthForm += act * 0.95;
+          poseEyeSmile += act * 0.65;
+          poseCheek += act * 0.55;
+          break;
+        case "melancholic":
+          poseBodyY -= act * 5;
+          poseHeadY -= act * 6;
+          poseEyeY -= act * 0.42;
+          poseMouthForm -= act * 0.55;
+          poseEyeCloseL = poseEyeCloseR = act * 0.28;
+          break;
+        case "nervous_hype":
+          turn = act * beat * 6;
+          poseEyeX += act * beat * 0.45;
+          poseBrowL += act * 0.42;
+          break;
+        case "thinking":
+          lean = act * 4;
+          turn = act * -3;
+          poseBrowL += act * 0.45;
+          poseBrowR -= act * 0.2;
+          break;
+        case "nod":
+          turn = act * 3.5 * this._actingSide;
+          lean = act * beat * 3;
+          poseEyeCloseL = poseEyeCloseR = act * 0.2;
+          break;
+        case "shy":
+          turn = act * -6;
+          lean = act * 4;
+          poseBodyY -= act * 4;
+          break;
+        case "wink":
+        case "hype":
+          turn = act * beat * 6;
+          lean = act * this._actingSide * 4;
+          break;
+      }
+    }
+
+    const style = behavior?.playbackStyle;
+    const music = style === "music" || style === "soft";
+    const acting = playing && !reduced && assistantState === "idle" && !ein.reactionActive && !this._additivePerf.isActive();
+    // Follow sudden changes, so sustained loudness doesn't hold a startled pose.
+    const accent = Math.min(1, Math.max(0, (rawBass - this._smoothBass) * 4, (rawEnergy - this._smoothEnergy) * 5));
+    const drive = music && acting ? (style === "soft" ? 0.2 : Math.min(1, this._smoothEnergy * 1.4)) : 0;
+    if (acting && music) {
+      const relaxed = 1 - drive;
+      poseHeadY = (Math.sin(this._phase * 2) * 4 - accent * 10) * drive;
+      poseBodyY = -accent * 6 * drive;
+      poseHeadZ = relaxed * Math.sin(this._phase * 0.36) * 5;
+      poseEyeOpenBoost = -relaxed * (0.2 + 0.16 * Math.sin(this._phase * 0.65));
+      poseMouthForm = 0.15 + drive * 0.28;
+      poseBrowL = poseBrowR = accent * 0.5;
+    } else if (acting && style === "suspense") {
+      poseHeadY = -4 + accent * 14;
+      poseBodyY = -2 - accent * 6;
+      poseEyeX = pointerActive ? 0 : Math.sin(this._phase * 0.65) * 0.35;
+      poseEyeOpenBoost = 0.18;
+      poseBrowL = poseBrowR = 0.38 + accent * 0.5;
+      poseMouthForm = -emo.smile - 0.32;
+      poseMouthOpen = accent * 0.5;
+      poseEyeSmile = -1;
+    } else if (acting) {
+      const nod = Math.pow(Math.max(0, Math.sin(this._phase * 0.32)), 16);
+      poseHeadY = -nod * 7;
+      poseBrowL = nod * 0.4;
+      if (style === "serious") {
+        poseMouthForm = -emo.smile;
+        poseEyeSmile = -1;
+      } else {
+        poseHeadZ = Math.sin(this._phase * 0.42) * 5;
+      }
     }
 
     this._breathPhase += dt * emo.breathRate;
@@ -1632,16 +1772,10 @@ export class Live2DCompanionController {
         targetLip = emo.assistantLip;
         targetLipForm = emo.smile * 0.55 + Math.sin(this._phase * 2.1) * 0.22;
       }
-    } else if (playing) {
-      const vocalDrive = Math.max(0, rawMid * 0.8 + rawHigh * 0.25 + this._smoothEnergy * 0.38 - 0.05);
-      if (st.hasSyncedLyric) {
-        this._syllablePhase += dt * (9.5 + this._smoothEnergy * 6.5);
-        const cadence = 0.68 + 0.32 * Math.sin(this._syllablePhase);
-        targetLip = Math.min(1, vocalDrive * 1.25 * cadence);
-      } else {
-        targetLip = Math.min(0.85, vocalDrive * 0.95);
-      }
-      targetLipForm += (rawHigh - rawBass) * 0.35 + this._smoothEnergy * 0.2;
+    } else if (acting && music && st.hasSyncedLyric && st.lyricText?.trim() && st.lyricText.trim() !== "♪") {
+      this._syllablePhase += dt * (9.5 + this._smoothEnergy * 6.5);
+      const cadence = Math.max(0, Math.sin(this._syllablePhase));
+      targetLip = Math.min(0.7, (rawMid + rawHigh * 0.25) * cadence);
     } else if (poseMouthOpen > 0) {
       targetLip = poseMouthOpen;
     }
@@ -1660,15 +1794,16 @@ export class Live2DCompanionController {
     const eyeY = stepSpring(this._eyeYSpring, eyeTargetY, 190, 19, dt);
 
     const dropScale = 1 + emo.dropBoost * 0.35 - emo.calmBridge * 0.18;
-    const rawHeadX = this._smoothPtrX * 14 * motionScale + Math.sin(this._phase * 0.8) * (playing ? 5.5 : 2) * motionScale * dropScale + (poseHeadX + add.headX) * motionScale;
-    const rawHeadY = -this._smoothPtrY * 10 * motionScale + (this._smoothBass * 8.5 * emo.energyBias * dropScale + poseHeadY + add.headY) * motionScale;
-    const rawHeadZ = (emo.tiltZ + Math.sin(this._phase * 1.1) * (playing ? 7 * (0.4 + this._smoothBass) * dropScale : 1.8) + poseHeadZ + add.headZ) * motionScale;
+    const sway = acting ? 0.15 + drive * 0.85 : 0;
+    const rawHeadX = this._smoothPtrX * 14 * motionScale + Math.sin(this._phase * 0.8) * (playing ? 5.5 * sway : 2) * motionScale * dropScale + (poseHeadX + add.headX) * motionScale;
+    const rawHeadY = -this._smoothPtrY * 10 * motionScale + (this._smoothBass * sway * 8.5 * emo.energyBias * dropScale + poseHeadY + add.headY) * motionScale;
+    const rawHeadZ = (emo.tiltZ + Math.sin(this._phase * 1.1) * (playing ? 7 * sway * (0.4 + this._smoothBass) * dropScale : 1.8) + poseHeadZ + add.headZ) * motionScale;
 
     const headX = stepSpring(this._headXSpring, rawHeadX, 68, 11, dt);
     const headY = stepSpring(this._headYSpring, rawHeadY, 68, 11, dt);
     const headZ = stepSpring(this._headZSpring, rawHeadZ, 62, 10.5, dt);
-    const bodyX = stepSpring(this._bodyXSpring, headX * 0.34 + add.bodyX * motionScale, 28, 7.5, dt);
-    const bodyZ = stepSpring(this._bodyZSpring, headZ * 0.42 + add.bodyZ * motionScale, 28, 7.5, dt);
+    const bodyX = stepSpring(this._bodyXSpring, headX * 0.34 + (turn + add.bodyX) * motionScale, 28, 7.5, dt);
+    const bodyZ = stepSpring(this._bodyZSpring, headZ * 0.42 + (lean + add.bodyZ) * motionScale, 28, 7.5, dt);
 
     const nativeExprActive = this._hasActiveNativeExpression(mm, now);
     const nativeMotionActive = this._hasActiveNonIdleMotion(mm);
@@ -1682,7 +1817,7 @@ export class Live2DCompanionController {
     this._writeCanonicalParam(core, "angleZ", headZ, [-30, 30], motionWeight);
     this._writeCanonicalParam(core, "breath", 0.5 + Math.sin(this._breathPhase) * 0.45 * motionScale, [0, 1], motionWeight);
     this._writeCanonicalParam(core, "bodyX", bodyX, [-10, 10], motionWeight);
-    this._writeCanonicalParam(core, "bodyY", (poseBodyY + this._smoothBass * 6 * emo.energyBias * dropScale) * motionScale, [-10, 10], motionWeight);
+    this._writeCanonicalParam(core, "bodyY", (poseBodyY + this._smoothBass * sway * 6 * emo.energyBias * dropScale) * motionScale, [-10, 10], motionWeight);
     this._writeCanonicalParam(core, "bodyZ", bodyZ, [-10, 10], motionWeight);
 
     const eyeCloseL = Math.max(blink, poseEyeCloseL);
@@ -1782,7 +1917,11 @@ export class Live2DCompanionController {
 
     // The previous active frame already established the earliest next draw.
     // Do not resolve playback and lyrics on every display refresh.
-    if (now < this._nextMovingFrame) {
+    // On a 60 Hz display a slightly early callback is often the only draw
+    // opportunity for the next 16 ms. Keep the deadline for faster panels.
+    const elapsed = now - this._lastRenderTs;
+    if (now + AVATAR_FRAME_TOLERANCE_MS < this._nextMovingFrame &&
+        !(this._frameInterval === 1000 / 60 && elapsed >= 14)) {
       this._queueFrame();
       return;
     }
@@ -1792,7 +1931,7 @@ export class Live2DCompanionController {
     const assistantState = behavior && typeof behavior.assistantState === "string" ? behavior.assistantState : "idle";
     const perfProfile = typeof document !== "undefined" ? (document.body?.dataset?.perfProfile || "balanced") : "balanced";
     const reduced = Boolean(acc.reducedMotion) || Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-    const moving = Boolean(st.isPlaying)
+    const moving = Boolean(st.isPlaying) || assistantState !== "idle" || _isPointerActive()
       || this._reactionLeft > 0
       || (this._activeLayeredExprs && this._activeLayeredExprs.length > 0)
       || Boolean(this._additivePerf?.isActive?.());
@@ -1807,26 +1946,15 @@ export class Live2DCompanionController {
     }
     this._lastIdleCheckTs = now;
 
-    let targetFps = moving ? 30 : 12;
-    if (reduced || perfProfile === "lite") {
-      targetFps = moving ? 15 : 8;
-    } else if (perfProfile === "quality") {
-      targetFps = moving ? 60 : 15;
-    }
-    const maxFps = Number(acc.maxFps || 0);
-    if (maxFps > 0) {
-      targetFps = moving ? maxFps : Math.min(15, maxFps);
-    }
-    if (!moving && !_isPointerActive() && assistantState === "idle" && this._idleSeconds > 5) {
-      targetFps = Math.min(targetFps, 9);
-    }
-    const minInterval = 1000 / Math.max(6, targetFps);
-    if (this._lastRenderTs > 0 && now - this._lastRenderTs < minInterval - 0.5) {
+    const minInterval = avatarFrameInterval(moving, reduced, perfProfile, acc.maxFps, this._idleSeconds);
+    if (!moving && this._lastRenderTs > 0 && now - this._lastRenderTs < minInterval - 0.5) {
+      this._nextMovingFrame = 0;
       this._queueFrame();
       return;
     }
+    this._frameInterval = minInterval;
     this._lastRenderTs = now;
-    this._nextMovingFrame = moving ? now + minInterval - 0.5 : 0;
+    this._nextMovingFrame = moving ? nextAvatarFrame(now, this._nextMovingFrame, minInterval) : 0;
     // At idle avoid resolving lyrics, behavior and playback at monitor refresh
     // rate. Wake just before the next eligible frame and keep rAF for motion.
     this._queueFrame(!moving && minInterval >= 60

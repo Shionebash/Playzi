@@ -223,7 +223,7 @@ export function companionSettingsPanelHtml({ companion, segmentedSelectHtml, def
               presenceProfile === "eco"
                 ? "Solo responde cuando le hablas. Mínimo uso de tokens y CPU."
                 : presenceProfile === "alive"
-                  ? "Más iniciativa, contexto profundo de videos/música y sugerencias rápidas."
+                  ? "En modo Compañera, puede retomar un momento compartido con gestos o, si usas IA, con un comentario breve. Di «no me interrumpas» para silenciar los comentarios 30 minutos."
                   : "Reacciones puntuales con contexto musical y gestos. Sin interrumpir."
             }</span>
           </div>
@@ -288,6 +288,13 @@ export function companionSettingsPanelHtml({ companion, segmentedSelectHtml, def
             <div>
               <div class="config-toggle-title">Visión multimodal (experimental)</div>
               <div class="config-toggle-sub">Solo en Mayor presencia y modelos con soporte de imagen.</div>
+            </div>
+          </label>
+          <label class="config-toggle companion-ai-span">
+            <input type="checkbox" id="companionSceneReactionsToggle" ${cs.sceneReactionsEnabled ? "checked" : ""}${isAliveProfile && visionEnabled ? "" : " disabled"}>
+            <div>
+              <div class="config-toggle-title">Reacciones silenciosas por escena</div>
+              <div class="config-toggle-sub">Con Mayor presencia y visión, envía fotogramas del video al modelo cuando cambia la imagen (cada 2 a 8 s con un modelo local, hasta 6 por minuto con uno remoto, además de los comentarios). Puede consumir cuota. No captura el escritorio.</div>
             </div>
           </label>
           <label class="config-toggle companion-ai-span">
@@ -399,7 +406,7 @@ export function companionSettingsPanelHtml({ companion, segmentedSelectHtml, def
               <label class="config-field companion-ai-span">
                 <span class="config-sub-label">Personalidad y estilo (opcional)</span>
                 <textarea id="companionLlmSystemPrompt" class="form-input" rows="3" placeholder="Ej. Sé sarcástica pero amable, ama el synthwave y habla con humor ligero." maxlength="1200" style="resize:vertical;min-height:64px;line-height:1.4;">${escapeHtml(llm.systemPrompt || "")}</textarea>
-                <span class="config-field-hint" style="margin-top:4px;">Playzi añade automáticamente su rol como asistente, herramientas disponibles y contexto en vivo. Aquí defines solo cómo quieres que actúe y hable.</span>
+                <span class="config-field-hint" style="margin-top:4px;">Con IA, tu texto tiene prioridad sobre el estilo predefinido y admite ejemplos de diálogo. Sin IA, algunas respuestas reconocen indicaciones sencillas como «cariñosa y amable», «formal» o «sin emojis».</span>
               </label>
             </div>
             <div class="companion-ai-card-footer">

@@ -48,7 +48,16 @@ export function computeMouthBubbleLayout({
   let tipX = ax;
   let tipY = headY;
 
-  if (hasTopRoom || (!canPlaceRight && !canPlaceLeft)) {
+  const belowFace = Math.max(ay + 22, headY + 2 * halfHead + 14);
+  if (!hasTopRoom && !canPlaceRight && !canPlaceLeft && (belowFace <= maxTop || maxTop >= headY + halfHead)) {
+    side = "bottom";
+    left = Math.max(margin, Math.min(maxLeft, ax - bw * 0.5));
+    top = Math.max(topSafe, Math.min(belowFace, maxTop));
+    tailX = Math.max(left + 20, Math.min(left + bw - 20, ax));
+    tailY = top;
+    tipX = tailX;
+    tipY = Math.max(margin, top - 12);
+  } else if (hasTopRoom || (!canPlaceRight && !canPlaceLeft)) {
     side = "top";
     left = Math.max(margin, Math.min(maxLeft, ax - bw * 0.54));
     top = Math.max(topSafe, Math.min(maxTop, idealTop));
@@ -96,6 +105,21 @@ function _buildTailPaths(layout) {
   const dist = Math.hypot(dx, dy);
   if (dist < 4) return { fill: "", stroke: "" };
 
+  if (side === "bottom") {
+    const reachY = Math.max(10, Math.min(18, dy < 0 ? -dy : 14));
+    const endY = tailY - reachY;
+    const leftX = tailX - 8;
+    const rightX = tailX + 8;
+    const baseY = tailY + 0.5;
+    const innerY = tailY + 2;
+    const ctrlLeftX = tailX - 3;
+    const ctrlLeftY = tailY - reachY * 0.55;
+    const ctrlRightX = tailX + 3;
+    const ctrlRightY = tailY - reachY * 0.55;
+    const fill = `M ${leftX} ${innerY} L ${leftX} ${baseY} Q ${ctrlLeftX} ${ctrlLeftY} ${tipX} ${endY} Q ${ctrlRightX} ${ctrlRightY} ${rightX} ${baseY} L ${rightX} ${innerY} Z`;
+    const stroke = `M ${leftX} ${baseY} Q ${ctrlLeftX} ${ctrlLeftY} ${tipX} ${endY} Q ${ctrlRightX} ${ctrlRightY} ${rightX} ${baseY}`;
+    return { fill, stroke };
+  }
   if (side === "top") {
     const reachY = Math.max(10, Math.min(18, dy > 0 ? dy : 14));
     const leanX = Math.max(-10, Math.min(18, dx * 0.55));

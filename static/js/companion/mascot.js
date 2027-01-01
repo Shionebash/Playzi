@@ -1,3 +1,4 @@
+import { playbackStyle } from "./presence_engine.js";
 import { api, _logWebPlayer } from "../api.js";
 import { COMPANION_SPINNER_SVG, PLAYER_ICONS, UI_ICONS } from "../icons.js";
 import { getMascotAudioLevels } from "../player/audio.js";
@@ -323,6 +324,19 @@ function _resetAssistantStateIfActive() {
   }
 }
 
+// Called by multiple rigs on every draw. Only reclassify when metadata changes.
+let lastStyle;
+function currentPlaybackStyle() {
+  const item = state.player.current;
+  const hint = _isCurrentTrackSong();
+  if (!lastStyle || lastStyle.title !== item?.title || lastStyle.channel !== item?.channel ||
+      lastStyle.category !== item?.category || lastStyle.hint !== hint) {
+    lastStyle = { title: item?.title, channel: item?.channel, category: item?.category, hint,
+      style: playbackStyle(item, hint) };
+  }
+  return lastStyle.style;
+}
+
 function _currentBehaviorSnapshot() {
   const now = Date.now();
   while (_skipTimestamps.length && now - _skipTimestamps[0] > 20000) {
@@ -336,6 +350,7 @@ function _currentBehaviorSnapshot() {
     favoriteBoost: Number(favoriteBoost.toFixed(3)),
     sessionMinutes: Math.max(0, Math.floor((now - _sessionStartedAt) / 60000)),
     audioOnly: Boolean(state.player?.audioOnly),
+    playbackStyle: currentPlaybackStyle(),
     hourOfDay: new Date(now).getHours(),
     assistantState: _assistantState,
     ...(typeof _assistantLip === "object" && _assistantLip !== null
@@ -530,7 +545,14 @@ export function clearActiveRigLayers() {
 }
 
 export function dispatchPerformanceDirective(rawDirective = {}, options = {}) {
-  const dir = createPerformanceDirective(rawDirective, options);
+  const silent = options.silent === true;
+  if (silent && (_assistantState !== "idle" || _reactionScheduler.getActive() ||
+      state.companion?.settings?.reducedMotion || state.companion?.settings?.reactionsEnabled === false ||
+      (typeof document !== "undefined" && document.body?.classList?.contains("no-animations")) ||
+      (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches))) return null;
+  const dir = createPerformanceDirective(silent
+    ? {...rawDirective, caption:"", emoji:"", speakCadenceMs:0, priority:0}
+    : rawDirective, options);
   const sourceEvent = dir.source === "llm" || dir.source === "local_router"
     ? "assistant_reply"
     : dir.source === "user"
@@ -539,7 +561,7 @@ export function dispatchPerformanceDirective(rawDirective = {}, options = {}) {
         ? "party_reaction"
         : String(options.eventType || rawDirective?.eventType || "assistant_reply");
 
-  const reaction = _reactionScheduler.trigger(sourceEvent, {
+  const reaction = silent ? null : _reactionScheduler.trigger(sourceEvent, {
     caption: dir.caption,
     mood: dir.mood,
     emoji: dir.emoji,
@@ -565,7 +587,7 @@ export function dispatchPerformanceDirective(rawDirective = {}, options = {}) {
       status: "accepted",
       reason: reaction ? "" : "no_active_reaction",
     });
-    const rigOpts = {};
+    const rigOpts = silent ? {silent:true} : {};
     if (dir.expression) rigOpts.expression = dir.expression;
     if (dir.complexEmotion) {
       rigOpts.complexEmotion = dir.complexEmotion;
@@ -601,6 +623,7 @@ export function dispatchPerformanceDirective(rawDirective = {}, options = {}) {
   }
 
   _lastDirective = {
+    silent,
     id: dir.id,
     ts: dir.ts,
     mood: dir.mood,
@@ -613,7 +636,7 @@ export function dispatchPerformanceDirective(rawDirective = {}, options = {}) {
     speakCadenceMs: dir.speakCadenceMs,
   };
 
-  if (mascotVisible()) {
+  if (!silent && mascotVisible()) {
     _ensureWatchBubbleBound();
     updateMascotWidgets();
   }
@@ -1290,7 +1313,7 @@ export function resolveMascotState() {
   const sustainedKey = sustained?.currentMood && MASCOT_MOODS[sustained.currentMood]
     ? sustained.currentMood
     : "";
-  const isSong = _isCurrentTrackSong();
+  const isSong = ["soft", "music"].includes(baseLyric.behavior.playbackStyle);
   const base = (sustainedKey && sustainedKey !== "idle" && sustainedKey !== "confused")
     ? MASCOT_MOODS[sustainedKey]
     : (isSong ? MASCOT_MOODS.hype : MASCOT_MOODS.dj);

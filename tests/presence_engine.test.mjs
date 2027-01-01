@@ -4,7 +4,11 @@ import test from "node:test";
 import {
   buildCompanionContext,
   classifyAudioVibe,
+  createVideoMemory,
+  localVideoSummary,
+  videoFormat,
   createCompanionMoodTracker,
+  createSessionInteraction,
   createSpontaneousScheduler,
   inferContentTone,
   normalizePresenceProfile,
@@ -159,6 +163,29 @@ test("buildCompanionContext passes captionWindow outside eco and gates vision in
     false,
   );
   assert.equal(
+    shouldAttachVisionFrame("¿qué te parece la canción?", { profile: "alive", visionEnabled: true }),
+    false,
+  );
+  assert.equal(
+    shouldAttachVisionFrame("siguiente tema", { profile: "alive", visionEnabled: true }),
+    false,
+  );
+  for (const query of [
+    "¿de qué color es esto?",
+    "¿cómo se ve la escena?",
+    "¿quién sale ahí?",
+    "what color is the cover?",
+    "¿qué dice el cartel?",
+    "mira la pantalla",
+    "look at the screen",
+  ]) {
+    assert.equal(
+      shouldAttachVisionFrame(query, { profile: "alive", visionEnabled: true }),
+      true,
+      `expected vision intent for: ${query}`,
+    );
+  }
+  assert.equal(
     shouldAttachVisionFrame("", { profile: "alive", visionEnabled: true, triggerKind: "spontaneous_visual" }),
     true,
   );
@@ -252,4 +279,126 @@ test("inferContentTone and createCompanionMoodTracker sustain coherent mood acro
   });
   assert.equal(s3.currentMood, "focus");
   assert.match(s3.recentMoodArc, /hype.*chill.*focus/);
+});
+test("video evidence separates news, commentary and tutorials from energetic audio", () => {
+  for (const title of ["Noticias sobre xQc copiando juegos con IA", "Noticia sobre xQc"]) {
+    assert.equal(videoFormat(title), "noticia o reportaje");
+  }
+  assert.equal(videoFormat("Baity reacciona a un tutorial"), "comentario o reacción");
+  assert.equal(videoFormat("Tutorial paso a paso"), "posible tutorial");
+  const track = {title:"xQc copia juegos con IA",channel:"BaityLive"};
+  assert.equal(videoFormat(track.title), "indeterminado");
+  assert.equal(inferContentTone({track, audioOnly:false, isPlaying:true, audioVibe:"energetic"}).mood, "focus");
+  const ctx = buildCompanionContext({profile:"alive", track, positionSecs:10,
+    videoDetails:{chapters:[{start:0,title:"Noticias"},{start:30,title:"Desenlace"}]}});
+  assert.equal(ctx.mediaContext.videoFormat, "noticia o reportaje");
+  assert.ok(!JSON.stringify(ctx).includes("Desenlace"));
+});
+
+test("same-video evidence is bounded and separate from comments, invalidated on seek or change", () => {
+  const memory = createVideoMemory();
+  const token = memory.observe("A", 0, 0);
+  for (let i=0; i<8; i++) {
+    memory.observe("A", i*35, i*35000);
+    memory.capture(token, i*35, "frase " + i);
+    memory.comment(token, "respuesta " + i);
+  }
+  memory.observe("A", 265, 265000);
+  const ctx = memory.context({});
+  assert.equal(ctx.narrative.length, 4);
+  assert.equal(ctx.narrative[0], "0s: frase 0");
+  assert.deepEqual(ctx.previousComments, ["respuesta 6","respuesta 7"]);
+  const after = memory.observe("A", 50, 266000);
+  memory.capture(token, 20, "tardía");
+  assert.deepEqual(memory.context({}), {narrative:[],previousComments:[]});
+  memory.comment(after, "anterior");
+  memory.observe("A", 500, 267000);
+  assert.deepEqual(memory.context({}).previousComments, []);
+  memory.comment(memory.current(), "A");
+  memory.observe("B", 500, 268000);
+  assert.deepEqual(memory.context({}).previousComments, []);
+});
+test("interaction strength fades, respects boundaries and invalidates stale reactions", () => {
+  let now = 0;
+  const state = createSessionInteraction(() => now);
+  const turn = state.user("compliment","eres linda");
+  state.reacted(turn, "flustered",true);
+  assert.equal(state.snapshot().signal,"warmth");
+  const first = state.intensity("smug");
+  now += 1000;
+  const next = state.user("affection","te quiero");
+  assert.ok(state.intensity("smug") > first);
+  state.reacted(next, "smug",true);
+  now += 91000;
+  assert.equal(state.ready(),true);
+  state.consume();
+  assert.equal(state.ready(),false);
+  now += 6*60000;
+  assert.equal(state.snapshot().strength,0);
+  assert.equal(state.snapshot().expression,"");
+  state.user("sad","estoy triste");
+  assert.ok(state.snapshot().returning);
+  assert.equal(state.snapshot().signal,"difficult");
+  state.user("","No me interrumpas, por favor");
+  state.reacted(next,"smug",true);
+  assert.ok(state.quiet());
+  assert.equal(state.snapshot().signal,"boundary");
+  state.reset(true);
+  assert.ok(state.quiet());
+  state.user("","ya puedes hablar");
+  assert.ok(!state.quiet());
+  state.reset();
+  assert.equal(state.snapshot().signal,"");
+});
+
+test("personal initiative only uses the alive scheduler, never during chat or cooldown", () => {
+  let now = 0, profile = "balanced";
+  const fired = [];
+  const scheduler = createSpontaneousScheduler({getProfile:()=>profile,nowFn:()=>now,onTrigger:k=>fired.push(k)});
+  assert.equal(scheduler.notifyEvent("personal"),false);
+  profile = "alive";
+  scheduler.markUserChat();
+  assert.equal(scheduler.notifyEvent("personal"),false);
+  now += 91000;
+  assert.equal(scheduler.notifyEvent("personal"),true);
+  assert.equal(scheduler.notifyEvent("personal"),false);
+  assert.deepEqual(fired,["spontaneous_personal"]);
+});
+
+test("videoMemory tolerates live playback drift and deduplicates chapter-prefixed excerpts", () => {
+  const memory = createVideoMemory();
+  const token = memory.observe("vid", 30, 1000);
+  memory.capture(token, 30.5, "Texto importante del vídeo", "Introducción");
+  memory.observe("vid", 55, 25000);
+  assert.equal(memory.context({ captionWindow: "nada relacionado" }).narrative.length, 1);
+  assert.equal(memory.context({ captionWindow: "… Texto importante del vídeo …" }).narrative.length, 0);
+});
+
+test("localVideoSummary falls back to artist, clips with ellipsis and extracts clean description", () => {
+  const track = { title: "A".repeat(160), artist: "B".repeat(75) };
+  const out = localVideoSummary(track, {
+    description: "https://example.com\n#tag #otro\n00:00 Intro\nEn este vídeo explicamos cómo funciona un motor de audio en Rust.",
+  }, null, false, { preferDescription: true });
+  assert.ok(out.includes("…"));
+  assert.ok(out.includes("motor de audio en Rust"));
+  assert.ok(!out.includes("https://"));
+  const bare = localVideoSummary({ title: "Un día en Kioto", channel: "Ana" }, {}, null, false, { explainGap: true });
+  assert.match(bare, /No tengo más detalles/);
+});
+
+test("session interaction leaves prefiero silencio alone and reports when already unpaused", () => {
+  const s = createSessionInteraction(() => 1000);
+  s.user("", "ya puedes hablar");
+  assert.match(s.notice(), /ya estaban activos/);
+  s.user("", "prefiero silencio");
+  assert.equal(s.quiet(), false);
+  assert.equal(s.notice(), "");
+});
+
+test("playback tone separates music videos, news and suspense at equal energy", () => {
+  const tone = title => inferContentTone({ track: { title }, isPlaying: true, audioVibe: "energetic" });
+  assert.equal(tone("Lagtrain (German Version) | Jinja Cover").mood, "hype");
+  assert.equal(tone("Balada acústica (Video oficial)").mood, "chill");
+  assert.match(tone("Noticias de última hora").tone, /serio/);
+  assert.match(tone("Historias de terror").tone, /cauteloso/);
 });

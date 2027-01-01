@@ -352,6 +352,24 @@ impl LibmpvHost {
         payload
     }
 
+    pub fn scene_jpeg(&self) -> Result<Vec<u8>, String> {
+        // mpv writes only the decoded video, never the desktop or the OSD.
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = dir.path().join("frame.jpg");
+        {
+            let guard = self.inner.lock().map_err(|_| "Motor ocupado")?;
+            let session = guard.session.as_ref()
+                .filter(|s| !s.audio_only && s.generation == guard.load_generation)
+                .ok_or("Sin vídeo activo")?;
+            session.engine.command(&["screenshot-to-file", path.to_str().ok_or("Ruta no válida")?, "video"])
+                .map_err(|e| e.to_string())?;
+        }
+        if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 8_000_000 {
+            return Err("Fotograma demasiado grande".into());
+        }
+        std::fs::read(path).map_err(|e| e.to_string())
+    }
+
     pub fn panel(&self) -> Result<Value, String> {
         let guard = self.inner.lock().unwrap();
         let session = guard.session.as_ref().ok_or("Motor nativo inactivo")?;

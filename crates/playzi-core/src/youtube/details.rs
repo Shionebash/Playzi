@@ -1017,6 +1017,51 @@ pub fn select_best_caption_track<'a>(
     tracks.iter().min_by_key(|t| rank(t))
 }
 
+pub fn recent_caption_window(cues: &[CaptionCue], at: f64, seconds: f64, limit: usize) -> String {
+    if cues.is_empty() || limit == 0 || !at.is_finite() || !seconds.is_finite() || seconds < 0.0 {
+        return String::new();
+    }
+    let min_end = at - seconds;
+    let mut deduped: Vec<(&str, String)> = Vec::new();
+    for cue in cues {
+        if !(cue.end_secs <= at && cue.end_secs >= min_end) {
+            continue;
+        }
+        let text = cue.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let norm = text.to_lowercase();
+        if let Some((_, prev_norm)) = deduped.last_mut() {
+            if *prev_norm == norm || prev_norm.ends_with(&norm) {
+                continue;
+            }
+            if norm.starts_with(prev_norm.as_str()) {
+                deduped.pop();
+            }
+        }
+        deduped.push((text, norm));
+    }
+    let mut lines = Vec::new();
+    let mut remaining = limit;
+    for (text, _) in deduped.into_iter().rev() {
+        let len = text.chars().count();
+        if len > remaining {
+            if lines.is_empty() {
+                return text.chars().skip(len - remaining).collect();
+            }
+            break;
+        }
+        lines.push(text);
+        remaining = remaining.saturating_sub(len + 1);
+        if remaining == 0 {
+            break;
+        }
+    }
+    lines.reverse();
+    lines.join(" ")
+}
+
 pub fn slice_caption_window(
     cues: &[CaptionCue],
     at_secs: f64,

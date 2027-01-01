@@ -36,8 +36,11 @@ export function parseVideoRequest(raw, channels = []) {
   text = text.replace(/\b(v[ií]deos?|directos?|shorts?) de de\b/i, "$1 de");
   text = text.replace(/^(pon(?:me)?|reproduce|busca|mu[eé]strame) lo ([uú]ltimo|nuevo) de /i, "$1 el $2 vídeo de ");
   const request = text.match(/^(pon(?:me|erme|er|es)?|reproduc(?:e|ir|irme)|play|ver|busc(?:a|as|ar|arme)|b[uú]scame|encuentra|mu[eé]strame|ens[eé]ñame|quiero(?: ver)?|dame|recomi[eé]ndame)\s+(?:(?:un|el|los|unos|alg[uú]n)\s+)?(?:(pen[uú]ltimo|[uú]ltimos?|nuevos?|recientes?)\s+)?(v[ií]deos?|directos?|streams?|shorts?)\s+(?:((?:m[aá]s )?recientes?|nuevos?)\s+)?(del canal(?: de)?|de(?:l)?|sobre|acerca de|con)\s+(.+)$/i);
-  const upload = text.match(/^(?:qu[eé] )?(?:ha subido|subi[oó]|public[oó]) (?:algo(?: nuevo| reciente)? )?(.+)$/i)
+  const rawUpload = text.match(/^(?:qu[eé] )?(?:ha subido|subi[oó]|public[oó]) (?:algo(?: nuevo| reciente)? )?(.+)$/i)
     || text.match(/^(?:(?:mira|revisa|dime|checa) si )?(.+?) (?:ha subido|subi[oó]|public[oó])(?: algo(?: nuevo| reciente)?| un v[ií]deo)?$/i);
+  const upload = rawUpload && !/^(?:qui[eé]n(?:es)?|qu[eé]|cu[aá]l(?:es)?|c[oó]mo|cu[aá]ndo|d[oó]nde|lo|la|esto|eso|este v[ií]deo|ese v[ií]deo)(?:\s+(?:lo|la|los|las))?$/i.test(strip(rawUpload[1]))
+    ? rawUpload
+    : null;
   const reverse = text.match(/^(pon(?:me)?|busca|reproduce|mu[eé]strame) (?:un |los )?v[ií]deos? (?:de|sobre) (.+?) del canal (?:de )?(.+)$/i);
   if (!request && !upload && !reverse) return null;
   const verb = reverse?.[1] || request?.[1] || "";

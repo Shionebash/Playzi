@@ -290,7 +290,7 @@ export class MascotEmotionEngine {
     const skipFactor = skipStreak >= 3 ? _clamp01(0.65 + (skipStreak - 3) * 0.15) : 0;
     const replayBoost = _clamp01(replayCount * 0.22);
     const affinitySignal = _clamp01(favoriteBoost + replayBoost);
-    const discreetVideo = !audioOnly;
+    const discreetVideo = b?.playbackStyle ? b.playbackStyle !== "music" && b.playbackStyle !== "soft" : !audioOnly;
     const isNightFatigue = (hourOfDay >= 23 || hourOfDay < 5) && sessionMinutes >= 45;
     const fatigueFactor = isNightFatigue ? _clamp01(0.45 + (sessionMinutes - 45) / 90) : 0;
 

@@ -21,17 +21,34 @@ use playzi_core::habits::{
 };
 use playzi_core::playback_session::DEFAULT_PROFILE_ID;
 use playzi_core::youtube::{
-    CaptionCue, parse_vtt_cues, select_best_caption_track, slice_caption_window,
+    CaptionCue, parse_vtt_cues, select_best_caption_track, recent_caption_window,
 };
 use serde_json::{Value, json};
 
 use super::*;
 
 const CAPTION_CACHE_MAX_ENTRIES: usize = 24;
-const CAPTION_HALF_WINDOW_SECS: f64 = 45.0;
+const CAPTION_LOOKBACK_SECS: f64 = 45.0;
 const CAPTION_WINDOW_MAX_CHARS: usize = 600;
 
 static CAPTION_CACHE: OnceLock<Mutex<HashMap<String, Vec<CaptionCue>>>> = OnceLock::new();
+
+fn store_caption_cache_entry(
+    cache: &mut HashMap<String, Vec<CaptionCue>>,
+    cache_key: String,
+    result: Result<Vec<CaptionCue>, ()>,
+) -> Vec<CaptionCue> {
+    match result {
+        Ok(cues) => {
+            if cache.len() >= CAPTION_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(cache_key, cues.clone());
+            cues
+        }
+        Err(()) => Vec::new(),
+    }
+}
 
 fn caption_cache() -> &'static Mutex<HashMap<String, Vec<CaptionCue>>> {
     CAPTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -232,7 +249,7 @@ pub(super) async fn dispatch_companion_routes(
                     .read()
                     .map(|s| s.music_auth_user)
                     .unwrap_or(0);
-                let parsed_cues = match runtime
+                let parsed_cues: Result<Vec<CaptionCue>, ()> = match runtime
                     .youtube
                     .fetch_video_details(&video_id, jar.as_ref(), auth_user)
                     .await
@@ -241,32 +258,28 @@ pub(super) async fn dispatch_companion_routes(
                         if let Some(track) =
                             select_best_caption_track(&details.caption_tracks, Some(&lang))
                         {
-                            match runtime
+                            runtime
                                 .youtube
                                 .fetch_subtitle_vtt(&track.base_url, None, jar.as_ref())
                                 .await
-                            {
-                                Ok(vtt) => parse_vtt_cues(&vtt),
-                                Err(_) => Vec::new(),
-                            }
+                                .map(|vtt| parse_vtt_cues(&vtt))
+                                .map_err(|_| ())
                         } else {
-                            Vec::new()
+                            Ok(Vec::new())
                         }
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => Err(()),
                 };
                 if let Ok(mut map) = caption_cache().lock() {
-                    if map.len() >= CAPTION_CACHE_MAX_ENTRIES {
-                        map.clear();
-                    }
-                    map.insert(cache_key, parsed_cues.clone());
+                    store_caption_cache_entry(&mut map, cache_key, parsed_cues)
+                } else {
+                    parsed_cues.unwrap_or_default()
                 }
-                parsed_cues
             };
-            let caption_window = slice_caption_window(
+            let caption_window = recent_caption_window(
                 &cues,
                 at_secs,
-                CAPTION_HALF_WINDOW_SECS,
+                CAPTION_LOOKBACK_SECS,
                 CAPTION_WINDOW_MAX_CHARS,
             );
             Ok(json!({
@@ -326,6 +339,9 @@ pub(super) async fn dispatch_companion_routes(
             }
             if let Some(vision) = body.get("visionEnabled").and_then(Value::as_bool) {
                 settings.vision_enabled = vision;
+            }
+            if let Some(enabled) = body.get("sceneReactionsEnabled").and_then(Value::as_bool) {
+                settings.scene_reactions_enabled = enabled;
             }
             if let Some(patch) = body.get("dj").and_then(Value::as_object) {
                 let mut prefs = json!(settings.dj);
@@ -396,6 +412,18 @@ pub(super) async fn dispatch_companion_routes(
             }
             save_companion_settings(&db, &settings).map_err(|e| e.to_string())?;
             companion_state_payload(runtime)
+        }
+        ("POST", "/api/companion/scene-frame") => {
+            let settings = {
+                let db = runtime.state.db().map_err(|e| e.to_string())?;
+                load_companion_settings(&db, DEFAULT_PROFILE_ID)
+            };
+            if !settings.scene_reactions_enabled || !settings.vision_enabled
+                || settings.presence_profile != "alive" || !settings.assistant.llm.enabled {
+                return Err("Análisis de escenas desactivado".into());
+            }
+            let bytes = runtime.native_host.scene_jpeg()?;
+            Ok(json!({"jpeg": encode_base64(&bytes)}))
         }
         ("POST", "/api/companion/assistant/chat") => {
             let settings = {
@@ -498,6 +526,10 @@ pub(super) async fn dispatch_companion_routes(
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            if trigger_kind.as_deref() == Some("spontaneous_scene")
+                && (!settings.scene_reactions_enabled || settings.presence_profile != "alive" || !settings.vision_enabled) {
+                return Err("Análisis de escenas desactivado".into());
+            }
             let media_context = ctx
                 .get("mediaContext")
                 .or_else(|| body.get("mediaContext"))
@@ -511,6 +543,14 @@ pub(super) async fn dispatch_companion_routes(
                 body.get("imageDataUrl")
                     .and_then(Value::as_str)
                     .map(str::to_string)
+            } else {
+                None
+            };
+            let image_source = if image_data_url.is_some() {
+                body.get("imageSource")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
             } else {
                 None
             };
@@ -578,6 +618,7 @@ pub(super) async fn dispatch_companion_routes(
                 habit_brief,
                 memory_notes,
                 image_data_url,
+                image_source,
                 history,
             };
             let res = call_llm_chat(&settings.assistant.llm, &req)
@@ -897,4 +938,30 @@ pub(super) async fn dispatch_companion_routes(
     };
 
     res.map(RouteDispatch::Matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_cache_stores_ok_and_skips_errors() {
+        let mut cache = HashMap::new();
+        let failed = store_caption_cache_entry(&mut cache, "vid1:es".to_string(), Err(()));
+        assert!(failed.is_empty());
+        assert!(!cache.contains_key("vid1:es"));
+
+        let cues = vec![CaptionCue {
+            start_secs: 0.0,
+            end_secs: 2.0,
+            text: "hola".to_string(),
+        }];
+        let stored = store_caption_cache_entry(&mut cache, "vid1:es".to_string(), Ok(cues));
+        assert_eq!(stored.len(), 1);
+        assert!(cache.contains_key("vid1:es"));
+
+        let empty_ok = store_caption_cache_entry(&mut cache, "vid2:es".to_string(), Ok(Vec::new()));
+        assert!(empty_ok.is_empty());
+        assert!(cache.contains_key("vid2:es"));
+    }
 }

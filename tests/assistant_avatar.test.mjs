@@ -211,3 +211,92 @@ test("parsePngDimensions and computeLive2dTextureCap enforce safe VRAM/RAM caps"
   assert.equal(computeLive2dTextureCap({ perfProfile: "balanced", textureCount: 17 }), 1024);
   assert.equal(computeLive2dTextureCap({ perfProfile: "quality", textureCount: 17 }), 2048);
 });
+test("silent directives do not interrupt speech, replay after loading or replace a pending gesture",()=>{
+  let time=1000, idle=true;
+  const seen=[];
+  const avatar=floatingDirectives(()=>{},()=>time,()=>idle);
+  const rig={triggerReaction:(duration,gesture,opts)=>seen.push([gesture,opts?.silent])};
+  avatar.receive({silent:true,id:"expired",gesture:"nod"});
+  time+=2000;
+  avatar.ready(rig);
+  idle=false;
+  avatar.receive({silent:true,id:"busy",gesture:"nod"});
+  idle=true;
+  avatar.receive({silent:true,id:"busy",gesture:"nod"});
+  avatar.receive({silent:true,id:"fresh",gesture:"thinking"});
+  avatar.receive({silent:true,id:"fresh",gesture:"thinking"});
+  avatar.loading();
+  avatar.receive({id:"requested",gesture:"wink"});
+  avatar.receive({id:"low",silent:true,gesture:"nod"});
+  avatar.ready(rig);
+  assert.deepEqual(seen,[["thinking",true],["wink",undefined]]);
+});
+
+test("silent Live2D reactions cannot toggle persistent layers or override a current action",()=>{
+  const rig=new Live2DCompanionController(null,()=>({mood:"idle"}));
+  rig._model={expression:()=>assert.fail("persistent layer triggered")};
+  rig._animations={allExpressions:["Hands"], expressionCatalog:[{name:"Hands",usagePolicy:"on_request"}]};
+  assert.equal(rig.triggerReaction(1,"none",{silent:true,expression:"Hands"}).matchedExpression,null);
+  rig._reactionLeft=1;
+  assert.equal(rig.triggerReaction(1,"nod",{silent:true}),null);
+});
+
+test("silent Live2D expression allowlist is case-insensitive and mascot directive survives missing DOM", async () => {
+  const seen = [];
+  const rig = new Live2DCompanionController(null, () => ({ mood: "idle" }));
+  rig._model = { expression: (name) => seen.push(name) };
+  rig._animations = {
+    allExpressions: ["Blush"],
+    expressionCatalog: [{ name: "Blush", usagePolicy: "auto" }],
+  };
+  const res = rig.triggerReaction(1, "none", { silent: true, expression: "blush" });
+  assert.equal(res.matchedExpression, "Blush");
+  assert.deepEqual(seen, ["Blush"]);
+
+  const { runInNewContext } = await import("node:vm");
+  const mascotSrc = readFileSync(new URL("../static/js/companion/mascot.js", import.meta.url), "utf8");
+  const fnMatch = mascotSrc.match(/export function dispatchPerformanceDirective[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "dispatchPerformanceDirective found");
+  const fnCode = fnMatch[0].replace(/^export\s+/, "");
+  const sandbox = {
+    _assistantState: "idle",
+    _reactionScheduler: { getActive: () => null, trigger: () => null },
+    state: { companion: { settings: {} } },
+    createPerformanceDirective: (raw) => ({ id: "d1", ts: 1, durationSecs: 1.2, mood: "focus", gesture: "nod", caption: "", speakCadenceMs: 0, ...raw }),
+    companionAuditor: { recordDirective() {}, recordRigExecution() {} },
+    _activeRig: () => null,
+    _lastDirective: null,
+    _scheduleDirectiveReset() {},
+    _pushCompanionStateNow() {},
+    _companionAliveUntil: 0,
+    isFloatingCompanionActive: () => false,
+    _companionChannel: null,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Object,
+    String,
+    Math,
+    Number,
+  };
+  runInNewContext(fnCode, sandbox);
+  const out = sandbox.dispatchPerformanceDirective({ source: "spontaneous", gesture: "nod", mood: "focus" }, { silent: true });
+  assert.equal(sandbox._lastDirective.silent, true);
+  assert.equal(out.caption, "");
+});
+
+test("el susto retrocede y la fascinación se inclina hacia delante con la misma sorpresa", () => {
+  const evaluate = emotion => {
+    const rig = new Live2DCompanionController(null, () => ({mood:"focus",isPlaying:true}));
+    rig._model = {internalModel:{coreModel:{setParameterValueById(){}}}};
+    const params = {};
+    rig._writeCanonicalParam = (_core,key,value) => { params[key]=value; };
+    rig.triggerReaction(1.8,"surprised",{complexEmotion:emotion,intensity:0.8,silent:true});
+    for(let i=0;i<30;i++) rig._applyParameters(1/60);
+    return params;
+  };
+  const fear=evaluate("scared"), awe=evaluate("starstruck");
+  assert.ok(fear.bodyY < 0 && awe.bodyY > 0);
+  assert.ok(awe.mouthForm > fear.mouthForm);
+  assert.ok(awe.eyeLSmile > fear.eyeLSmile);
+});

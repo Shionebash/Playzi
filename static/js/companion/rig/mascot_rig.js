@@ -62,6 +62,25 @@ export function getMascotAccessibility() {
   return { ..._accessibility };
 }
 
+// Advance the deadline from the previous slot. Starting over from each
+// actual refresh locks a 60 fps target to 48 fps on a 144 Hz display.
+export const AVATAR_FRAME_TOLERANCE_MS = 2;
+
+export function nextAvatarFrame(now, due, interval) {
+  return due > 0 && due <= now + AVATAR_FRAME_TOLERANCE_MS && now - due < interval
+    ? due + interval : now + interval;
+}
+
+export function avatarFrameInterval(moving, reduced, profile, maxFps, idleSeconds) {
+  const quality = profile === "quality";
+  const lite = profile === "lite" || reduced;
+  const automatic = moving ? (lite ? 15 : quality ? 60 : 30) : (lite ? 8 : quality ? 15 : 12);
+  let fps = maxFps > 0 ? (moving ? maxFps : Math.min(15, maxFps)) : automatic;
+  if (reduced) fps = Math.min(fps, moving ? 15 : 8);
+  if (!moving && idleSeconds > 5) fps = Math.min(fps, 9);
+  return 1000 / fps;
+}
+
 function _ensureRigChannel() {
   if (_rigChannel || typeof BroadcastChannel === "undefined") return;
   try {
@@ -380,6 +399,7 @@ export class MascotRigController {
     this._raf = 0;
     this._lastTs = 0;
     this._frameMs = 0;
+    this._frameDue = 0;
     this._activation = 0;
     this._time = 0;
 
@@ -626,6 +646,7 @@ export class MascotRigController {
     clearTimeout(_releaseTimer);
     this._lastTs = performance.now();
     this._frameMs = 0;
+    this._frameDue = 0;
     this._attachResizeObserver();
     loadMascotRigAssets()
       .then(() => {
@@ -719,48 +740,34 @@ export class MascotRigController {
       this._lastTs = ts;
       return;
     }
-    if (ts - this._lastTs < this._frameMs - 0.5) return;
+    if (ts + AVATAR_FRAME_TOLERANCE_MS < this._frameDue) return;
     const dt = Math.min(0.08, Math.max(0.001, (ts - this._lastTs) / 1000));
     this._lastTs = ts;
     this._time += dt;
 
     if (!_rigAssets) return;
-    this._update(dt);
-    this._render();
+    const state = this.getState?.() ?? { mood: "dj", isPlaying: false };
+    this._update(dt, state);
+    this._frameDue = nextAvatarFrame(ts, this._frameDue, this._frameMs);
+    this._render(state);
   }
 
-  _update(dt) {
-    const state = this.getState ? this.getState() : null;
+  _update(dt, state = this.getState?.()) {
     const mood = normalizeMood(state?.mood, "dj");
     const isPlaying = Boolean(state?.isPlaying);
     const behavior = state?.behavior && typeof state.behavior === "object" ? state.behavior : null;
     const assistantState = behavior && typeof behavior.assistantState === "string" ? behavior.assistantState : "idle";
     const reduced = Boolean(_accessibility.reducedMotion) || Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
     const perfProfile = typeof document !== "undefined" ? document.body?.dataset?.perfProfile || "balanced" : "balanced";
-    const moving = isPlaying || this.demoBeat || this._reactionTimer > 0;
-
     const pointerActive = _isPointerActive();
-    if (!moving && !pointerActive && assistantState === "idle") {
+    const moving = isPlaying || this.demoBeat || this._reactionTimer > 0 || assistantState !== "idle" || pointerActive;
+    if (!moving) {
       this._idleSeconds += dt;
     } else {
       this._idleSeconds = 0;
     }
 
-    let targetFps = 30;
-    if (reduced || perfProfile === "lite") {
-      targetFps = moving ? 15 : 8;
-    } else if (perfProfile === "quality") {
-      targetFps = moving ? 60 : 15;
-    } else {
-      targetFps = moving ? 30 : 12;
-    }
-    if (_accessibility.maxFps > 0) {
-      targetFps = Math.min(targetFps, _accessibility.maxFps);
-    }
-    if (!moving && !pointerActive && assistantState === "idle" && this._idleSeconds > 5) {
-      targetFps = Math.min(targetFps, 9);
-    }
-    this._frameMs = 1000 / Math.max(8, targetFps);
+    this._frameMs = avatarFrameInterval(moving, reduced, perfProfile, _accessibility.maxFps, this._idleSeconds);
 
     if (this._reactionTimer > 0) {
       this._reactionTimer = Math.max(0, this._reactionTimer - dt);
@@ -862,9 +869,12 @@ export class MascotRigController {
 
     // Head rotation & musical nod (gentle, natural amplitudes modulated by emotion)
     const GrooveSpeed = (mood === "party" ? 3.2 : mood === "hype" ? 2.8 : mood === "dj" ? 2.4 : 1.05) * emo.energyBias;
+    const style = behavior?.playbackStyle;
+    const musical = style === "music" || style === "soft";
+    const rhythm = !style || this.demoBeat || style === "music" ? 1 : style === "soft" ? 0.45 : 0.12;
     const grooveAmp = (isPlaying || this.demoBeat
       ? (mood === "party" ? 0.032 : mood === "sleep" ? 0.012 : 0.024)
-      : 0.011) * dropScale;
+      : 0.011) * dropScale * (isPlaying ? rhythm : 1);
     const emotionTiltRad = emo.tiltZ * 0.0065;
     const targetHeadRot =
       (Math.sin(this._time * GrooveSpeed) * grooveAmp + this._lookX * 0.032 + emotionTiltRad + gestureTilt) *
@@ -872,11 +882,11 @@ export class MascotRigController {
     this._headRot += (targetHeadRot - this._headRot) * (1 - Math.exp(-8 * dt));
 
     const breath = Math.sin(this._time * emo.breathRate * 1.45);
-    const targetBodyBounce = (breath * 2.6 + this._bassSmooth * 6.5 * dropScale + gestureBounce) * motionScale;
+    const targetBodyBounce = (breath * 2.6 + this._bassSmooth * 6.5 * dropScale * rhythm + gestureBounce) * motionScale;
     this._bodyBounce += (targetBodyBounce - this._bodyBounce) * (1 - Math.exp(-10 * dt));
 
     const targetHeadBob =
-      (Math.sin(this._time * emo.breathRate * 1.45 - 0.35) * 1.6 + this._bassSmooth * 7.2 * dropScale + gestureBob) *
+      (Math.sin(this._time * emo.breathRate * 1.45 - 0.35) * 1.6 + this._bassSmooth * 7.2 * dropScale * rhythm + gestureBob) *
       motionScale;
     this._headBob += (targetHeadBob - this._headBob) * (1 - Math.exp(-12 * dt));
 
@@ -944,6 +954,8 @@ export class MascotRigController {
       else this._mouthState = "mouth_smile";
     } else if (mood === "sleep" || mood === "loading" || mood === "confused" || !activeAudio) {
       this._mouthState = "mouth_closed";
+    } else if (!this.demoBeat && style && (!musical || !state.hasSyncedLyric || !state.lyricText?.trim() || state.lyricText.trim() === "♪")) {
+      this._mouthState = musical ? "mouth_smile" : "mouth_closed";
     } else if (this._mouthHold <= 0) {
       const v = this._vocalSmooth;
       const lyricText = typeof state?.lyricText === "string" ? state.lyricText.trim() : "";
@@ -1028,14 +1040,13 @@ export class MascotRigController {
     drawRigLayerWithTransform(ctx, img, id, size, _rigAssets?.config);
   }
 
-  _render() {
+  _render(state = this.getState?.() ?? { mood: "dj", isPlaying: false }) {
     const dims = this._syncCanvasResolution();
     if (!dims) return;
     const { w, h } = dims;
     const ctx = this.ctx;
     ctx.clearRect(0, 0, w, h);
 
-    const state = this.getState ? this.getState() : { mood: "dj", isPlaying: false };
     const mood = normalizeMood(state.mood, "dj");
     const S = 768; // canonical internal coordinate space
 

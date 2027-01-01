@@ -70,3 +70,18 @@ test("computeMouthBubbleLayout avoids overlapping headTopY when top room is tigh
   assert.notEqual(layout.side, "top");
   assert.ok(layout.side === "left" || layout.side === "right");
 });
+test("compact floating stage keeps the reply below the eyes",()=>{
+  const layout=computeMouthBubbleLayout({stageW:276,stageH:344,anchorX:138,anchorY:88,
+    headTopY:35,headHalfW:34,bubbleW:156,bubbleH:48,safeTop:44});
+  assert.equal(layout.side,"bottom");
+  assert.ok(layout.top>=110);
+  assert.ok(layout.top+48<344);
+});
+
+test("compact floating stage keeps tall replies below the eyes",()=>{
+  const layout=computeMouthBubbleLayout({stageW:276,stageH:344,anchorX:138,anchorY:88,
+    headTopY:35,headHalfW:34,bubbleW:200,bubbleH:180,safeTop:44});
+  assert.equal(layout.side,"bottom");
+  assert.ok(layout.top>=69);
+  assert.ok(layout.top+180<=344);
+});

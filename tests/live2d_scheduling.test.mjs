@@ -120,6 +120,7 @@ test("a model loaded after a stop/restart is destroyed without attaching to the 
   const abort = new AbortController();
   let destroyed = 0;
   const rig = runInNewContext("({ " + init + " } })", {
+    getMascotAccessibility: () => ({maxFps:60}),
     _ensureLive2DVendor: async () => ({
       Application: class {},
       live2d: { Live2DModel: { from: async () => {
@@ -133,4 +134,64 @@ test("a model loaded after a stop/restart is destroyed without attaching to the 
   Object.assign(rig, { _running: true, canvas: { getBoundingClientRect: () => ({}) }, _maxDpr: () => 1 });
   await rig._initModel(abort.signal);
   assert.equal(destroyed, 1);
+});
+
+test("Live2D maintains the selected rate across refresh rates during playback and speech", async t => {
+  const { setMascotAccessibility, avatarFrameInterval } = await import("../static/js/companion/rig/mascot_rig.js");
+  setMascotAccessibility({ maxFps: 60 });
+  t.after(() => setMascotAccessibility({ maxFps: 0 }));
+  assert.equal(avatarFrameInterval(true,false,"balanced",60,0),1000/60);
+  assert.equal(avatarFrameInterval(true,true,"quality",60,0),1000/15);
+  assert.equal(avatarFrameInterval(false,false,"balanced",60,6),1000/9);
+  const {rig} = setup(t);
+  rig._model = { update() {} };
+  rig._beforeUpdateBound = true;
+  let draws = 0;
+  rig._app = {render(){ draws++; }};
+  for (const hz of [60,75,90,120,144,165]) {
+    rig.getState = () => hz === 75 ? {behavior:{assistantState:"speaking"}} : {isPlaying:true};
+    rig._nextMovingFrame = rig._lastRenderTs = draws = 0;
+    for (let i=0; i<hz*5; i++) rig._tick(1000 + i*1000/hz);
+    assert.ok(Math.abs(draws - 300) <= 1, hz+" Hz, draws="+draws);
+  }
+});
+
+test("fixed layers survive a fresh controller, are pack-specific and clear durably", t => {
+  const db = new Map();
+  const old = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
+    getItem:k=>db.get(k), setItem:(k,v)=>db.set(k,v), removeItem:k=>db.delete(k)
+  }});
+  t.after(()=>old ? Object.defineProperty(globalThis,"localStorage",old) : delete globalThis.localStorage);
+  const create = (packId="a") => {
+    const rig=Object.assign(Object.create(Live2DCompanionController.prototype),{
+      packId,modelFile:"avatar.model3.json",_activeToggles:new Map(),_capabilityProfile:{},
+      _animations:{expressionCatalog:["Mark","Pose A","Pose B"].map(name=>({
+        name,category:name==="Mark"?"utility":"pose",params:[{id:name,value:1}]
+      }))}
+    });
+    rig._restorePins();
+    return rig;
+  };
+  const first=create();
+  for (const name of ["Mark","Pose A","Pose B"]) assert.equal(first.togglePersistentExpression(name,true).saved,true);
+  assert.deepEqual(create("b").getActiveToggles(),[]);
+  const second=create();
+  assert.deepEqual(second.getCapabilityProfile().activeToggles,["Mark","Pose B"]);
+  second.togglePersistentExpression("Mark",false);
+  assert.deepEqual(create().getActiveToggles(),["Pose B"]);
+  second.clearPersistentToggles();
+  assert.deepEqual(create().getActiveToggles(),[]);
+});
+
+test("no restart of the only idle motion when reacting", () => {
+  let starts=0;
+  const rig=Object.assign(Object.create(Live2DCompanionController.prototype),{
+    _model:{motion(){starts++;}},_animations:{hasMotions:true,
+      motions:{idle:["Idle"],allInteractive:["Idle"]}}
+  });
+  assert.equal(rig._playModelMotion("nod"),null);
+  assert.equal(starts,0);
+  assert.equal(rig._playModelMotion("idle"),"Idle");
+  assert.equal(starts,1);
 });
